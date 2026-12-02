@@ -1,6 +1,6 @@
-import { Check, Copy, Link2, Loader2, Plus, Power, X } from "lucide-react";
+import { Check, Copy, FileCode2, Link2, Loader2, Plus, Power, X } from "lucide-react";
 import { useState } from "react";
-import { useWorkspaceStore } from "../../store/useWorkspaceStore";
+import { isTabDirty, useWorkspaceStore } from "../../store/useWorkspaceStore";
 
 export function TabBar() {
   const {
@@ -8,7 +8,7 @@ export function TabBar() {
     activeTabId,
     selectTab,
     createTab,
-    closeTab,
+    requestCloseTab,
     renameTab,
     endTabSession,
   } = useWorkspaceStore();
@@ -37,15 +37,18 @@ export function TabBar() {
       <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
         {tabs.map((tab) => {
           const isActive = tab.id === activeTabId;
+          const dirty = isTabDirty(tab);
           return (
             <div
               key={tab.id}
               onClick={() => selectTab(tab.id)}
               onDoubleClick={() => {
+                if (tab.filePath) return;
                 setEditingTabId(tab.id);
                 setDraftTitle(tab.title);
               }}
-              className={`group flex h-7 max-w-48 shrink-0 cursor-pointer items-center gap-1.5 rounded-t-md border px-2.5 text-xs transition select-none ${
+              title={tab.filePath ?? tab.title}
+              className={`group flex h-7 max-w-52 shrink-0 cursor-pointer items-center gap-1.5 rounded-t-md border px-2.5 text-xs transition select-none ${
                 isActive
                   ? "border-zinc-700 border-b-zinc-900 bg-zinc-900 text-zinc-100"
                   : "border-transparent bg-transparent text-zinc-400 hover:bg-zinc-900/60 hover:text-zinc-200"
@@ -63,6 +66,8 @@ export function TabBar() {
                   title="Session mode armed (starts on first query)"
                   className="h-2 w-2 shrink-0 rounded-full border border-violet-400"
                 />
+              ) : tab.filePath ? (
+                <FileCode2 className="h-3 w-3 shrink-0 text-sky-400" />
               ) : null}
 
               {editingTabId === tab.id ? (
@@ -83,11 +88,18 @@ export function TabBar() {
                 <span className="truncate">{tab.title}</span>
               )}
 
+              {dirty && (
+                <span
+                  title="Unsaved file changes"
+                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400"
+                />
+              )}
+
               <button
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  void closeTab(tab.id);
+                  void requestCloseTab(tab.id);
                 }}
                 title="Close tab (Ctrl+W)"
                 className="ml-0.5 rounded p-0.5 text-zinc-500 opacity-70 hover:bg-zinc-800 hover:text-zinc-100 group-hover:opacity-100"

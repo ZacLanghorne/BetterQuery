@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { pathsEqual } from "../lib/path-utils";
 import { tauriApi } from "../lib/tauri-api";
 import type { AppSettings } from "../types/ipc";
 
@@ -31,6 +32,7 @@ interface SettingsState {
   init: () => Promise<void>;
   updateSettings: (next: AppSettings) => Promise<void>;
   cycleTheme: () => Promise<void>;
+  recordWorkspaceFolder: (folderPath: string | null) => Promise<void>;
 }
 
 let mediaListenerBound = false;
@@ -41,6 +43,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     defaultMaxBytesBilled: null,
     defaultRowLimit: 200,
     theme: "dark",
+    lastWorkspaceFolder: null,
+    recentFolders: [],
   },
   effectiveTheme: "dark",
   loaded: false,
@@ -49,7 +53,15 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     try {
       const settings = await tauriApi.getSettings();
       const effectiveTheme = applyThemeToDocument(settings.theme);
-      set({ settings, effectiveTheme, loaded: true });
+      set({
+        settings: {
+          ...settings,
+          lastWorkspaceFolder: settings.lastWorkspaceFolder ?? null,
+          recentFolders: settings.recentFolders ?? [],
+        },
+        effectiveTheme,
+        loaded: true,
+      });
     } catch {
       const effectiveTheme = applyThemeToDocument(get().settings.theme);
       set({ effectiveTheme, loaded: true });
@@ -79,5 +91,21 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     const idx = order.indexOf(current.theme as ThemePreference);
     const nextTheme = order[(idx + 1) % order.length];
     await get().updateSettings({ ...current, theme: nextTheme });
+  },
+
+  recordWorkspaceFolder: async (folderPath) => {
+    const current = get().settings;
+    let recent = current.recentFolders ?? [];
+    if (folderPath) {
+      recent = [
+        folderPath,
+        ...recent.filter((p) => !pathsEqual(p, folderPath)),
+      ].slice(0, 5);
+    }
+    await get().updateSettings({
+      ...current,
+      lastWorkspaceFolder: folderPath,
+      recentFolders: recent,
+    });
   },
 }));

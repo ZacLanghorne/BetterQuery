@@ -1,6 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { tauriApi } from "../lib/tauri-api";
-import { useWorkspaceStore } from "./useWorkspaceStore";
+import { isTabDirty, useWorkspaceStore } from "./useWorkspaceStore";
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  save: vi.fn().mockResolvedValue("C:\\sql\\saved.sql"),
+  open: vi.fn().mockResolvedValue(null),
+}));
 
 vi.mock("../lib/tauri-api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../lib/tauri-api")>();
@@ -12,6 +17,8 @@ vi.mock("../lib/tauri-api", async (importOriginal) => {
       tabSave: vi.fn().mockImplementation(async (tab) => tab),
       tabDelete: vi.fn().mockResolvedValue(undefined),
       tabsSetActive: vi.fn().mockResolvedValue(undefined),
+      fsReadFile: vi.fn(),
+      fsWriteFile: vi.fn(),
       executeQuery: vi.fn(),
       abortSession: vi.fn().mockResolvedValue({
         aborted: true,
@@ -40,6 +47,7 @@ describe("useWorkspaceStore", () => {
       preferredSessionMode: false,
       preferredLocation: "US",
       pendingGuardConfirmation: null,
+      pendingCloseDirtyTabId: null,
     });
     vi.clearAllMocks();
   });
@@ -55,6 +63,7 @@ describe("useWorkspaceStore", () => {
         location: "EU",
         maxBytesBilled: null,
         rowLimit: 500,
+        filePath: null,
         isActive: true,
         updatedAt: 100,
       },
@@ -257,5 +266,59 @@ describe("useWorkspaceStore", () => {
     expect(tauriApi.executeQuery).toHaveBeenLastCalledWith(
       expect.objectContaining({ rowLimit: -1 })
     );
+  });
+
+  it("deduplicates opened files, tracks dirty state, saves, syncs renames, and guards closing dirty tabs", async () => {
+    await useWorkspaceStore.getState().initTabs("p1", "US");
+
+    vi.mocked(tauriApi.fsReadFile).mockResolvedValueOnce({
+      path: "C:\\sql\\models\\daily.sql",
+      name: "daily.sql",
+      content: "SELECT 1;",
+      modifiedAt: 100,
+      sizeBytes: 9,
+    });
+
+    const tabId = await useWorkspaceStore
+      .getState()
+      .openFileInTab("C:\\sql\\models\\daily.sql");
+    // Reopening same path (case-insensitive) reuses existing tab
+    const againId = await useWorkspaceStore
+      .getState()
+      .openFileInTab("c:/sql/models/daily.sql");
+    expect(againId).toBe(tabId);
+    expect(tauriApi.fsReadFile).toHaveBeenCalledTimes(1);
+
+    let tab = useWorkspaceStore.getState().tabs.find((t) => t.id === tabId)!;
+    expect(isTabDirty(tab)).toBe(false);
+
+    // Editing makes tab dirty and triggers unsaved close guard
+    useWorkspaceStore.getState().setTabSql(tabId, "SELECT 2;");
+    tab = useWorkspaceStore.getState().tabs.find((t) => t.id === tabId)!;
+    expect(isTabDirty(tab)).toBe(true);
+
+    await useWorkspaceStore.getState().requestCloseTab(tabId);
+    expect(useWorkspaceStore.getState().pendingCloseDirtyTabId).toBe(tabId);
+
+    // Cancel close & save directly to file
+    await useWorkspaceStore.getState().confirmCloseDirtyTab("cancel");
+    expect(useWorkspaceStore.getState().pendingCloseDirtyTabId).toBeNull();
+
+    vi.mocked(tauriApi.fsWriteFile).mockResolvedValueOnce({
+      path: "C:\\sql\\models\\daily.sql",
+      name: "daily.sql",
+      modifiedAt: 200,
+      sizeBytes: 9,
+    });
+    await useWorkspaceStore.getState().saveTab(tabId);
+    tab = useWorkspaceStore.getState().tabs.find((t) => t.id === tabId)!;
+    expect(isTabDirty(tab)).toBe(false);
+
+    // Rename parent folder updates tab filePath
+    useWorkspaceStore
+      .getState()
+      .syncRenamedPath("C:\\sql\\models", "C:\\sql\\curated", true);
+    tab = useWorkspaceStore.getState().tabs.find((t) => t.id === tabId)!;
+    expect(tab.filePath).toBe("C:\\sql\\curated\\daily.sql");
   });
 });

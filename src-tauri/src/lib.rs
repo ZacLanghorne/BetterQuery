@@ -3,6 +3,7 @@ pub mod bigquery;
 pub mod commands;
 pub mod db;
 pub mod error;
+pub mod fs_workspace;
 pub mod indexer;
 pub mod results;
 pub mod state;
@@ -81,6 +82,16 @@ pub fn run() {
             commands::explorer::explorer_preview_table,
             commands::favourites::favourites_list,
             commands::favourites::favourites_toggle,
+            commands::files::fs_list_directory,
+            commands::files::fs_search_files,
+            commands::files::fs_read_file,
+            commands::files::fs_write_file,
+            commands::files::fs_create_file,
+            commands::files::fs_create_folder,
+            commands::files::fs_rename_entry,
+            commands::files::fs_delete_entry,
+            commands::files::fs_stat_file,
+            commands::files::fs_reveal_in_explorer,
         ])
         .run(tauri::generate_context!())
         .expect("error while running BetterQuery");

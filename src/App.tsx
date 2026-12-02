@@ -1,44 +1,66 @@
+import { Database, FolderTree } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { ConnectionModal } from "./components/ConnectionModal";
 import { CostGuardModal } from "./components/editor/CostGuardModal";
 import { EditorToolbar } from "./components/editor/EditorToolbar";
 import { SqlEditor } from "./components/editor/SqlEditor";
 import { TabBar } from "./components/editor/TabBar";
+import { UnsavedChangesModal } from "./components/editor/UnsavedChangesModal";
 import { DatabaseExplorer } from "./components/explorer/DatabaseExplorer";
 import { QuickSearchModal } from "./components/explorer/QuickSearchModal";
+import { FileExplorer } from "./components/files/FileExplorer";
 import { HeaderBar } from "./components/HeaderBar";
 import { ResultsPanel } from "./components/results/ResultsPanel";
 import { SettingsModal } from "./components/SettingsModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
+import { tauriApi } from "./lib/tauri-api";
 import { useAuthStore } from "./store/useAuthStore";
 import { useExplorerStore } from "./store/useExplorerStore";
+import { useFilesStore } from "./store/useFilesStore";
 import { useSettingsStore } from "./store/useSettingsStore";
 import { useWorkspaceStore } from "./store/useWorkspaceStore";
 
 export function App() {
   const { init: initAuth, profile, loading: authLoading } = useAuthStore();
-  const { init: initSettings } = useSettingsStore();
+  const {
+    init: initSettings,
+    loaded: settingsLoaded,
+    settings,
+  } = useSettingsStore();
   const {
     tabs,
     initTabs,
     initialized: tabsInitialized,
     createTab,
-    closeTab,
+    requestCloseTab,
     selectTab,
+    saveTab,
+    saveTabAs,
     activeTabId,
   } = useWorkspaceStore();
   const { initExplorer, loadProjects, setQuickSearchOpen } = useExplorerStore();
+  const {
+    rootPath,
+    openFolder,
+    pickAndOpenFolder,
+    pickAndOpenFile,
+    refreshAllOpenDirs,
+  } = useFilesStore();
 
   const [connectionOpen, setConnectionOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarMode, setSidebarMode] = useState<"bigquery" | "files">(
+    "bigquery"
+  );
   const [sidebarWidth, setSidebarWidth] = useState(290);
   const [editorRatio, setEditorRatio] = useState(0.52);
 
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const draggingVerticalRef = useRef(false);
   const draggingSidebarRef = useRef(false);
+  const restoredFolderRef = useRef(false);
 
   useEffect(() => {
     void initAuth();
@@ -64,6 +86,22 @@ export function App() {
     }
   }, [authLoading, tabsInitialized, profile?.id, profile?.defaultLocation, initTabs]);
 
+  // Restore last opened workspace folder on startup if it still exists on disk
+  useEffect(() => {
+    if (!settingsLoaded || restoredFolderRef.current) return;
+    restoredFolderRef.current = true;
+    const last = settings.lastWorkspaceFolder;
+    if (!last) return;
+    void tauriApi
+      .fsStatFile(last)
+      .then((st) => {
+        if (st.exists) {
+          void openFolder(last, false);
+        }
+      })
+      .catch(() => {});
+  }, [settingsLoaded, settings.lastWorkspaceFolder, openFolder]);
+
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -75,12 +113,37 @@ export function App() {
       } else if (key === "b") {
         e.preventDefault();
         setSidebarOpen((s) => !s);
+      } else if (key === "e" && e.shiftKey) {
+        e.preventDefault();
+        setSidebarOpen(true);
+        setSidebarMode((m) => (m === "files" ? "bigquery" : "files"));
+      } else if (key === "o" && e.shiftKey) {
+        e.preventDefault();
+        void pickAndOpenFolder().then((opened) => {
+          if (opened) {
+            setSidebarOpen(true);
+            setSidebarMode("files");
+          }
+        });
+      } else if (key === "o") {
+        e.preventDefault();
+        void pickAndOpenFile();
+      } else if (key === "s" && e.shiftKey && activeTabId) {
+        e.preventDefault();
+        void saveTabAs(activeTabId, rootPath).then((saved) => {
+          if (saved && rootPath) void refreshAllOpenDirs();
+        });
+      } else if (key === "s" && activeTabId) {
+        e.preventDefault();
+        void saveTab(activeTabId, rootPath).then((saved) => {
+          if (saved && rootPath) void refreshAllOpenDirs();
+        });
       } else if (key === "t") {
         e.preventDefault();
         void createTab();
       } else if (key === "w" && activeTabId) {
         e.preventDefault();
-        void closeTab(activeTabId);
+        void requestCloseTab(activeTabId);
       } else if (e.key === "Tab" && tabs.length > 1) {
         e.preventDefault();
         const curIdx = tabs.findIndex((t) => t.id === activeTabId);
@@ -97,7 +160,20 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [createTab, closeTab, selectTab, tabs, activeTabId, setQuickSearchOpen]);
+  }, [
+    createTab,
+    requestCloseTab,
+    selectTab,
+    saveTab,
+    saveTabAs,
+    tabs,
+    activeTabId,
+    rootPath,
+    pickAndOpenFolder,
+    pickAndOpenFile,
+    refreshAllOpenDirs,
+    setQuickSearchOpen,
+  ]);
 
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
@@ -138,8 +214,46 @@ export function App() {
       <div className="flex min-h-0 flex-1">
         {sidebarOpen && (
           <>
-            <div style={{ width: sidebarWidth }} className="h-full shrink-0">
-              <DatabaseExplorer />
+            <div
+              style={{ width: sidebarWidth }}
+              className="flex h-full shrink-0 flex-col border-r border-zinc-800 bg-zinc-950"
+            >
+              {/* Left Sidebar Mode Switcher (BigQuery Explorer vs Local Files) */}
+              <div className="grid shrink-0 grid-cols-2 border-b border-zinc-800 bg-zinc-900/40 p-1 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setSidebarMode("bigquery")}
+                  className={`flex items-center justify-center gap-1.5 rounded py-1 font-medium transition ${
+                    sidebarMode === "bigquery"
+                      ? "bg-zinc-800 text-zinc-100 shadow-xs"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  <Database className="h-3.5 w-3.5 text-sky-400" />
+                  <span>BigQuery</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSidebarMode("files")}
+                  title="Local Workspace Files (Ctrl+Shift+E)"
+                  className={`flex items-center justify-center gap-1.5 rounded py-1 font-medium transition ${
+                    sidebarMode === "files"
+                      ? "bg-zinc-800 text-zinc-100 shadow-xs"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  <FolderTree className="h-3.5 w-3.5 text-amber-400" />
+                  <span>Files</span>
+                </button>
+              </div>
+
+              <div className="min-h-0 flex-1">
+                {sidebarMode === "bigquery" ? (
+                  <DatabaseExplorer />
+                ) : (
+                  <FileExplorer />
+                )}
+              </div>
             </div>
             <div
               onMouseDown={() => {
@@ -185,6 +299,7 @@ export function App() {
 
       <QuickSearchModal />
       <CostGuardModal />
+      <UnsavedChangesModal />
       <ShortcutsModal
         openModal={shortcutsOpen}
         onClose={() => setShortcutsOpen(false)}

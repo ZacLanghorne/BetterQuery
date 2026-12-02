@@ -62,6 +62,10 @@ pub struct AppSettings {
     #[serde(default = "default_row_limit_value")]
     pub default_row_limit: Option<i64>,
     pub theme: String,
+    #[serde(default)]
+    pub last_workspace_folder: Option<String>,
+    #[serde(default)]
+    pub recent_folders: Vec<String>,
 }
 
 impl Default for AppSettings {
@@ -71,6 +75,8 @@ impl Default for AppSettings {
             default_max_bytes_billed: None,
             default_row_limit: Some(200),
             theme: "dark".to_string(),
+            last_workspace_folder: None,
+            recent_folders: Vec::new(),
         }
     }
 }
@@ -88,6 +94,7 @@ pub struct WorkspaceTab {
     pub location: String,
     pub max_bytes_billed: Option<i64>,
     pub row_limit: Option<i64>,
+    pub file_path: Option<String>,
     pub is_active: bool,
     pub updated_at: i64,
 }
@@ -301,13 +308,13 @@ pub fn list_tabs(db: &Database, profile_id: Option<&str>) -> Result<Vec<Workspac
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
             "SELECT id, profile_id, title, sql_content, sort_order, location,
-                    max_bytes_billed, row_limit, is_active, updated_at
+                    max_bytes_billed, row_limit, file_path, is_active, updated_at
              FROM tabs
              WHERE (?1 IS NULL OR profile_id = ?1 OR profile_id IS NULL)
              ORDER BY sort_order ASC, updated_at ASC",
         )?;
         let rows = stmt.query_map(params![profile_id], |r| {
-            let active_int: i64 = r.get(8)?;
+            let active_int: i64 = r.get(9)?;
             Ok(WorkspaceTab {
                 id: r.get(0)?,
                 profile_id: r.get(1)?,
@@ -317,8 +324,9 @@ pub fn list_tabs(db: &Database, profile_id: Option<&str>) -> Result<Vec<Workspac
                 location: r.get(5)?,
                 max_bytes_billed: r.get(6)?,
                 row_limit: r.get(7)?,
+                file_path: r.get(8)?,
                 is_active: active_int != 0,
-                updated_at: r.get(9)?,
+                updated_at: r.get(10)?,
             })
         })?;
         let mut tabs = Vec::new();
@@ -338,8 +346,8 @@ pub fn upsert_tab(db: &Database, mut tab: WorkspaceTab) -> Result<WorkspaceTab, 
         conn.execute(
             "INSERT INTO tabs (
                 id, profile_id, title, sql_content, sort_order, location,
-                max_bytes_billed, row_limit, is_active, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                max_bytes_billed, row_limit, file_path, is_active, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET
                 profile_id = excluded.profile_id,
                 title = excluded.title,
@@ -348,6 +356,7 @@ pub fn upsert_tab(db: &Database, mut tab: WorkspaceTab) -> Result<WorkspaceTab, 
                 location = excluded.location,
                 max_bytes_billed = excluded.max_bytes_billed,
                 row_limit = excluded.row_limit,
+                file_path = excluded.file_path,
                 is_active = excluded.is_active,
                 updated_at = excluded.updated_at",
             params![
@@ -359,6 +368,7 @@ pub fn upsert_tab(db: &Database, mut tab: WorkspaceTab) -> Result<WorkspaceTab, 
                 tab.location,
                 tab.max_bytes_billed,
                 tab.row_limit,
+                tab.file_path,
                 if tab.is_active { 1 } else { 0 },
                 tab.updated_at,
             ],
@@ -520,6 +530,8 @@ mod tests {
                 default_max_bytes_billed: Some(1_073_741_824),
                 default_row_limit: Some(500),
                 theme: "light".to_string(),
+                last_workspace_folder: Some(r"C:\sql\analytics".to_string()),
+                recent_folders: vec![r"C:\sql\analytics".to_string()],
             },
         )
         .expect("save settings");
@@ -529,6 +541,10 @@ mod tests {
         let loaded = get_settings(&db).expect("load settings");
         assert!((loaded.cost_per_tib_usd - 7.50).abs() < f64::EPSILON);
         assert_eq!(loaded.default_row_limit, Some(500));
+        assert_eq!(
+            loaded.last_workspace_folder.as_deref(),
+            Some(r"C:\sql\analytics")
+        );
     }
 
     #[test]
@@ -547,6 +563,7 @@ mod tests {
                 location: "US".into(),
                 max_bytes_billed: None,
                 row_limit: Some(500),
+                file_path: Some(r"C:\sql\query_1.sql".into()),
                 is_active: true,
                 updated_at: 0,
             },
@@ -564,6 +581,7 @@ mod tests {
                 location: "EU".into(),
                 max_bytes_billed: None,
                 row_limit: Some(-1),
+                file_path: None,
                 is_active: true,
                 updated_at: 0,
             },
@@ -574,8 +592,10 @@ mod tests {
         assert_eq!(tabs.len(), 2);
         assert!(!tabs[0].is_active);
         assert_eq!(tabs[0].row_limit, Some(500));
+        assert_eq!(tabs[0].file_path.as_deref(), Some(r"C:\sql\query_1.sql"));
         assert!(tabs[1].is_active);
         assert_eq!(tabs[1].row_limit, Some(-1));
+        assert_eq!(tabs[1].file_path, None);
 
         set_active_tab(&db, "t1").expect("activate t1");
         let tabs2 = list_tabs(&db, Some(&profile.id)).expect("list tabs2");

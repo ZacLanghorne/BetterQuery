@@ -40,7 +40,17 @@ const SHORTCUT_GROUPS: {
     ],
   },
   {
-    title: "Explorer & Workspace",
+    title: "Files & Workspace",
+    items: [
+      { keys: "Ctrl + S", description: "Save active script to disk" },
+      { keys: "Ctrl + Shift + S", description: "Save active script as..." },
+      { keys: "Ctrl + O", description: "Open a local SQL file" },
+      { keys: "Ctrl + Shift + O", description: "Open a local workspace folder" },
+      { keys: "Ctrl + Shift + E", description: "Switch sidebar to local Files" },
+    ],
+  },
+  {
+    title: "Explorer & Search",
     items: [
       {
         keys: "Ctrl + K",
@@ -48,7 +58,7 @@ const SHORTCUT_GROUPS: {
       },
       {
         keys: "Ctrl + B",
-        description: "Toggle Database Explorer sidebar",
+        description: "Toggle left sidebar",
       },
       { keys: "Ctrl + ,", description: "Open Workspace Settings" },
       { keys: "Ctrl + /", description: "Show Keyboard Shortcuts" },

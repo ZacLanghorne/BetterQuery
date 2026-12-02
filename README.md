@@ -17,6 +17,7 @@ A fast, modern **Windows 10/11 (x64)** desktop IDE for **Google BigQuery**, buil
 - **Smart Execution (`Ctrl+Enter`):** Runs the highlighted selection if present, or automatically isolates and executes the single statement under your cursor (respecting strings, backticks, comments, `CASE ... END`, and `BEGIN ... END;` scripting blocks). Use `Ctrl+Shift+Enter` to run an entire multi-statement script, and cancel running jobs at any time.
 - **Live Dry-Run Cost & Inline Diagnostics:** Automatic debounced dry runs (`dryRun: true`, `useQueryCache: false`) plus manual trigger (`Ctrl+Shift+D`) display formatted bytes processed and estimated on-demand USD cost (configurable `$/TiB`, defaulting to `$6.25/TiB`), while surfacing BigQuery `[line:col]` errors as inline Monaco red squiggles.
 - **`maximumBytesBilled` Safety Guard:** Configurable global default and per-tab override (including explicit `Unlimited` bypass) with dry-run warning indicators and a pre-flight confirmation dialog before scanning past your cap.
+- **Default Row Limit Safety Net:** Configurable global and per-tab default row cap (defaulting to `200` rows) automatically appended to `SELECT` queries that lack an outer `LIMIT`, shown as an interactive `Auto LIMIT` badge in the toolbar with one-click **Run Unlimited** bypass.
 - **Execution Telemetry & History:** Displays elapsed time, bytes processed, bytes billed, cache hit indicator, and a clickable Job ID linking directly to Google Cloud Console, backed by a searchable **History** tab.
 
 ### BigQuery Session Mode (Per Tab)
@@ -34,6 +35,11 @@ A fast, modern **Windows 10/11 (x64)** desktop IDE for **Google BigQuery**, buil
 - **Instant Cross-Project Search & Hierarchical Filter:** External-content SQLite FTS5 (`search_catalog` + `resource_search_fts`) powers `<25ms` search across all indexed projects via both the `Ctrl+K` Quick Switcher modal and the Explorer sidebar filter (which preserves the `Project -> Dataset -> Resource` tree hierarchy).
 - **Schema-Aware Autocomplete:** Suggests cached projects, datasets, tables/views/routines, and columns (including nested `STRUCT` fields and table aliases).
 - **Persistent Favourites:** Pin projects, datasets, tables, views, or routines in SQLite with quick actions to copy the backticked ID, inspect schema, or preview the top 100 rows (using zero-cost `tabledata.list` for native tables).
+
+### Local Files & Workspace Folders
+- **VS Code–Style Files Explorer (`Ctrl+Shift+E`):** Switch between the **BigQuery** and **Files** sidebars, open any local folder (`Ctrl+Shift+O`) with remembered recent folders and automatic workspace restore on launch, and filter files recursively inside the folder.
+- **File & Folder Operations:** Create new `.sql` scripts, arbitrary files, and folders inline; rename (`F2`) and delete entries with confirmation; copy full/relative paths; and reveal items directly in Windows Explorer.
+- **Direct Disk Save & Dirty Tracking:** Click `.sql` and text files to open them in deduplicated editor tabs with dynamic Monaco language highlighting and a relative path breadcrumb, save directly to disk (`Ctrl+S` / `Ctrl+Shift+S`), reload external changes, and guard unsaved changes (`●`) before closing dirty tabs.
 
 ### Themes & Ergonomics
 - **Dark, Light, and System Themes:** Synchronized Tailwind CSS v4 UI tokens and Monaco Editor themes (`betterquery-dark` / `betterquery-light`).
@@ -62,18 +68,22 @@ BetterQuery/
 │   │   ├── bq-diagnostics.ts           # BigQuery error -> Monaco squiggle mapper
 │   │   ├── bq-statement-splitter.ts    # BigQuery statement splitter for Ctrl+Enter
 │   │   ├── bq-sql-formatter.ts         # BigQuery SQL beautifier (Ctrl+Shift+F)
-│   │   └── explorer-filter-tree.ts     # Hierarchical Explorer search tree builder
+│   │   ├── explorer-filter-tree.ts     # Hierarchical Explorer search tree builder
+│   │   └── path-utils.ts               # Windows path & filename language helpers
 │   ├── store/
 │   │   ├── useAuthStore.ts             # Active profile, ADC detection & OAuth actions
-│   │   ├── useWorkspaceStore.ts        # Tabs, sessions, dry runs, execution & cost guard
+│   │   ├── useWorkspaceStore.ts        # Tabs, sessions, dry runs, execution, cost guard & file saves
 │   │   ├── useExplorerStore.ts         # Virtualized tree state, sync progress & favourites
-│   │   └── useSettingsStore.ts         # Pricing rate, default guard & theme state
+│   │   ├── useFilesStore.ts            # Workspace folder tree, search & file CRUD state
+│   │   └── useSettingsStore.ts         # Pricing rate, default limits/guards, folder & theme state
 │   └── components/
 │       ├── HeaderBar.tsx               # Top bar (sidebar toggle, auth status, Ctrl+K, theme)
 │       ├── ConnectionModal.tsx         # ADC / Service Account / OAuth2 & project setup
-│       ├── SettingsModal.tsx           # Theme, $/TiB rate & default maximumBytesBilled
+│       ├── SettingsModal.tsx           # Theme, $/TiB rate, default row limit & maximumBytesBilled
 │       ├── ShortcutsModal.tsx          # Keyboard shortcuts reference
-│       ├── editor/                     # TabBar, EditorToolbar, SqlEditor, CostGuardModal
+│       ├── editor/                     # TabBar, EditorToolbar, SqlEditor, CostGuardModal,
+│       │                               # UnsavedChangesModal
+│       ├── files/                      # FileExplorer (local folder tree, search & CRUD)
 │       ├── results/                    # ResultsPanel, VirtualDataGrid, CellValueRenderer,
 │       │                               # NestedValueDrawer, ExportMenu, QueryHistoryTab
 │       └── explorer/                   # DatabaseExplorer, FavouritesSection, ResourceTree,
@@ -87,11 +97,12 @@ BetterQuery/
         ├── lib.rs & state.rs           # Tauri app setup & shared AppState
         ├── error.rs                    # Structured IPC error types
         ├── auth/                       # ADC, Service Account JWT, OAuth2 PKCE & keyring
-        ├── bigquery/                   # REST v2 client, jobs, metadata, decoder & error parser
+        ├── bigquery/                   # REST v2 client, jobs, metadata, decoder, error parser & limit rewriter
+        ├── fs_workspace/               # Local workspace folder browsing, search & file I/O
         ├── results/                    # Buffered ResultStore & streaming CSV/JSON exporters
         ├── indexer/                    # Bounded-concurrency background metadata sync
         ├── db/                         # Bundled SQLite (%APPDATA%), migrations & repositories
-        └── commands/                   # Thin Tauri IPC command adapters
+        └── commands/                   # Thin Tauri IPC command adapters (incl. files.rs)
 ```
 
 ---
@@ -168,7 +179,12 @@ See [packaging/winget/README.md](packaging/winget/README.md) for stamping instal
 | `Ctrl + Shift + D` | Trigger BigQuery dry-run estimate & validation |
 | `Ctrl + Shift + F` | Format BigQuery Standard SQL |
 | `Ctrl + K` | Open cross-project fuzzy Quick Search |
-| `Ctrl + B` | Toggle Database Explorer sidebar |
+| `Ctrl + B` | Toggle sidebar |
+| `Ctrl + Shift + E` | Open / focus Local Files sidebar |
+| `Ctrl + O` | Open SQL file from disk |
+| `Ctrl + Shift + O` | Open workspace folder |
+| `Ctrl + S` | Save active tab to disk |
+| `Ctrl + Shift + S` | Save active tab as new file |
 | `Ctrl + T` | Open a new query tab |
 | `Ctrl + W` | Close the active query tab |
 | `Ctrl + Tab` / `Ctrl + Shift + Tab` | Cycle to next / previous tab |

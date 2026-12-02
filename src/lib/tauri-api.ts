@@ -12,6 +12,10 @@ import type {
   DryRunResponse,
   FavouriteItem,
   FavouriteKind,
+  FileReadResult,
+  FileStatResult,
+  FileWriteResult,
+  FsEntry,
   OAuthClientConfig,
   PagedResult,
   QueryExecutionResult,
@@ -197,4 +201,23 @@ export const tauriApi = {
     resourceName?: string | null;
     label?: string | null;
   }) => invoke<boolean>("favourites_toggle", { input }),
+
+  // Filesystem Workspace
+  fsListDirectory: (dirPath: string) =>
+    invoke<FsEntry[]>("fs_list_directory", { dirPath }),
+  fsSearchFiles: (rootPath: string, query: string, limit = 120) =>
+    invoke<FsEntry[]>("fs_search_files", { rootPath, query, limit }),
+  fsReadFile: (path: string) => invoke<FileReadResult>("fs_read_file", { path }),
+  fsWriteFile: (path: string, content: string) =>
+    invoke<FileWriteResult>("fs_write_file", { path, content }),
+  fsCreateFile: (parentDir: string, name: string, initialContent = "") =>
+    invoke<FsEntry>("fs_create_file", { parentDir, name, initialContent }),
+  fsCreateFolder: (parentDir: string, name: string) =>
+    invoke<FsEntry>("fs_create_folder", { parentDir, name }),
+  fsRenameEntry: (oldPath: string, newName: string) =>
+    invoke<FsEntry>("fs_rename_entry", { oldPath, newName }),
+  fsDeleteEntry: (path: string) => invoke<void>("fs_delete_entry", { path }),
+  fsStatFile: (path: string) => invoke<FileStatResult>("fs_stat_file", { path }),
+  fsRevealInExplorer: (path: string) =>
+    invoke<void>("fs_reveal_in_explorer", { path }),
 };

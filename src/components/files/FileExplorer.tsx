@@ -1,0 +1,739 @@
+import {
+  ChevronsDownUp,
+  Copy,
+  ExternalLink,
+  FileCode2,
+  FileJson,
+  FilePlus,
+  FileText,
+  Folder,
+  FolderOpen,
+  FolderPlus,
+  FolderX,
+  Pencil,
+  RefreshCw,
+  Search,
+  Trash2,
+  X,
+} from "lucide-react";
+import { useMemo, useState } from "react";
+import {
+  fileBasename,
+  normalizeWindowsPath,
+  parentDirPath,
+  pathsEqual,
+  relativePathFrom,
+} from "../../lib/path-utils";
+import { normalizeIpcError } from "../../lib/tauri-api";
+import { useFilesStore } from "../../store/useFilesStore";
+import { useSettingsStore } from "../../store/useSettingsStore";
+import { isTabDirty, useWorkspaceStore } from "../../store/useWorkspaceStore";
+import type { FsEntry } from "../../types/ipc";
+
+type InlineDraft =
+  | {
+      kind: "new_sql" | "new_file" | "new_folder";
+      parentDir: string;
+      depth: number;
+    }
+  | {
+      kind: "rename";
+      entry: FsEntry;
+      depth: number;
+    };
+
+interface ContextMenuState {
+  x: number;
+  y: number;
+  entry: FsEntry;
+}
+
+export function FileExplorer() {
+  const {
+    rootPath,
+    expandedDirs,
+    entriesByDir,
+    loadingDirs,
+    selectedPath,
+    selectedIsDir,
+    filterQuery,
+    searchResults,
+    error,
+    openFolder,
+    pickAndOpenFolder,
+    pickAndOpenFile,
+    closeFolder,
+    toggleDir,
+    refreshAllOpenDirs,
+    collapseAll,
+    setSelected,
+    setFilterQuery,
+    createNewFile,
+    createNewFolder,
+    renameEntry,
+    deleteEntry,
+    revealInExplorer,
+  } = useFilesStore();
+
+  const { settings } = useSettingsStore();
+  const { tabs, activeTabId, openFileInTab } = useWorkspaceStore();
+
+  const [inlineDraft, setInlineDraft] = useState<InlineDraft | null>(null);
+  const [draftName, setDraftName] = useState("");
+  const [draftError, setDraftError] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<FsEntry | null>(null);
+
+  const activeTab = tabs.find((t) => t.id === activeTabId);
+
+  const dirtyPaths = useMemo(() => {
+    const set = new Set<string>();
+    for (const t of tabs) {
+      if (t.filePath && isTabDirty(t)) {
+        set.add(normalizeWindowsPath(t.filePath).toLowerCase());
+      }
+    }
+    return set;
+  }, [tabs]);
+
+  const targetCreateDir = useMemo(() => {
+    if (!rootPath) return null;
+    if (!selectedPath) return rootPath;
+    return selectedIsDir ? selectedPath : parentDirPath(selectedPath);
+  }, [rootPath, selectedPath, selectedIsDir]);
+
+  const startCreate = (
+    kind: "new_sql" | "new_file" | "new_folder",
+    parentDir: string,
+    depth = 0
+  ) => {
+    const normParent = normalizeWindowsPath(parentDir);
+    if (!expandedDirs[normParent]) {
+      void toggleDir(normParent);
+    }
+    setContextMenu(null);
+    setDraftError(null);
+    setDraftName(
+      kind === "new_sql"
+        ? "new_query.sql"
+        : kind === "new_file"
+          ? "notes.txt"
+          : "new_folder"
+    );
+    setInlineDraft({ kind, parentDir: normParent, depth });
+  };
+
+  const startRename = (entry: FsEntry, depth = 0) => {
+    setContextMenu(null);
+    setDraftError(null);
+    setDraftName(entry.name);
+    setInlineDraft({ kind: "rename", entry, depth });
+  };
+
+  const commitInlineDraft = async () => {
+    if (!inlineDraft) return;
+    const trimmed = draftName.trim();
+    if (!trimmed) {
+      setInlineDraft(null);
+      return;
+    }
+
+    try {
+      if (inlineDraft.kind === "new_sql") {
+        await createNewFile(inlineDraft.parentDir, trimmed, true);
+      } else if (inlineDraft.kind === "new_file") {
+        await createNewFile(inlineDraft.parentDir, trimmed, false);
+      } else if (inlineDraft.kind === "new_folder") {
+        await createNewFolder(inlineDraft.parentDir, trimmed);
+      } else if (inlineDraft.kind === "rename") {
+        if (trimmed !== inlineDraft.entry.name) {
+          await renameEntry(inlineDraft.entry, trimmed);
+        }
+      }
+      setInlineDraft(null);
+      setDraftError(null);
+    } catch (err) {
+      setDraftError(normalizeIpcError(err).message);
+    }
+  };
+
+  const confirmDelete = async () => {
+    if (!pendingDelete) return;
+    const target = pendingDelete;
+    setPendingDelete(null);
+    try {
+      await deleteEntry(target);
+    } catch (err) {
+      setDraftError(normalizeIpcError(err).message);
+    }
+  };
+
+  // Empty state when no workspace folder is open
+  if (!rootPath) {
+    const recent = settings.recentFolders ?? [];
+    return (
+      <div className="flex h-full flex-col bg-zinc-950 p-3 text-xs">
+        <div className="mb-3 text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
+          Local Workspace
+        </div>
+        <p className="mb-3 leading-relaxed text-zinc-400">
+          Open a folder to browse, create, edit, and save <code className="font-mono-code text-zinc-200">.sql</code> scripts directly on disk.
+        </p>
+
+        <div className="space-y-2">
+          <button
+            type="button"
+            onClick={() => void pickAndOpenFolder()}
+            className="flex w-full items-center justify-center gap-2 rounded-md bg-sky-600 px-3 py-2 text-xs font-medium text-white transition hover:bg-sky-500"
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+            <span>Open Folder...</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void pickAndOpenFile()}
+            className="flex w-full items-center justify-center gap-2 rounded-md border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 transition hover:border-zinc-700 hover:bg-zinc-800"
+          >
+            <FileCode2 className="h-3.5 w-3.5 text-sky-400" />
+            <span>Open SQL File...</span>
+          </button>
+        </div>
+
+        {recent.length > 0 && (
+          <div className="mt-5">
+            <div className="mb-1.5 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
+              Recent Folders
+            </div>
+            <div className="space-y-1">
+              {recent.map((folder) => (
+                <button
+                  key={folder}
+                  type="button"
+                  onClick={() => void openFolder(folder, true)}
+                  title={folder}
+                  className="flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left hover:bg-zinc-900"
+                >
+                  <Folder className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                  <div className="min-w-0">
+                    <div className="truncate font-medium text-zinc-200">
+                      {fileBasename(folder)}
+                    </div>
+                    <div className="truncate text-[10px] text-zinc-500">
+                      {folder}
+                    </div>
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const renderInlineInput = (depth: number) => {
+    if (!inlineDraft || inlineDraft.kind === "rename") return null;
+    return (
+      <div
+        style={{ paddingLeft: depth * 14 + 10 }}
+        className="flex items-center gap-1.5 bg-zinc-900/70 py-1 pr-2"
+      >
+        {inlineDraft.kind === "new_folder" ? (
+          <Folder className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+        ) : (
+          <FileCode2 className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+        )}
+        <input
+          type="text"
+          autoFocus
+          value={draftName}
+          onFocus={(e) => e.currentTarget.select()}
+          onChange={(e) => setDraftName(e.target.value)}
+          onBlur={() => void commitInlineDraft()}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              void commitInlineDraft();
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              setInlineDraft(null);
+              setDraftError(null);
+            }
+          }}
+          className="min-w-0 flex-1 rounded bg-zinc-950 px-1.5 py-0.5 text-xs text-zinc-100 outline-none ring-1 ring-sky-500"
+        />
+      </div>
+    );
+  };
+
+  const renderDirChildren = (dirPath: string, depth: number) => {
+    const entries = entriesByDir[dirPath] ?? [];
+    const isLoading = Boolean(loadingDirs[dirPath]);
+    const showCreateHere =
+      inlineDraft &&
+      inlineDraft.kind !== "rename" &&
+      pathsEqual(inlineDraft.parentDir, dirPath);
+
+    return (
+      <>
+        {showCreateHere && renderInlineInput(depth)}
+        {isLoading && entries.length === 0 && (
+          <div
+            style={{ paddingLeft: depth * 14 + 14 }}
+            className="py-1 text-[11px] italic text-zinc-500"
+          >
+            Loading...
+          </div>
+        )}
+        {entries.map((entry) => {
+          const norm = normalizeWindowsPath(entry.path);
+          const isOpen = entry.isDir && Boolean(expandedDirs[norm]);
+          const isRenaming =
+            inlineDraft?.kind === "rename" &&
+            pathsEqual(inlineDraft.entry.path, entry.path);
+          const isSelected = pathsEqual(selectedPath, entry.path);
+          const isActiveFile =
+            !entry.isDir && pathsEqual(activeTab?.filePath, entry.path);
+          const isDirty =
+            !entry.isDir && dirtyPaths.has(norm.toLowerCase());
+
+          return (
+            <div key={entry.path}>
+              <div
+                style={{ paddingLeft: depth * 14 + 8 }}
+                onClick={() => {
+                  setSelected(entry.path, entry.isDir);
+                  if (entry.isDir) {
+                    void toggleDir(entry.path);
+                  } else {
+                    void openFileInTab(entry.path);
+                  }
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setSelected(entry.path, entry.isDir);
+                  setContextMenu({ x: e.clientX, y: e.clientY, entry });
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "F2") {
+                    e.preventDefault();
+                    startRename(entry, depth);
+                  }
+                }}
+                tabIndex={0}
+                className={`group flex cursor-pointer items-center justify-between gap-1 py-1 pr-2 text-xs outline-none ${
+                  isActiveFile
+                    ? "bg-sky-500/15 text-sky-100"
+                    : isSelected
+                      ? "bg-zinc-900 text-zinc-100"
+                      : "text-zinc-300 hover:bg-zinc-900/70"
+                }`}
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                  {entry.isDir ? (
+                    isOpen ? (
+                      <FolderOpen className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                    ) : (
+                      <Folder className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                    )
+                  ) : (
+                    <FileIcon entry={entry} />
+                  )}
+
+                  {isRenaming ? (
+                    <input
+                      type="text"
+                      autoFocus
+                      value={draftName}
+                      onClick={(e) => e.stopPropagation()}
+                      onFocus={(e) => e.currentTarget.select()}
+                      onChange={(e) => setDraftName(e.target.value)}
+                      onBlur={() => void commitInlineDraft()}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void commitInlineDraft();
+                        } else if (e.key === "Escape") {
+                          e.preventDefault();
+                          setInlineDraft(null);
+                          setDraftError(null);
+                        }
+                      }}
+                      className="min-w-0 flex-1 rounded bg-zinc-950 px-1.5 py-0.5 text-xs text-zinc-100 outline-none ring-1 ring-sky-500"
+                    />
+                  ) : (
+                    <>
+                      <span className="truncate">{entry.name}</span>
+                      {isDirty && (
+                        <span
+                          title="Unsaved changes"
+                          className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400"
+                        />
+                      )}
+                    </>
+                  )}
+                </div>
+
+                {!isRenaming && (
+                  <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
+                    {entry.isDir && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            startCreate("new_sql", entry.path, depth + 1);
+                          }}
+                          title="New SQL Script"
+                          className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                        >
+                          <FileCode2 className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            startCreate("new_folder", entry.path, depth + 1);
+                          }}
+                          title="New Folder"
+                          className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                        >
+                          <FolderPlus className="h-3 w-3" />
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        startRename(entry, depth);
+                      }}
+                      title="Rename (F2)"
+                      className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                    >
+                      <Pencil className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setPendingDelete(entry);
+                      }}
+                      title="Delete"
+                      className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-rose-400"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {entry.isDir && isOpen && renderDirChildren(norm, depth + 1)}
+            </div>
+          );
+        })}
+      </>
+    );
+  };
+
+  return (
+    <div
+      onClick={() => setContextMenu(null)}
+      className="relative flex h-full flex-col bg-zinc-950"
+    >
+      {/* Folder Toolbar */}
+      <div className="flex h-9 shrink-0 items-center justify-between gap-1 border-b border-zinc-800 px-2.5">
+        <span
+          title={rootPath}
+          className="truncate text-[11px] font-semibold tracking-wide text-zinc-200 uppercase"
+        >
+          {fileBasename(rootPath)}
+        </span>
+
+        <div className="flex shrink-0 items-center gap-0.5">
+          <button
+            type="button"
+            onClick={() =>
+              targetCreateDir && startCreate("new_sql", targetCreateDir, 0)
+            }
+            title="New SQL Script"
+            className="rounded p-1 text-zinc-400 hover:bg-zinc-900 hover:text-sky-400"
+          >
+            <FileCode2 className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              targetCreateDir && startCreate("new_file", targetCreateDir, 0)
+            }
+            title="New File"
+            className="rounded p-1 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100"
+          >
+            <FilePlus className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              targetCreateDir && startCreate("new_folder", targetCreateDir, 0)
+            }
+            title="New Folder"
+            className="rounded p-1 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100"
+          >
+            <FolderPlus className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => void refreshAllOpenDirs()}
+            title="Refresh Files"
+            className="rounded p-1 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={collapseAll}
+            title="Collapse Folders"
+            className="rounded p-1 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100"
+          >
+            <ChevronsDownUp className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => void pickAndOpenFolder()}
+            title="Open Different Folder (Ctrl+Shift+O)"
+            className="rounded p-1 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100"
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => void closeFolder()}
+            title="Close Folder"
+            className="rounded p-1 text-zinc-400 hover:bg-zinc-900 hover:text-rose-400"
+          >
+            <FolderX className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {/* Filter Input */}
+      <div className="border-b border-zinc-800 p-2">
+        <div className="relative">
+          <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-zinc-500" />
+          <input
+            type="text"
+            value={filterQuery}
+            onChange={(e) => void setFilterQuery(e.target.value)}
+            placeholder="Filter files in folder..."
+            className="w-full rounded-md border border-zinc-800 bg-zinc-900 py-1.5 pr-7 pl-8 text-xs text-zinc-200 placeholder:text-zinc-600 focus:border-sky-500 focus:outline-none"
+          />
+          {filterQuery && (
+            <button
+              type="button"
+              onClick={() => void setFilterQuery("")}
+              className="absolute top-1.5 right-1.5 rounded p-0.5 text-zinc-500 hover:text-zinc-200"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {(error || draftError) && (
+        <div className="flex items-center justify-between gap-2 border-b border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300">
+          <span className="truncate">{draftError ?? error}</span>
+          <button
+            type="button"
+            onClick={() => setDraftError(null)}
+            className="shrink-0 text-rose-300 hover:text-white"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>
+      )}
+
+      {/* File Tree or Filtered Results */}
+      <div className="min-h-0 flex-1 overflow-auto py-1">
+        {filterQuery.trim() ? (
+          searchResults.length === 0 ? (
+            <div className="px-3 py-6 text-center text-xs text-zinc-500">
+              No matching files for &quot;{filterQuery}&quot;.
+            </div>
+          ) : (
+            searchResults.map((item) => {
+              const isActive = pathsEqual(activeTab?.filePath, item.path);
+              return (
+                <div
+                  key={item.path}
+                  onClick={() => {
+                    if (item.isDir) {
+                      void toggleDir(item.path);
+                    } else {
+                      void openFileInTab(item.path);
+                    }
+                  }}
+                  className={`flex cursor-pointer items-center gap-2 px-3 py-1.5 text-xs ${
+                    isActive
+                      ? "bg-sky-500/15 text-sky-100"
+                      : "text-zinc-300 hover:bg-zinc-900/70"
+                  }`}
+                >
+                  {item.isDir ? (
+                    <Folder className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                  ) : (
+                    <FileIcon entry={item} />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate">{item.name}</div>
+                    <div className="truncate text-[10px] text-zinc-500">
+                      {relativePathFrom(item.path, rootPath)}
+                    </div>
+                  </div>
+                </div>
+              );
+            })
+          )
+        ) : (
+          renderDirChildren(rootPath, 0)
+        )}
+      </div>
+
+      {/* Right-Click Context Menu */}
+      {contextMenu && (
+        <div
+          style={{ top: contextMenu.y, left: contextMenu.x }}
+          onClick={(e) => e.stopPropagation()}
+          className="fixed z-50 w-48 rounded-lg border border-zinc-800 bg-zinc-950 py-1 text-xs shadow-2xl"
+        >
+          {contextMenu.entry.isDir && (
+            <>
+              <button
+                type="button"
+                onClick={() => startCreate("new_sql", contextMenu.entry.path, 1)}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-zinc-200 hover:bg-zinc-900"
+              >
+                <FileCode2 className="h-3.5 w-3.5 text-sky-400" />
+                <span>New SQL Script</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => startCreate("new_file", contextMenu.entry.path, 1)}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-zinc-200 hover:bg-zinc-900"
+              >
+                <FilePlus className="h-3.5 w-3.5 text-zinc-400" />
+                <span>New File</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => startCreate("new_folder", contextMenu.entry.path, 1)}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-zinc-200 hover:bg-zinc-900"
+              >
+                <FolderPlus className="h-3.5 w-3.5 text-amber-400" />
+                <span>New Folder</span>
+              </button>
+              <div className="my-1 h-px bg-zinc-800" />
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => startRename(contextMenu.entry, 0)}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-zinc-200 hover:bg-zinc-900"
+          >
+            <Pencil className="h-3.5 w-3.5 text-zinc-400" />
+            <span>Rename</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              void navigator.clipboard.writeText(contextMenu.entry.path);
+              setContextMenu(null);
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-zinc-200 hover:bg-zinc-900"
+          >
+            <Copy className="h-3.5 w-3.5 text-zinc-400" />
+            <span>Copy Full Path</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              void navigator.clipboard.writeText(
+                relativePathFrom(contextMenu.entry.path, rootPath)
+              );
+              setContextMenu(null);
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-zinc-200 hover:bg-zinc-900"
+          >
+            <Copy className="h-3.5 w-3.5 text-zinc-400" />
+            <span>Copy Relative Path</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              void revealInExplorer(contextMenu.entry.path);
+              setContextMenu(null);
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-zinc-200 hover:bg-zinc-900"
+          >
+            <ExternalLink className="h-3.5 w-3.5 text-zinc-400" />
+            <span>Reveal in File Explorer</span>
+          </button>
+          <div className="my-1 h-px bg-zinc-800" />
+          <button
+            type="button"
+            onClick={() => {
+              const target = contextMenu.entry;
+              setContextMenu(null);
+              setPendingDelete(target);
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-rose-400 hover:bg-zinc-900"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            <span>Delete</span>
+          </button>
+        </div>
+      )}
+
+      {/* Delete Confirmation Modal */}
+      {pendingDelete && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-sm rounded-xl border border-zinc-800 bg-zinc-950 p-5 text-xs shadow-2xl">
+            <h3 className="text-sm font-semibold text-zinc-100">
+              Delete {pendingDelete.isDir ? "Folder" : "File"}?
+            </h3>
+            <p className="mt-2 text-zinc-400">
+              Are you sure you want to permanently delete{" "}
+              <strong className="text-zinc-100">{pendingDelete.name}</strong>
+              {pendingDelete.isDir ? " and all of its contents" : ""}?
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDelete(null)}
+                className="rounded-md px-3 py-1.5 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void confirmDelete()}
+                className="rounded-md bg-rose-600 px-3.5 py-1.5 font-medium text-white hover:bg-rose-500"
+              >
+                Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function FileIcon({ entry }: { entry: FsEntry }) {
+  if (entry.isSql) {
+    return <FileCode2 className="h-3.5 w-3.5 shrink-0 text-sky-400" />;
+  }
+  if (entry.extension === "json") {
+    return <FileJson className="h-3.5 w-3.5 shrink-0 text-amber-400" />;
+  }
+  return <FileText className="h-3.5 w-3.5 shrink-0 text-zinc-400" />;
+}

@@ -9,7 +9,9 @@ import {
   BIGQUERY_LANGUAGE_ID,
   ensureMonacoBigQuerySetup,
 } from "../../lib/bq-sql-language";
+import { languageIdForFilename } from "../../lib/path-utils";
 import { useAuthStore } from "../../store/useAuthStore";
+import { useFilesStore } from "../../store/useFilesStore";
 import { useSettingsStore } from "../../store/useSettingsStore";
 import { useWorkspaceStore } from "../../store/useWorkspaceStore";
 
@@ -139,6 +141,42 @@ export function SqlEditor() {
       },
     });
 
+    instance.addAction({
+      id: "betterquery.save-file",
+      label: "Save Script",
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS],
+      run: () => {
+        const id = activeTabIdRef.current;
+        if (!id) return;
+        const root = useFilesStore.getState().rootPath;
+        void useWorkspaceStore
+          .getState()
+          .saveTab(id, root)
+          .then((saved) => {
+            if (saved && root) void useFilesStore.getState().refreshAllOpenDirs();
+          });
+      },
+    });
+
+    instance.addAction({
+      id: "betterquery.save-file-as",
+      label: "Save Script As...",
+      keybindings: [
+        monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyS,
+      ],
+      run: () => {
+        const id = activeTabIdRef.current;
+        if (!id) return;
+        const root = useFilesStore.getState().rootPath;
+        void useWorkspaceStore
+          .getState()
+          .saveTabAs(id, root)
+          .then((saved) => {
+            if (saved && root) void useFilesStore.getState().refreshAllOpenDirs();
+          });
+      },
+    });
+
     const contentSub = instance.onDidChangeModelContent(() => {
       const id = activeTabIdRef.current;
       const model = instance.getModel();
@@ -217,17 +255,23 @@ export function SqlEditor() {
       }
     }
 
+    const langId = languageIdForFilename(activeTab.filePath ?? activeTab.title);
     let targetEntry = modelsRef.current.get(activeTab.id);
     if (!targetEntry) {
       const uri = monaco.Uri.parse(`inmemory://betterquery/${activeTab.id}.sql`);
       const existingByUri = monaco.editor.getModel(uri);
       const model =
         existingByUri ??
-        monaco.editor.createModel(activeTab.sql, BIGQUERY_LANGUAGE_ID, uri);
+        monaco.editor.createModel(activeTab.sql, langId || BIGQUERY_LANGUAGE_ID, uri);
       targetEntry = { model, viewState: null };
       modelsRef.current.set(activeTab.id, targetEntry);
-    } else if (targetEntry.model.getValue() !== activeTab.sql) {
-      targetEntry.model.setValue(activeTab.sql);
+    } else {
+      if (targetEntry.model.getValue() !== activeTab.sql) {
+        targetEntry.model.setValue(activeTab.sql);
+      }
+      if (targetEntry.model.getLanguageId() !== langId) {
+        monaco.editor.setModelLanguage(targetEntry.model, langId);
+      }
     }
 
     if (instance.getModel() !== targetEntry.model) {

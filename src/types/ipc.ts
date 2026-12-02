@@ -43,6 +43,8 @@ export interface AppSettings {
   defaultMaxBytesBilled: number | null;
   defaultRowLimit: number | null;
   theme: string;
+  lastWorkspaceFolder: string | null;
+  recentFolders: string[];
 }
 
 export interface WorkspaceTab {
@@ -54,6 +56,7 @@ export interface WorkspaceTab {
   location: string;
   maxBytesBilled: number | null;
   rowLimit: number | null;
+  filePath: string | null;
   isActive: boolean;
   updatedAt: number;
 }
@@ -237,6 +240,37 @@ export interface FavouriteItem {
   resourceName: string | null;
   label: string | null;
   createdAt: number;
+}
+
+export interface FsEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  extension: string | null;
+  sizeBytes: number | null;
+  modifiedAt: number | null;
+  isSql: boolean;
+}
+
+export interface FileReadResult {
+  path: string;
+  name: string;
+  content: string;
+  modifiedAt: number | null;
+  sizeBytes: number;
+}
+
+export interface FileWriteResult {
+  path: string;
+  name: string;
+  modifiedAt: number | null;
+  sizeBytes: number;
+}
+
+export interface FileStatResult {
+  exists: boolean;
+  modifiedAt: number | null;
+  sizeBytes: number | null;
 }
 
 export interface BackendErrorPayload {
