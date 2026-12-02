@@ -1,0 +1,176 @@
+# BetterQuery
+
+A fast, modern **Windows 10/11 (x64)** desktop IDE for **Google BigQuery**, built with **Tauri v2** (Rust backend + React 19 + TypeScript + Vite + Tailwind CSS v4), **Monaco Editor**, and an embedded **SQLite** metadata & workspace cache.
+
+---
+
+## Features
+
+### Authentication & Connection Management
+- **Google Application Default Credentials (ADC):** Zero-friction default resolving `GOOGLE_APPLICATION_CREDENTIALS` or `%APPDATA%\gcloud\application_default_credentials.json` (supporting both `authorized_user` and `service_account` formats).
+- **Service Account JSON:** Load any `.json` key file; only the file path is stored in SQLite while RS256 JWTs are signed on demand.
+- **Browser OAuth2 (PKCE):** Built-in desktop OAuth2 flow with loopback callback, sensible default Client ID (overridable per profile in Connection Settings), and refresh tokens stored securely in **Windows Credential Manager** via `keyring`.
+- **Multi-Project Configuration:** Configure your default billing project, default processing location (`US`, `EU`, regional locations), and a list of visible GCP projects.
+
+### SQL Editor, Dry Runs & Cost Safety
+- **Multi-Tab Monaco Editor:** Independent Monaco models per tab preserving cursor position, scroll state, and undo history, with BigQuery Standard SQL syntax highlighting and `Ctrl+Shift+F` SQL formatting.
+- **Smart Execution (`Ctrl+Enter`):** Runs the highlighted selection if present, or automatically isolates and executes the single statement under your cursor (respecting strings, backticks, comments, `CASE ... END`, and `BEGIN ... END;` scripting blocks). Use `Ctrl+Shift+Enter` to run an entire multi-statement script, and cancel running jobs at any time.
+- **Live Dry-Run Cost & Inline Diagnostics:** Automatic debounced dry runs (`dryRun: true`, `useQueryCache: false`) plus manual trigger (`Ctrl+Shift+D`) display formatted bytes processed and estimated on-demand USD cost (configurable `$/TiB`, defaulting to `$6.25/TiB`), while surfacing BigQuery `[line:col]` errors as inline Monaco red squiggles.
+- **`maximumBytesBilled` Safety Guard:** Configurable global default and per-tab override (including explicit `Unlimited` bypass) with dry-run warning indicators and a pre-flight confirmation dialog before scanning past your cap.
+- **Execution Telemetry & History:** Displays elapsed time, bytes processed, bytes billed, cache hit indicator, and a clickable Job ID linking directly to Google Cloud Console, backed by a searchable **History** tab.
+
+### BigQuery Session Mode (Per Tab)
+- Arm **Session Mode** per tab and choose a processing location; once the first query runs with `createSession: true`, the returned `session_id` is captured and the tab's location selector locks.
+- Subsequent queries **and dry runs** in that tab automatically attach `connectionProperties: [{ "key": "session_id", "value": "<id>" }]` so temp tables and session variables persist across runs.
+- Session Mode preference carries across new tabs during an active app session (and resets cleanly on app restart). Click **End Session** in the tab bar to run `CALL BQ.ABORT_SESSION();` and unlock the location.
+
+### Virtualized Results Grid & Export
+- **50,000+ Row Virtual Grid:** Powered by `@tanstack/react-table` v8 and `@tanstack/react-virtual` backed by windowed reads and server-side sorting from Rust's `ResultStore`.
+- **Nested Data Inspector:** Distinct chips for `STRUCT`, `ARRAY`, `JSON`, and `NULL` values, with a slide-over drawer offering collapsible Tree and Raw JSON views.
+- **Clipboard & Streaming Export:** Cell/range selection (`Ctrl+C` TSV copy or Copy JSON) plus native Save dialogs streaming CSV, JSON array, and NDJSON directly from Rust to disk.
+
+### Scale-First Multi-Project Explorer, `Ctrl+K` Search & Favourites
+- **Built for Large Environments:** Two-phase bounded-concurrency background metadata indexer (`datasets.list` followed by `12`-worker `tables.list` + `routines.list` batched into SQLite transactions) with live progress and cancellation, designed for thousands of datasets and tens of thousands of objects. Column schemas are strictly lazy-loaded on demand.
+- **Instant Cross-Project Search & Hierarchical Filter:** External-content SQLite FTS5 (`search_catalog` + `resource_search_fts`) powers `<25ms` search across all indexed projects via both the `Ctrl+K` Quick Switcher modal and the Explorer sidebar filter (which preserves the `Project -> Dataset -> Resource` tree hierarchy).
+- **Schema-Aware Autocomplete:** Suggests cached projects, datasets, tables/views/routines, and columns (including nested `STRUCT` fields and table aliases).
+- **Persistent Favourites:** Pin projects, datasets, tables, views, or routines in SQLite with quick actions to copy the backticked ID, inspect schema, or preview the top 100 rows (using zero-cost `tabledata.list` for native tables).
+
+### Themes & Ergonomics
+- **Dark, Light, and System Themes:** Synchronized Tailwind CSS v4 UI tokens and Monaco Editor themes (`betterquery-dark` / `betterquery-light`).
+
+---
+
+## Project Structure
+
+```text
+BetterQuery/
+├── AGENTS.md                           # Architecture invariants & dev/test conventions
+├── package.json                        # Frontend scripts & dependencies (pnpm)
+├── vite.config.ts                      # Vite 6 configuration
+├── .github/workflows/release.yml       # Windows x64 MSI/NSIS release CI workflow
+├── packaging/winget/                   # Winget v1.6.0 manifests & update-manifests.ps1
+├── src/                                # React + TypeScript Frontend
+│   ├── App.tsx                         # Main IDE shell & global keyboard shortcuts
+│   ├── types/ipc.ts                    # TypeScript DTOs mirroring Rust IPC payloads
+│   ├── styles/globals.css              # Tailwind v4 + Light/Dark theme CSS variables
+│   ├── lib/
+│   │   ├── tauri-api.ts                # Typed invoke() wrappers
+│   │   ├── format.ts                   # IEC bytes, USD cost, and duration formatters
+│   │   ├── bq-sql-language.ts          # Local Monaco workers, tokenizer & themes
+│   │   ├── bq-sql-context.ts           # SQL table-reference & cursor context parser
+│   │   ├── bq-autocomplete.ts          # Schema-aware Monaco CompletionItemProvider
+│   │   ├── bq-diagnostics.ts           # BigQuery error -> Monaco squiggle mapper
+│   │   ├── bq-statement-splitter.ts    # BigQuery statement splitter for Ctrl+Enter
+│   │   ├── bq-sql-formatter.ts         # BigQuery SQL beautifier (Ctrl+Shift+F)
+│   │   └── explorer-filter-tree.ts     # Hierarchical Explorer search tree builder
+│   ├── store/
+│   │   ├── useAuthStore.ts             # Active profile, ADC detection & OAuth actions
+│   │   ├── useWorkspaceStore.ts        # Tabs, sessions, dry runs, execution & cost guard
+│   │   ├── useExplorerStore.ts         # Virtualized tree state, sync progress & favourites
+│   │   └── useSettingsStore.ts         # Pricing rate, default guard & theme state
+│   └── components/
+│       ├── HeaderBar.tsx               # Top bar (sidebar toggle, auth status, Ctrl+K, theme)
+│       ├── ConnectionModal.tsx         # ADC / Service Account / OAuth2 & project setup
+│       ├── SettingsModal.tsx           # Theme, $/TiB rate & default maximumBytesBilled
+│       ├── ShortcutsModal.tsx          # Keyboard shortcuts reference
+│       ├── editor/                     # TabBar, EditorToolbar, SqlEditor, CostGuardModal
+│       ├── results/                    # ResultsPanel, VirtualDataGrid, CellValueRenderer,
+│       │                               # NestedValueDrawer, ExportMenu, QueryHistoryTab
+│       └── explorer/                   # DatabaseExplorer, FavouritesSection, ResourceTree,
+│                                       # SchemaPreviewPanel, QuickSearchModal
+└── src-tauri/                          # Rust Backend (Tauri v2)
+    ├── Cargo.toml
+    ├── tauri.conf.json                 # Windows x64 WiX MSI & NSIS bundle configuration
+    ├── capabilities/default.json
+    ├── icons/
+    └── src/
+        ├── lib.rs & state.rs           # Tauri app setup & shared AppState
+        ├── error.rs                    # Structured IPC error types
+        ├── auth/                       # ADC, Service Account JWT, OAuth2 PKCE & keyring
+        ├── bigquery/                   # REST v2 client, jobs, metadata, decoder & error parser
+        ├── results/                    # Buffered ResultStore & streaming CSV/JSON exporters
+        ├── indexer/                    # Bounded-concurrency background metadata sync
+        ├── db/                         # Bundled SQLite (%APPDATA%), migrations & repositories
+        └── commands/                   # Thin Tauri IPC command adapters
+```
+
+---
+
+## Building from Source (Windows 10/11 x64)
+
+### Prerequisites
+- **Windows 10 or Windows 11 (x64)**
+- **Microsoft Visual Studio 2022 Build Tools** with the *Desktop development with C++* (`MSVC x64/x86`) workload
+- **Microsoft Edge WebView2 Runtime** (pre-installed on Windows 11 and modern Windows 10)
+- **Rust** (`stable-x86_64-pc-windows-msvc` via [rustup](https://rustup.rs/))
+- **Node.js** (v20+) and **pnpm** (`npm i -g pnpm`)
+- *(Optional)* **Google Cloud CLI (`gcloud`)** if using Application Default Credentials via `gcloud auth application-default login`
+
+### Setup & Development
+
+```powershell
+# 1. Install JavaScript dependencies
+pnpm install
+
+# 2. Launch BetterQuery in development mode (Vite HMR + Rust backend)
+pnpm tauri dev
+```
+
+### Running Tests & Checks
+
+```powershell
+# Frontend TypeScript check & Vitest unit tests
+pnpm typecheck
+pnpm test
+
+# Rust unit tests & Clippy lints
+cargo test --manifest-path src-tauri/Cargo.toml
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+```
+
+### Building Windows Installers (`.msi` & `-setup.exe`)
+
+```powershell
+pnpm tauri build --target x86_64-pc-windows-msvc
+```
+
+Installers are written to:
+- `src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/BetterQuery_<version>_x64_en-US.msi`
+- `src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/BetterQuery_<version>_x64-setup.exe`
+
+*(Optional)* To bake custom default Browser OAuth2 desktop credentials into a release build, set `BETTERQUERY_OAUTH_CLIENT_ID` and `BETTERQUERY_OAUTH_CLIENT_SECRET` in the build environment before running `pnpm tauri build`.
+
+See [packaging/winget/README.md](packaging/winget/README.md) for stamping installer checksums and validating Winget manifests (`winget validate --manifest packaging\winget\manifests`).
+
+---
+
+## Getting Started
+
+1. **Authenticate with Google Cloud:**
+   - **Fastest (ADC):** Run `gcloud auth application-default login` in a terminal, then launch BetterQuery.
+   - **Service Account / OAuth2:** Click the connection button in the top bar (next to the BetterQuery logo) to pick a Service Account JSON key file or sign in with Google via Browser OAuth2.
+2. **Configure Projects & Location:**
+   - In Connection Settings, enter your **Default Billing Project ID**, choose your **Default Processing Location** (e.g., `US` or `EU`), and list any **Visible GCP Projects** (comma-separated, e.g. `my-analytics-prod, bigquery-public-data`).
+   - Click **Test Connection** to verify access, then **Save Profile**.
+3. **Index Metadata for Instant Search & Autocomplete:**
+   - Click the **Refresh** icon in the Explorer sidebar header to sync datasets and tables across your configured projects into the local SQLite FTS5 cache.
+4. **Run Your First Query:**
+   - Write SQL in the editor (dry-run byte and USD estimates appear live in the toolbar) and press `Ctrl+Enter` to run the statement under your cursor or highlighted selection.
+
+---
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Ctrl + Enter` | Run highlighted selection or statement under cursor |
+| `Ctrl + Shift + Enter` | Run entire script in active tab |
+| `Ctrl + Shift + D` | Trigger BigQuery dry-run estimate & validation |
+| `Ctrl + Shift + F` | Format BigQuery Standard SQL |
+| `Ctrl + K` | Open cross-project fuzzy Quick Search |
+| `Ctrl + B` | Toggle Database Explorer sidebar |
+| `Ctrl + T` | Open a new query tab |
+| `Ctrl + W` | Close the active query tab |
+| `Ctrl + Tab` / `Ctrl + Shift + Tab` | Cycle to next / previous tab |
+| `Ctrl + ,` | Open Workspace Settings |
+| `Ctrl + /` | Open Keyboard Shortcuts reference |
