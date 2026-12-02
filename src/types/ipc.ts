@@ -41,6 +41,7 @@ export interface ConnectionTestResult {
 export interface AppSettings {
   costPerTibUsd: number;
   defaultMaxBytesBilled: number | null;
+  defaultRowLimit: number | null;
   theme: string;
 }
 
@@ -52,6 +53,7 @@ export interface WorkspaceTab {
   sortOrder: number;
   location: string;
   maxBytesBilled: number | null;
+  rowLimit: number | null;
   isActive: boolean;
   updatedAt: number;
 }
@@ -117,6 +119,7 @@ export interface QueryExecutionResult {
   totalRows: number;
   loadedRows: number;
   truncated: boolean;
+  appliedRowLimit: number | null;
 }
 
 export interface SessionAbortResult {

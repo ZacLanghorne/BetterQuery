@@ -21,7 +21,8 @@ import { QueryHistoryTab } from "./QueryHistoryTab";
 import { VirtualDataGrid } from "./VirtualDataGrid";
 
 export function ResultsPanel() {
-  const { tabs, activeTabId, resetExpiredSession } = useWorkspaceStore();
+  const { tabs, activeTabId, resetExpiredSession, executeQuery } =
+    useWorkspaceStore();
   const [subTab, setSubTab] = useState<"results" | "history">("results");
   const [copiedJobId, setCopiedJobId] = useState(false);
 
@@ -112,6 +113,31 @@ export function ResultsPanel() {
                   ? ` of ${result.totalRows.toLocaleString()} (buffer cap)`
                   : ""}
               </span>
+              {result.appliedRowLimit && (
+                <span className="flex items-center gap-1.5">
+                  <span
+                    title={`BetterQuery appended LIMIT ${result.appliedRowLimit} automatically`}
+                    className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-300"
+                  >
+                    Auto LIMIT {result.appliedRowLimit.toLocaleString()}
+                  </span>
+                  {result.loadedRows >= result.appliedRowLimit && tab && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void executeQuery(tab.id, "current", {
+                          overrideRowLimit: -1,
+                        })
+                      }
+                      disabled={running}
+                      title="Re-run this query without the automatic row limit"
+                      className="rounded border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-200 transition hover:bg-amber-500/20 disabled:opacity-50"
+                    >
+                      Run Unlimited
+                    </button>
+                  )}
+                </span>
+              )}
             </div>
           )}
 

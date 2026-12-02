@@ -1,4 +1,5 @@
 use crate::bigquery::error_parser::{diagnostics_from_job_errors, parse_rest_error_diagnostics};
+use crate::bigquery::limit_rewriter;
 use crate::bigquery::types::{
     build_query_job_request, estimate_cost_usd, BqJobResponse, BqProjectsListResponse,
     BqQueryResultsResponse, ColumnSchema, ConnectionTestResult, DryRunResponse,
@@ -28,6 +29,7 @@ pub struct ExecuteQueryParams<'a> {
     pub sql: &'a str,
     pub location: Option<&'a str>,
     pub max_bytes_billed: Option<i64>,
+    pub row_limit: Option<i64>,
     pub create_session: bool,
     pub session_id: Option<&'a str>,
     pub cost_per_tib_usd: f64,
@@ -215,21 +217,31 @@ pub async fn execute_query(
     )
     .await;
 
+    let rewritten = limit_rewriter::apply_default_row_limit(params.sql, params.row_limit);
+    let effective_params = ExecuteQueryParams {
+        sql: &rewritten.sql,
+        ..params
+    };
+
     let started_at = Utc::now().timestamp();
     let timer = Instant::now();
 
-    let result = run_job_lifecycle(
+    let mut result = run_job_lifecycle(
         client,
         results,
         profile,
         billing,
         &job_id,
         &effective_location,
-        &params,
+        &effective_params,
         &cancel_token,
         timer,
     )
     .await;
+
+    if let Ok(ref mut res) = result {
+        res.applied_row_limit = rewritten.applied_limit;
+    }
 
     jobs.clear(params.tab_id, &job_id).await;
     let finished_at = Utc::now().timestamp();
@@ -557,6 +569,7 @@ async fn run_job_lifecycle(
         total_rows,
         loaded_rows,
         truncated,
+        applied_row_limit: None,
     })
 }
 

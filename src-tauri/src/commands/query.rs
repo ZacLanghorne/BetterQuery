@@ -21,15 +21,16 @@ pub struct ExecuteQueryRequest {
     pub sql: String,
     pub location: Option<String>,
     pub max_bytes_billed: Option<i64>,
+    pub row_limit: Option<i64>,
     pub create_session: Option<bool>,
     pub session_id: Option<String>,
 }
 
-/// Resolves the effective `maximumBytesBilled` limit sent to BigQuery:
-/// - `Some(v)` where `v < 0` explicitly disables the global guard for this tab (`None`).
+/// Resolves the effective positive limit (`maximumBytesBilled` or default `row_limit`):
+/// - `Some(v)` where `v < 0` explicitly disables the global cap for this tab/run (`None`).
 /// - `Some(v)` where `v > 0` enforces the tab/run override.
 /// - `None` or `Some(0)` inherits `global_default` if positive.
-pub fn resolve_effective_max_bytes_billed(
+pub fn resolve_effective_positive_limit(
     tab_override: Option<i64>,
     global_default: Option<i64>,
 ) -> Option<i64> {
@@ -66,7 +67,9 @@ pub async fn query_execute(
     let profile = get_or_create_active_profile(&state.db)?;
     let settings = get_settings(&state.db)?;
     let effective_max_bytes =
-        resolve_effective_max_bytes_billed(request.max_bytes_billed, settings.default_max_bytes_billed);
+        resolve_effective_positive_limit(request.max_bytes_billed, settings.default_max_bytes_billed);
+    let effective_row_limit =
+        resolve_effective_positive_limit(request.row_limit, settings.default_row_limit);
     jobs::execute_query(
         &state.bq,
         &state.db,
@@ -78,6 +81,7 @@ pub async fn query_execute(
             sql: &request.sql,
             location: request.location.as_deref(),
             max_bytes_billed: effective_max_bytes,
+            row_limit: effective_row_limit,
             create_session: request.create_session.unwrap_or(false),
             session_id: request.session_id.as_deref(),
             cost_per_tib_usd: settings.cost_per_tib_usd,
@@ -107,19 +111,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_max_bytes_billed_precedence_correctly() {
-        assert_eq!(resolve_effective_max_bytes_billed(None, None), None);
+    fn resolves_limit_precedence_correctly() {
+        assert_eq!(resolve_effective_positive_limit(None, None), None);
         assert_eq!(
-            resolve_effective_max_bytes_billed(None, Some(1_073_741_824)),
-            Some(1_073_741_824)
+            resolve_effective_positive_limit(None, Some(200)),
+            Some(200)
         );
         assert_eq!(
-            resolve_effective_max_bytes_billed(Some(500_000_000), Some(1_073_741_824)),
-            Some(500_000_000)
+            resolve_effective_positive_limit(Some(500), Some(200)),
+            Some(500)
         );
         // -1 explicitly overrides global cap with Unlimited
         assert_eq!(
-            resolve_effective_max_bytes_billed(Some(-1), Some(1_073_741_824)),
+            resolve_effective_positive_limit(Some(-1), Some(200)),
             None
         );
     }

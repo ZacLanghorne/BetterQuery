@@ -32,6 +32,7 @@ export interface TabRuntimeState {
   sortOrder: number;
   location: string;
   maxBytesBilled: number | null;
+  rowLimit: number | null;
   // Ephemeral runtime-only session & execution state (never persisted across restarts)
   selectionSql: string;
   cursorOffset: number;
@@ -87,6 +88,7 @@ interface WorkspaceState {
   setTabCursorOffset: (tabId: string, cursorOffset: number) => void;
   setTabLocation: (tabId: string, location: string) => void;
   setTabMaxBytesBilled: (tabId: string, maxBytesBilled: number | null) => void;
+  setTabRowLimit: (tabId: string, rowLimit: number | null) => void;
   toggleTabSessionMode: (tabId: string) => void;
   endTabSession: (tabId: string) => Promise<void>;
   resetExpiredSession: (tabId: string) => void;
@@ -94,7 +96,11 @@ interface WorkspaceState {
   executeQuery: (
     tabId: string,
     mode?: "current" | "all",
-    options?: { bypassGuardCheck?: boolean; overrideMaxBytesBilled?: number | null }
+    options?: {
+      bypassGuardCheck?: boolean;
+      overrideMaxBytesBilled?: number | null;
+      overrideRowLimit?: number | null;
+    }
   ) => Promise<void>;
   dismissGuardConfirmation: () => void;
   confirmGuardExecution: (bypassLimitOnce: boolean) => Promise<void>;
@@ -124,6 +130,7 @@ function toRuntimeTab(
     sortOrder: persisted.sortOrder,
     location: persisted.location || "US",
     maxBytesBilled: persisted.maxBytesBilled,
+    rowLimit: persisted.rowLimit ?? null,
     selectionSql: "",
     cursorOffset: 0,
     sessionEnabled,
@@ -151,6 +158,7 @@ function toPersistedTab(tab: TabRuntimeState, isActive: boolean): WorkspaceTab {
     sortOrder: tab.sortOrder,
     location: tab.location,
     maxBytesBilled: tab.maxBytesBilled,
+    rowLimit: tab.rowLimit,
     isActive,
     updatedAt: Math.floor(Date.now() / 1000),
   };
@@ -221,6 +229,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       sortOrder: 0,
       location: loc,
       maxBytesBilled: null,
+      rowLimit: null,
       isActive: true,
       updatedAt: Math.floor(Date.now() / 1000),
     };
@@ -255,6 +264,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       sortOrder: nextOrder,
       location,
       maxBytesBilled: null,
+      rowLimit: null,
       isActive: true,
       updatedAt: Math.floor(Date.now() / 1000),
     };
@@ -367,6 +377,18 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set((prev) => ({
       tabs: prev.tabs.map((t) =>
         t.id === tabId ? { ...t, maxBytesBilled } : t
+      ),
+    }));
+    const updated = get().tabs.find((t) => t.id === tabId);
+    if (updated) {
+      schedulePersistTab(updated, get().activeTabId === tabId);
+    }
+  },
+
+  setTabRowLimit: (tabId, rowLimit) => {
+    set((prev) => ({
+      tabs: prev.tabs.map((t) =>
+        t.id === tabId ? { ...t, rowLimit } : t
       ),
     }));
     const updated = get().tabs.find((t) => t.id === tabId);
@@ -559,6 +581,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       options?.overrideMaxBytesBilled !== undefined
         ? options.overrideMaxBytesBilled
         : tab.maxBytesBilled;
+    const rowLimitPayload =
+      options?.overrideRowLimit !== undefined
+        ? options.overrideRowLimit
+        : tab.rowLimit;
 
     set((prev) => ({
       tabs: prev.tabs.map((t) =>
@@ -580,6 +606,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         sql: sqlToRun,
         location: tab.location,
         maxBytesBilled: maxBytesPayload,
+        rowLimit: rowLimitPayload,
         createSession: tab.sessionEnabled && !tab.sessionId,
         sessionId: tab.sessionId,
       });

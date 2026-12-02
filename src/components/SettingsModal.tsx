@@ -16,6 +16,17 @@ const GUARD_PRESETS: { label: string; value: string }[] = [
   { label: "Custom (GiB)...", value: "custom" },
 ];
 
+const ROW_LIMIT_PRESETS: { label: string; value: string }[] = [
+  { label: "200 rows (Recommended default)", value: "200" },
+  { label: "100 rows", value: "100" },
+  { label: "500 rows", value: "500" },
+  { label: "1,000 rows", value: "1000" },
+  { label: "5,000 rows", value: "5000" },
+  { label: "10,000 rows", value: "10000" },
+  { label: "Unlimited (no auto LIMIT)", value: "unlimited" },
+  { label: "Custom...", value: "custom" },
+];
+
 interface SettingsModalProps {
   openModal: boolean;
   onClose: () => void;
@@ -29,6 +40,8 @@ export function SettingsModal({ openModal, onClose }: SettingsModalProps) {
   const [theme, setTheme] = useState<ThemePreference>("dark");
   const [guardPreset, setGuardPreset] = useState("unlimited");
   const [customGuardGib, setCustomGuardGib] = useState("5");
+  const [rowLimitPreset, setRowLimitPreset] = useState("200");
+  const [customRowLimit, setCustomRowLimit] = useState("200");
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -41,13 +54,34 @@ export function SettingsModal({ openModal, onClose }: SettingsModalProps) {
       setGuardPreset("unlimited");
     } else {
       const matched = GUARD_PRESETS.find(
-        (p) => p.value !== "unlimited" && p.value !== "custom" && Number(p.value) === bytes
+        (p) =>
+          p.value !== "unlimited" &&
+          p.value !== "custom" &&
+          Number(p.value) === bytes
       );
       if (matched) {
         setGuardPreset(matched.value);
       } else {
         setGuardPreset("custom");
         setCustomGuardGib(String(Number((bytes / GIB).toFixed(3))));
+      }
+    }
+
+    const rowLimit = settings.defaultRowLimit;
+    if (!rowLimit || rowLimit <= 0) {
+      setRowLimitPreset("unlimited");
+    } else {
+      const matchedLimit = ROW_LIMIT_PRESETS.find(
+        (p) =>
+          p.value !== "unlimited" &&
+          p.value !== "custom" &&
+          Number(p.value) === rowLimit
+      );
+      if (matchedLimit) {
+        setRowLimitPreset(matchedLimit.value);
+      } else {
+        setRowLimitPreset("custom");
+        setCustomRowLimit(String(rowLimit));
       }
     }
   }, [openModal, settings]);
@@ -72,11 +106,25 @@ export function SettingsModal({ openModal, onClose }: SettingsModalProps) {
       }
     }
 
+    let defaultRowLimit: number | null = null;
+    if (rowLimitPreset === "custom") {
+      const parsedLimit = Number.parseInt(customRowLimit, 10);
+      if (Number.isFinite(parsedLimit) && parsedLimit > 0) {
+        defaultRowLimit = parsedLimit;
+      }
+    } else if (rowLimitPreset !== "unlimited") {
+      const parsed = Number.parseInt(rowLimitPreset, 10);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        defaultRowLimit = parsed;
+      }
+    }
+
     setSaving(true);
     await updateSettings({
       ...settings,
       costPerTibUsd: validRate,
       defaultMaxBytesBilled,
+      defaultRowLimit,
       theme,
     });
     setSaving(false);
@@ -102,7 +150,7 @@ export function SettingsModal({ openModal, onClose }: SettingsModalProps) {
           </button>
         </div>
 
-        <div className="space-y-4 p-5 text-xs">
+        <div className="max-h-[75vh] space-y-4 overflow-y-auto p-5 text-xs">
           <div>
             <label className="mb-1.5 block font-medium text-zinc-300">
               Appearance Theme
@@ -129,6 +177,42 @@ export function SettingsModal({ openModal, onClose }: SettingsModalProps) {
                 </button>
               ))}
             </div>
+          </div>
+
+          <div>
+            <label className="mb-1.5 block font-medium text-zinc-300">
+              Default Row Limit (Auto LIMIT)
+            </label>
+            <select
+              value={rowLimitPreset}
+              onChange={(e) => setRowLimitPreset(e.target.value)}
+              className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+            >
+              {ROW_LIMIT_PRESETS.map((p) => (
+                <option key={p.value} value={p.value}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+
+            {rowLimitPreset === "custom" && (
+              <div className="mt-2 flex items-center gap-2">
+                <input
+                  type="number"
+                  step="50"
+                  min="1"
+                  value={customRowLimit}
+                  onChange={(e) => setCustomRowLimit(e.target.value)}
+                  className="w-32 rounded-md border border-zinc-800 bg-zinc-900 px-3 py-1.5 font-mono-code text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+                />
+                <span className="text-zinc-400">rows</span>
+              </div>
+            )}
+
+            <p className="mt-1 text-[11px] text-zinc-500">
+              Automatically appends <code className="font-mono-code">LIMIT N</code>{" "}
+              to queries that don&apos;t specify a top-level limit.
+            </p>
           </div>
 
           <div>

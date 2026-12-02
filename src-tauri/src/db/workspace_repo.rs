@@ -50,11 +50,17 @@ pub struct ConnectionProfile {
     pub updated_at: i64,
 }
 
+fn default_row_limit_value() -> Option<i64> {
+    Some(200)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub cost_per_tib_usd: f64,
     pub default_max_bytes_billed: Option<i64>,
+    #[serde(default = "default_row_limit_value")]
+    pub default_row_limit: Option<i64>,
     pub theme: String,
 }
 
@@ -63,6 +69,7 @@ impl Default for AppSettings {
         Self {
             cost_per_tib_usd: 6.25,
             default_max_bytes_billed: None,
+            default_row_limit: Some(200),
             theme: "dark".to_string(),
         }
     }
@@ -80,6 +87,7 @@ pub struct WorkspaceTab {
     pub sort_order: i64,
     pub location: String,
     pub max_bytes_billed: Option<i64>,
+    pub row_limit: Option<i64>,
     pub is_active: bool,
     pub updated_at: i64,
 }
@@ -293,13 +301,13 @@ pub fn list_tabs(db: &Database, profile_id: Option<&str>) -> Result<Vec<Workspac
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
             "SELECT id, profile_id, title, sql_content, sort_order, location,
-                    max_bytes_billed, is_active, updated_at
+                    max_bytes_billed, row_limit, is_active, updated_at
              FROM tabs
              WHERE (?1 IS NULL OR profile_id = ?1 OR profile_id IS NULL)
              ORDER BY sort_order ASC, updated_at ASC",
         )?;
         let rows = stmt.query_map(params![profile_id], |r| {
-            let active_int: i64 = r.get(7)?;
+            let active_int: i64 = r.get(8)?;
             Ok(WorkspaceTab {
                 id: r.get(0)?,
                 profile_id: r.get(1)?,
@@ -308,8 +316,9 @@ pub fn list_tabs(db: &Database, profile_id: Option<&str>) -> Result<Vec<Workspac
                 sort_order: r.get(4)?,
                 location: r.get(5)?,
                 max_bytes_billed: r.get(6)?,
+                row_limit: r.get(7)?,
                 is_active: active_int != 0,
-                updated_at: r.get(8)?,
+                updated_at: r.get(9)?,
             })
         })?;
         let mut tabs = Vec::new();
@@ -329,8 +338,8 @@ pub fn upsert_tab(db: &Database, mut tab: WorkspaceTab) -> Result<WorkspaceTab, 
         conn.execute(
             "INSERT INTO tabs (
                 id, profile_id, title, sql_content, sort_order, location,
-                max_bytes_billed, is_active, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                max_bytes_billed, row_limit, is_active, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET
                 profile_id = excluded.profile_id,
                 title = excluded.title,
@@ -338,6 +347,7 @@ pub fn upsert_tab(db: &Database, mut tab: WorkspaceTab) -> Result<WorkspaceTab, 
                 sort_order = excluded.sort_order,
                 location = excluded.location,
                 max_bytes_billed = excluded.max_bytes_billed,
+                row_limit = excluded.row_limit,
                 is_active = excluded.is_active,
                 updated_at = excluded.updated_at",
             params![
@@ -348,6 +358,7 @@ pub fn upsert_tab(db: &Database, mut tab: WorkspaceTab) -> Result<WorkspaceTab, 
                 tab.sort_order,
                 tab.location,
                 tab.max_bytes_billed,
+                tab.row_limit,
                 if tab.is_active { 1 } else { 0 },
                 tab.updated_at,
             ],
@@ -487,20 +498,37 @@ mod tests {
         let db = Database::open_in_memory().expect("db");
         let defaults = get_settings(&db).expect("defaults");
         assert!((defaults.cost_per_tib_usd - 6.25).abs() < f64::EPSILON);
+        assert_eq!(defaults.default_row_limit, Some(200));
+
+        // Legacy JSON missing defaultRowLimit should default to Some(200)
+        let legacy: AppSettings =
+            serde_json::from_str(r#"{"costPerTibUsd":6.25,"defaultMaxBytesBilled":null,"theme":"dark"}"#)
+                .expect("legacy json");
+        assert_eq!(legacy.default_row_limit, Some(200));
+
+        // Explicit null means Unlimited
+        let unlimited: AppSettings = serde_json::from_str(
+            r#"{"costPerTibUsd":6.25,"defaultMaxBytesBilled":null,"defaultRowLimit":null,"theme":"dark"}"#,
+        )
+        .expect("explicit null json");
+        assert_eq!(unlimited.default_row_limit, None);
 
         let updated = save_settings(
             &db,
             AppSettings {
                 cost_per_tib_usd: 7.50,
                 default_max_bytes_billed: Some(1_073_741_824),
+                default_row_limit: Some(500),
                 theme: "light".to_string(),
             },
         )
         .expect("save settings");
         assert_eq!(updated.default_max_bytes_billed, Some(1_073_741_824));
+        assert_eq!(updated.default_row_limit, Some(500));
 
         let loaded = get_settings(&db).expect("load settings");
         assert!((loaded.cost_per_tib_usd - 7.50).abs() < f64::EPSILON);
+        assert_eq!(loaded.default_row_limit, Some(500));
     }
 
     #[test]
@@ -518,6 +546,7 @@ mod tests {
                 sort_order: 0,
                 location: "US".into(),
                 max_bytes_billed: None,
+                row_limit: Some(500),
                 is_active: true,
                 updated_at: 0,
             },
@@ -534,6 +563,7 @@ mod tests {
                 sort_order: 1,
                 location: "EU".into(),
                 max_bytes_billed: None,
+                row_limit: Some(-1),
                 is_active: true,
                 updated_at: 0,
             },
@@ -543,7 +573,9 @@ mod tests {
         let tabs = list_tabs(&db, Some(&profile.id)).expect("list tabs");
         assert_eq!(tabs.len(), 2);
         assert!(!tabs[0].is_active);
+        assert_eq!(tabs[0].row_limit, Some(500));
         assert!(tabs[1].is_active);
+        assert_eq!(tabs[1].row_limit, Some(-1));
 
         set_active_tab(&db, "t1").expect("activate t1");
         let tabs2 = list_tabs(&db, Some(&profile.id)).expect("list tabs2");

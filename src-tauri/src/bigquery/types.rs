@@ -50,6 +50,7 @@ pub struct QueryExecutionResult {
     pub total_rows: u64,
     pub loaded_rows: usize,
     pub truncated: bool,
+    pub applied_row_limit: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

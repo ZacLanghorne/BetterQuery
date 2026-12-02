@@ -39,6 +39,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   settings: {
     costPerTibUsd: 6.25,
     defaultMaxBytesBilled: null,
+    defaultRowLimit: 200,
     theme: "dark",
   },
   effectiveTheme: "dark",

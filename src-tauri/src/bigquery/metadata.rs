@@ -574,6 +574,7 @@ pub async fn preview_table_data(
         total_rows,
         loaded_rows,
         truncated,
+        applied_row_limit: None,
     })
 }
 

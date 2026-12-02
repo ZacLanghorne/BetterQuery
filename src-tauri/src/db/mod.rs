@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 
 const MIGRATION_001: &str = include_str!("migrations/001_initial.sql");
 const MIGRATION_002: &str = include_str!("migrations/002_scale_metadata_index.sql");
-const CURRENT_SCHEMA_VERSION: i64 = 2;
+const MIGRATION_003: &str = include_str!("migrations/003_tab_row_limit.sql");
+const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 #[derive(Clone)]
 pub struct Database {
@@ -50,6 +51,10 @@ impl Database {
         }
         if version < 2 {
             conn.execute_batch(MIGRATION_002)?;
+            conn.pragma_update(None, "user_version", 2_i64)?;
+        }
+        if version < 3 {
+            conn.execute_batch(MIGRATION_003)?;
             conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
         }
 
@@ -86,11 +91,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn initializes_schema_v2_and_external_fts5() {
+    fn initializes_schema_v3_and_external_fts5() {
         let db = Database::open_in_memory().expect("open in-memory db");
         db.with_conn(|conn| {
             let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            assert_eq!(version, 2);
+            assert_eq!(version, 3);
 
             let table_count: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('profiles', 'settings', 'tabs', 'query_history', 'favourites', 'search_catalog', 'resource_search_fts')",
@@ -104,7 +109,7 @@ mod tests {
     }
 
     #[test]
-    fn upgrades_v1_database_to_v2_preserving_profiles() {
+    fn upgrades_v1_database_to_v3_preserving_profiles() {
         let conn = Connection::open_in_memory().expect("mem");
         conn.execute_batch(MIGRATION_001).expect("apply v1");
         conn.pragma_update(None, "user_version", 1_i64).expect("set v1");
@@ -115,10 +120,10 @@ mod tests {
         )
         .expect("seed v1 profile");
 
-        let db = Database::configure_and_migrate(conn).expect("upgrade to v2");
+        let db = Database::configure_and_migrate(conn).expect("upgrade to v3");
         db.with_conn(|c| {
             let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            assert_eq!(version, 2);
+            assert_eq!(version, 3);
             let proj: String =
                 c.query_row("SELECT billing_project_id FROM profiles WHERE id = 'p1'", [], |r| r.get(0))?;
             assert_eq!(proj, "my-billing");

@@ -46,12 +46,25 @@ const TAB_GUARD_OPTIONS: { label: string; value: string }[] = [
   { label: "100 GiB", value: String(100 * GIB) },
 ];
 
+const TAB_ROW_LIMIT_OPTIONS: { label: string; value: string }[] = [
+  { label: "Inherit default", value: "default" },
+  { label: "Unlimited", value: "-1" },
+  { label: "100", value: "100" },
+  { label: "200", value: "200" },
+  { label: "500", value: "500" },
+  { label: "1,000", value: "1000" },
+  { label: "5,000", value: "5000" },
+  { label: "10,000", value: "10000" },
+  { label: "50,000", value: "50000" },
+];
+
 export function EditorToolbar() {
   const {
     tabs,
     activeTabId,
     setTabLocation,
     setTabMaxBytesBilled,
+    setTabRowLimit,
     toggleTabSessionMode,
     executeQuery,
     cancelQuery,
@@ -88,6 +101,13 @@ export function EditorToolbar() {
       : tab.maxBytesBilled < 0
         ? "-1"
         : String(tab.maxBytesBilled);
+
+  const rowLimitSelectValue =
+    tab.rowLimit === null
+      ? "default"
+      : tab.rowLimit < 0
+        ? "-1"
+        : String(tab.rowLimit);
 
   const effectiveLimit = resolveEffectiveMaxBytesBilled(
     tab.maxBytesBilled,
@@ -247,6 +267,37 @@ export function EditorToolbar() {
                         : "Off"
                     }`
                   : `Guard: ${opt.label}`}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        {/* Default Row Limit Selector */}
+        <label
+          title="Default row limit appended to queries without an explicit LIMIT"
+          className="flex items-center gap-1 text-xs text-zinc-400"
+        >
+          <select
+            value={rowLimitSelectValue}
+            onChange={(e) => {
+              const v = e.target.value;
+              if (v === "default") {
+                setTabRowLimit(tab.id, null);
+              } else {
+                setTabRowLimit(tab.id, Number.parseInt(v, 10));
+              }
+            }}
+            className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
+          >
+            {TAB_ROW_LIMIT_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.value === "default"
+                  ? `Limit: ${
+                      settings.defaultRowLimit && settings.defaultRowLimit > 0
+                        ? settings.defaultRowLimit.toLocaleString()
+                        : "Off"
+                    }`
+                  : `Limit: ${opt.label}`}
               </option>
             ))}
           </select>

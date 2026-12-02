@@ -39,6 +39,7 @@ describe("useWorkspaceStore", () => {
       initialized: false,
       preferredSessionMode: false,
       preferredLocation: "US",
+      pendingGuardConfirmation: null,
     });
     vi.clearAllMocks();
   });
@@ -53,6 +54,7 @@ describe("useWorkspaceStore", () => {
         sortOrder: 0,
         location: "EU",
         maxBytesBilled: null,
+        rowLimit: 500,
         isActive: true,
         updatedAt: 100,
       },
@@ -64,6 +66,7 @@ describe("useWorkspaceStore", () => {
     expect(state.tabs[0].sessionEnabled).toBe(false);
     expect(state.tabs[0].sessionId).toBeNull();
     expect(state.tabs[0].sessionLocked).toBe(false);
+    expect(state.tabs[0].rowLimit).toBe(500);
   });
 
   it("locks location when session begins, inherits session mode across new tabs, and unlocks on endTabSession", async () => {
@@ -99,6 +102,7 @@ describe("useWorkspaceStore", () => {
       totalRows: 0,
       loadedRows: 0,
       truncated: false,
+      appliedRowLimit: null,
     });
 
     await useWorkspaceStore.getState().executeQuery(tab1Id);
@@ -145,6 +149,7 @@ describe("useWorkspaceStore", () => {
       totalRows: 0,
       loadedRows: 0,
       truncated: false,
+      appliedRowLimit: 200,
     });
 
     // Position cursor inside second statement
@@ -206,10 +211,51 @@ describe("useWorkspaceStore", () => {
       totalRows: 0,
       loadedRows: 0,
       truncated: false,
+      appliedRowLimit: 200,
     });
     await useWorkspaceStore.getState().confirmGuardExecution(true);
     expect(tauriApi.executeQuery).toHaveBeenCalledWith(
       expect.objectContaining({ maxBytesBilled: -1 })
+    );
+  });
+
+  it("passes tab rowLimit and supports one-time overrideRowLimit=-1", async () => {
+    await useWorkspaceStore.getState().initTabs("p1", "US");
+    const tabId = useWorkspaceStore.getState().activeTabId;
+    useWorkspaceStore.getState().setTabSql(tabId, "SELECT * FROM t");
+    useWorkspaceStore.getState().setTabRowLimit(tabId, 500);
+
+    vi.mocked(tauriApi.executeQuery).mockResolvedValue({
+      resultId: "res_lim",
+      jobId: "bq_lim",
+      billingProjectId: "proj",
+      location: "US",
+      sessionId: null,
+      elapsedMs: 10,
+      totalBytesProcessed: 0,
+      totalBytesBilled: 0,
+      cacheHit: false,
+      estimatedCostUsd: 0,
+      statementType: "SELECT",
+      consoleUrl: "https://console.cloud.google.com",
+      schema: [],
+      rows: [],
+      totalRows: 0,
+      loadedRows: 0,
+      truncated: false,
+      appliedRowLimit: 500,
+    });
+
+    await useWorkspaceStore.getState().executeQuery(tabId);
+    expect(tauriApi.executeQuery).toHaveBeenLastCalledWith(
+      expect.objectContaining({ rowLimit: 500 })
+    );
+
+    await useWorkspaceStore
+      .getState()
+      .executeQuery(tabId, "current", { overrideRowLimit: -1 });
+    expect(tauriApi.executeQuery).toHaveBeenLastCalledWith(
+      expect.objectContaining({ rowLimit: -1 })
     );
   });
 });

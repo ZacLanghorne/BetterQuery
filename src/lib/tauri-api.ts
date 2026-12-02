@@ -86,6 +86,7 @@ export const tauriApi = {
     sql: string;
     location?: string | null;
     maxBytesBilled?: number | null;
+    rowLimit?: number | null;
     createSession?: boolean;
     sessionId?: string | null;
   }) => invoke<QueryExecutionResult>("query_execute", { request }),
