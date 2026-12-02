@@ -1,0 +1,159 @@
+import {
+  Database,
+  Keyboard,
+  KeyRound,
+  Monitor,
+  Moon,
+  PanelLeft,
+  Search,
+  Settings,
+  Sun,
+} from "lucide-react";
+import { useAuthStore } from "../store/useAuthStore";
+import { useExplorerStore } from "../store/useExplorerStore";
+import { useSettingsStore } from "../store/useSettingsStore";
+
+interface HeaderBarProps {
+  sidebarOpen: boolean;
+  onToggleSidebar: () => void;
+  onOpenConnection: () => void;
+  onOpenSettings: () => void;
+  onOpenShortcuts: () => void;
+}
+
+export function HeaderBar({
+  sidebarOpen,
+  onToggleSidebar,
+  onOpenConnection,
+  onOpenSettings,
+  onOpenShortcuts,
+}: HeaderBarProps) {
+  const { profile, adcStatus } = useAuthStore();
+  const { settings, cycleTheme } = useSettingsStore();
+  const { setQuickSearchOpen } = useExplorerStore();
+
+  const billingProject = profile?.billingProjectId?.trim();
+  const authLabel =
+    profile?.authType === "adc"
+      ? adcStatus?.found
+        ? "ADC Ready"
+        : "ADC Missing"
+      : profile?.authType === "service_account"
+        ? profile.serviceAccountPath
+          ? "Service Account"
+          : "SA Key Unset"
+        : profile?.oauthAccountEmail
+          ? profile.oauthAccountEmail
+          : "OAuth2 Sign-in Needed";
+
+  const authHealthy =
+    (profile?.authType === "adc" && Boolean(adcStatus?.found) && Boolean(billingProject)) ||
+    (profile?.authType === "service_account" &&
+      Boolean(profile.serviceAccountPath) &&
+      Boolean(billingProject)) ||
+    (profile?.authType === "oauth_pkce" &&
+      Boolean(profile.oauthAccountEmail) &&
+      Boolean(billingProject));
+
+  const ThemeIcon =
+    settings.theme === "light"
+      ? Sun
+      : settings.theme === "system"
+        ? Monitor
+        : Moon;
+
+  return (
+    <header className="flex h-11 shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-950 px-3">
+      <div className="flex items-center gap-2.5">
+        <button
+          type="button"
+          onClick={onToggleSidebar}
+          title="Toggle Explorer Sidebar (Ctrl+B)"
+          className={`rounded-md p-1.5 transition ${
+            sidebarOpen
+              ? "bg-zinc-900 text-sky-400"
+              : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+          }`}
+        >
+          <PanelLeft className="h-4 w-4" />
+        </button>
+
+        <div className="flex items-center gap-2">
+          <div className="flex h-6 w-6 items-center justify-center rounded bg-sky-500/15 text-sky-400 ring-1 ring-sky-500/30">
+            <Database className="h-3.5 w-3.5" />
+          </div>
+          <span className="text-sm font-semibold tracking-tight text-zinc-100">
+            BetterQuery
+          </span>
+        </div>
+
+        <div className="h-4 w-px bg-zinc-800" />
+
+        <button
+          type="button"
+          onClick={onOpenConnection}
+          className="flex items-center gap-2 rounded-md border border-zinc-800 bg-zinc-900/70 px-2.5 py-1 text-xs text-zinc-200 transition hover:border-zinc-700 hover:bg-zinc-900"
+        >
+          <span
+            className={`h-2 w-2 rounded-full ${
+              authHealthy ? "bg-emerald-400" : "bg-amber-400"
+            }`}
+          />
+          <KeyRound className="h-3.5 w-3.5 text-zinc-400" />
+          <span className="font-medium">
+            {billingProject ? billingProject : "Set Billing Project"}
+          </span>
+          <span className="text-zinc-500">·</span>
+          <span className="max-w-44 truncate text-zinc-400">{authLabel}</span>
+        </button>
+      </div>
+
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          onClick={() => setQuickSearchOpen(true)}
+          title="Cross-Project Quick Search (Ctrl+K)"
+          className="flex items-center gap-2 rounded-md border border-zinc-800 bg-zinc-900/70 px-2.5 py-1 text-xs text-zinc-400 transition hover:border-zinc-700 hover:bg-zinc-900 hover:text-zinc-200"
+        >
+          <Search className="h-3.5 w-3.5" />
+          <span className="hidden md:inline">Search tables &amp; datasets...</span>
+          <kbd className="rounded bg-zinc-950 px-1.5 py-0.2 text-[10px] text-zinc-500 ring-1 ring-zinc-800">
+            Ctrl+K
+          </kbd>
+        </button>
+
+        <span className="hidden text-xs text-zinc-500 lg:inline">
+          Rate: ${settings.costPerTibUsd.toFixed(2)}/TiB
+        </span>
+
+        <button
+          type="button"
+          onClick={() => void cycleTheme()}
+          title={`Theme: ${settings.theme} (click to cycle Dark / Light / System)`}
+          className="rounded-md border border-zinc-800 bg-zinc-900/60 p-1.5 text-zinc-300 transition hover:border-zinc-700 hover:bg-zinc-900 hover:text-zinc-100"
+        >
+          <ThemeIcon className="h-3.5 w-3.5" />
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenShortcuts}
+          title="Keyboard Shortcuts (Ctrl+/)"
+          className="rounded-md border border-zinc-800 bg-zinc-900/60 p-1.5 text-zinc-300 transition hover:border-zinc-700 hover:bg-zinc-900 hover:text-zinc-100"
+        >
+          <Keyboard className="h-3.5 w-3.5" />
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenSettings}
+          title="Workspace Settings (Ctrl+,)"
+          className="flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 py-1 text-xs text-zinc-300 transition hover:border-zinc-700 hover:bg-zinc-900 hover:text-zinc-100"
+        >
+          <Settings className="h-3.5 w-3.5" />
+          <span>Settings</span>
+        </button>
+      </div>
+    </header>
+  );
+}

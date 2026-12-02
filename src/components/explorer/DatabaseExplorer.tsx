@@ -1,0 +1,127 @@
+import { Loader2, RefreshCw, Search, X } from "lucide-react";
+import { useExplorerStore } from "../../store/useExplorerStore";
+import { FavouritesSection } from "./FavouritesSection";
+import { ResourceTree } from "./ResourceTree";
+import { SchemaPreviewPanel } from "./SchemaPreviewPanel";
+
+export function DatabaseExplorer() {
+  const {
+    isSyncing,
+    syncProgress,
+    sidebarFilter,
+    refreshAll,
+    cancelSync,
+    setSidebarFilter,
+    setQuickSearchOpen,
+  } = useExplorerStore();
+
+  const pct =
+    syncProgress && syncProgress.datasetsTotal > 0
+      ? Math.min(
+          100,
+          Math.round(
+            (syncProgress.datasetsDone / syncProgress.datasetsTotal) * 100
+          )
+        )
+      : 0;
+
+  return (
+    <aside className="flex h-full flex-col border-r border-zinc-800 bg-zinc-950">
+      {/* Header */}
+      <div className="flex h-9 shrink-0 items-center justify-between border-b border-zinc-800 px-3">
+        <span className="text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
+          Explorer
+        </span>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setQuickSearchOpen(true)}
+            title="Quick Search (Ctrl+K)"
+            className="rounded px-1.5 py-0.5 text-[10px] text-zinc-400 ring-1 ring-zinc-800 hover:bg-zinc-900 hover:text-zinc-200"
+          >
+            Ctrl+K
+          </button>
+          {isSyncing ? (
+            <button
+              type="button"
+              onClick={() => void cancelSync()}
+              title="Cancel background metadata sync"
+              className="flex items-center gap-1 rounded bg-rose-500/15 px-2 py-0.5 text-[11px] text-rose-300 hover:bg-rose-500/25"
+            >
+              <Loader2 className="h-3 w-3 animate-spin" />
+              <span>Stop</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void refreshAll()}
+              title="Refresh metadata across all configured projects"
+              className="rounded p-1 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Sync Progress Strip */}
+      {syncProgress && (isSyncing || syncProgress.phase === "error") && (
+        <div className="border-b border-zinc-800 bg-zinc-900/40 px-2.5 py-1.5 text-[11px]">
+          <div className="flex items-center justify-between gap-2">
+            <span
+              className={`truncate ${
+                syncProgress.phase === "error"
+                  ? "text-rose-300"
+                  : "text-zinc-300"
+              }`}
+            >
+              {syncProgress.message}
+            </span>
+            {syncProgress.datasetsTotal > 0 && (
+              <span className="shrink-0 font-mono-code text-[10px] text-zinc-400">
+                {syncProgress.datasetsDone}/{syncProgress.datasetsTotal}
+              </span>
+            )}
+          </div>
+          {isSyncing && syncProgress.datasetsTotal > 0 && (
+            <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-zinc-800">
+              <div
+                style={{ width: `${pct}%` }}
+                className="h-full bg-sky-500 transition-all"
+              />
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Unified Filter Input */}
+      <div className="border-b border-zinc-800 p-2">
+        <div className="relative">
+          <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-zinc-500" />
+          <input
+            type="text"
+            value={sidebarFilter}
+            onChange={(e) => void setSidebarFilter(e.target.value)}
+            placeholder="Instant search tables & datasets..."
+            className="w-full rounded-md border border-zinc-800 bg-zinc-900 py-1.5 pr-7 pl-8 text-xs text-zinc-200 placeholder:text-zinc-600 focus:border-sky-500 focus:outline-none"
+          />
+          {sidebarFilter && (
+            <button
+              type="button"
+              onClick={() => void setSidebarFilter("")}
+              className="absolute top-1.5 right-1.5 rounded p-0.5 text-zinc-500 hover:text-zinc-200"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      <FavouritesSection />
+
+      <ResourceTree />
+
+      <SchemaPreviewPanel />
+    </aside>
+  );
+}

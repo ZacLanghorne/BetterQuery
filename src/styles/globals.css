@@ -1,0 +1,71 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+}
+
+html.light {
+  color-scheme: light;
+  /* Remap zinc neutrals for crisp high-contrast Light IDE mode */
+  --color-zinc-950: #ffffff;
+  --color-zinc-900: #f4f4f5;
+  --color-zinc-800: #e4e4e7;
+  --color-zinc-700: #d4d4d8;
+  --color-zinc-600: #71717a;
+  --color-zinc-500: #71717a;
+  --color-zinc-400: #52525b;
+  --color-zinc-300: #3f3f46;
+  --color-zinc-200: #27272a;
+  --color-zinc-100: #09090b;
+
+  /* Darken bright accent foregrounds so pills and icons stay readable on white */
+  --color-sky-300: #0369a1;
+  --color-sky-400: #0284c7;
+  --color-emerald-300: #047857;
+  --color-emerald-400: #059669;
+  --color-amber-300: #b45309;
+  --color-amber-400: #d97706;
+  --color-rose-200: #881337;
+  --color-rose-300: #be123c;
+  --color-rose-400: #e11d48;
+  --color-violet-200: #5b21b6;
+  --color-violet-300: #6d28d9;
+  --color-violet-400: #7c3aed;
+  --color-pink-300: #be185d;
+  --color-pink-400: #db2777;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+
+.font-mono-code {
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+}
+
+/* Subtle IDE scrollbars */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--color-zinc-950);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--color-zinc-800);
+  border-radius: 5px;
+  border: 2px solid var(--color-zinc-950);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--color-zinc-700);
+}

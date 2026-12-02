@@ -1,0 +1,121 @@
+import { Clock, FilePlus2, RefreshCw, Search } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { formatBytes, formatCostUsd, formatDurationMs } from "../../lib/format";
+import { tauriApi } from "../../lib/tauri-api";
+import { useWorkspaceStore } from "../../store/useWorkspaceStore";
+import type { QueryHistoryEntry } from "../../types/ipc";
+
+export function QueryHistoryTab() {
+  const { createTab } = useWorkspaceStore();
+  const [entries, setEntries] = useState<QueryHistoryEntry[]>([]);
+  const [search, setSearch] = useState("");
+  const [loading, setLoading] = useState(false);
+
+  const loadHistory = useCallback(async (q: string) => {
+    setLoading(true);
+    try {
+      const list = await tauriApi.historyList(100, q);
+      setEntries(list);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadHistory(search);
+  }, [loadHistory, search]);
+
+  return (
+    <div className="flex h-full flex-col">
+      <div className="flex items-center gap-2 border-b border-zinc-800 bg-zinc-900/30 px-3 py-2">
+        <div className="relative max-w-sm flex-1">
+          <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-zinc-500" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Filter query history or job ID..."
+            className="w-full rounded-md border border-zinc-800 bg-zinc-950 py-1.5 pr-3 pl-8 text-xs text-zinc-200 placeholder:text-zinc-600 focus:border-sky-500 focus:outline-none"
+          />
+        </div>
+        <button
+          type="button"
+          onClick={() => void loadHistory(search)}
+          className="flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
+        >
+          <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
+          <span>Refresh</span>
+        </button>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-auto divide-y divide-zinc-900">
+        {entries.length === 0 ? (
+          <div className="flex h-full items-center justify-center text-xs text-zinc-500">
+            No query runs recorded yet.
+          </div>
+        ) : (
+          entries.map((item) => (
+            <div
+              key={item.id}
+              className="flex items-start justify-between gap-4 px-3 py-2.5 text-xs hover:bg-zinc-900/40"
+            >
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-medium uppercase ${
+                      item.status === "success"
+                        ? "bg-emerald-500/15 text-emerald-300"
+                        : item.status === "cancelled"
+                          ? "bg-amber-500/15 text-amber-300"
+                          : "bg-rose-500/15 text-rose-300"
+                    }`}
+                  >
+                    {item.status}
+                  </span>
+                  <span className="flex items-center gap-1 text-zinc-400">
+                    <Clock className="h-3 w-3" />
+                    {formatDurationMs(item.elapsedMs)}
+                  </span>
+                  {item.bytesProcessed !== null && (
+                    <span className="text-zinc-400">
+                      {formatBytes(item.bytesProcessed)} (
+                      {formatCostUsd(item.estimatedCostUsd)})
+                    </span>
+                  )}
+                  {item.sessionId && (
+                    <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] text-violet-300">
+                      Session
+                    </span>
+                  )}
+                  <span className="text-[11px] text-zinc-500">
+                    {new Date(item.startedAt * 1000).toLocaleString()}
+                  </span>
+                </div>
+
+                <pre className="line-clamp-2 whitespace-pre-wrap font-mono-code text-[11px] text-zinc-200">
+                  {item.sqlText}
+                </pre>
+
+                {item.errorMessage && (
+                  <p className="truncate text-[11px] text-rose-400">
+                    {item.errorMessage}
+                  </p>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => void createTab(item.sqlText)}
+                title="Open SQL in a new tab"
+                className="flex shrink-0 items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-zinc-700 hover:bg-zinc-800"
+              >
+                <FilePlus2 className="h-3 w-3" />
+                <span>Open</span>
+              </button>
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+}

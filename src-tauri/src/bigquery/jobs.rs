@@ -1,0 +1,732 @@
+use crate::bigquery::error_parser::{diagnostics_from_job_errors, parse_rest_error_diagnostics};
+use crate::bigquery::types::{
+    build_query_job_request, estimate_cost_usd, BqJobResponse, BqProjectsListResponse,
+    BqQueryResultsResponse, ColumnSchema, ConnectionTestResult, DryRunResponse,
+    QueryExecutionResult, QueryJobRequestOptions, SessionAbortResult,
+};
+use crate::bigquery::value_decoder::decode_rows;
+use crate::bigquery::BigQueryClient;
+use crate::db::workspace_repo::{insert_query_history, ConnectionProfile, QueryHistoryInsert};
+use crate::db::Database;
+use crate::error::AppError;
+use crate::results::ResultStore;
+use crate::state::{ActiveJob, JobRegistry};
+use chrono::Utc;
+use reqwest::StatusCode;
+use std::time::{Duration, Instant};
+use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
+use urlencoding::encode;
+use uuid::Uuid;
+
+const INITIAL_PREVIEW_ROWS: usize = 200;
+const RESULTS_PAGE_SIZE: usize = 10_000;
+const MAX_LOADED_ROWS: usize = 100_000;
+
+pub struct ExecuteQueryParams<'a> {
+    pub tab_id: &'a str,
+    pub sql: &'a str,
+    pub location: Option<&'a str>,
+    pub max_bytes_billed: Option<i64>,
+    pub create_session: bool,
+    pub session_id: Option<&'a str>,
+    pub cost_per_tib_usd: f64,
+}
+
+pub fn build_console_url(project: &str, location: Option<&str>, job_id: &str) -> String {
+    let loc = location.unwrap_or("US");
+    format!(
+        "https://console.cloud.google.com/bigquery?project={}&j=bq:{}:{}&page=queryresults",
+        encode(project),
+        encode(loc),
+        encode(job_id)
+    )
+}
+
+pub fn is_session_expired_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("session")
+        && (lower.contains("not found")
+            || lower.contains("expired")
+            || lower.contains("aborted")
+            || lower.contains("terminated")
+            || lower.contains("invalid session"))
+}
+
+pub async fn test_connection(
+    client: &BigQueryClient,
+    profile: &ConnectionProfile,
+) -> Result<ConnectionTestResult, AppError> {
+    let billing = profile.billing_project_id.trim();
+    if billing.is_empty() {
+        return Err(AppError::Config(
+            "Billing Project ID is required before testing the connection.".to_string(),
+        ));
+    }
+
+    let (status, body) = client
+        .get_json(profile, "/projects", &[("maxResults", "50")])
+        .await?;
+
+    if !status.is_success() {
+        let (msg, _) = parse_rest_error_diagnostics(&body);
+        return Err(AppError::BigQuery {
+            status: status.as_u16(),
+            message: msg,
+            details: None,
+        });
+    }
+
+    let parsed: BqProjectsListResponse = serde_json::from_str(&body)?;
+    Ok(ConnectionTestResult {
+        ok: true,
+        billing_project_id: billing.to_string(),
+        message: format!(
+            "Authenticated successfully. Discovered {} accessible project(s).",
+            parsed.projects.len()
+        ),
+        visible_project_count: parsed.projects.len(),
+    })
+}
+
+pub async fn dry_run(
+    client: &BigQueryClient,
+    profile: &ConnectionProfile,
+    sql: &str,
+    location: Option<&str>,
+    session_id: Option<&str>,
+    cost_per_tib_usd: f64,
+) -> Result<DryRunResponse, AppError> {
+    let billing = require_billing_project(profile)?;
+    if sql.trim().is_empty() {
+        return Ok(DryRunResponse {
+            valid: true,
+            total_bytes_processed: Some(0),
+            estimated_cost_usd: Some(0.0),
+            statement_type: None,
+            referenced_tables: vec![],
+            diagnostics: vec![],
+        });
+    }
+
+    let req = build_query_job_request(QueryJobRequestOptions {
+        billing_project_id: billing,
+        job_id: None,
+        location,
+        sql,
+        dry_run: true,
+        max_bytes_billed: None,
+        create_session: false,
+        session_id,
+    });
+
+    let path = format!("/projects/{}/jobs", encode(billing));
+    let (status, body) = client.post_json(profile, &path, &[], Some(&req), true).await?;
+
+    if status == StatusCode::BAD_REQUEST {
+        let (_, diagnostics) = parse_rest_error_diagnostics(&body);
+        return Ok(DryRunResponse {
+            valid: false,
+            total_bytes_processed: None,
+            estimated_cost_usd: None,
+            statement_type: None,
+            referenced_tables: vec![],
+            diagnostics,
+        });
+    }
+
+    if !status.is_success() {
+        let (msg, diags) = parse_rest_error_diagnostics(&body);
+        return Err(AppError::BigQuery {
+            status: status.as_u16(),
+            message: msg,
+            details: serde_json::to_value(diags).ok(),
+        });
+    }
+
+    let job: BqJobResponse = serde_json::from_str(&body)?;
+    let query_stats = job.statistics.as_ref().and_then(|s| s.query.as_ref());
+    let bytes_str = query_stats
+        .and_then(|q| q.total_bytes_processed.as_deref())
+        .or_else(|| {
+            job.statistics
+                .as_ref()
+                .and_then(|s| s.total_bytes_processed.as_deref())
+        });
+    let total_bytes = bytes_str.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+    let cost = estimate_cost_usd(total_bytes, cost_per_tib_usd);
+
+    let referenced_tables = query_stats
+        .map(|q| {
+            q.referenced_tables
+                .iter()
+                .filter_map(|t| {
+                    Some(format!(
+                        "{}.{}.{}",
+                        t.project_id.as_deref()?,
+                        t.dataset_id.as_deref()?,
+                        t.table_id.as_deref()?
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(DryRunResponse {
+        valid: true,
+        total_bytes_processed: Some(total_bytes),
+        estimated_cost_usd: Some(cost),
+        statement_type: query_stats.and_then(|q| q.statement_type.clone()),
+        referenced_tables,
+        diagnostics: vec![],
+    })
+}
+
+pub async fn execute_query(
+    client: &BigQueryClient,
+    db: &Database,
+    jobs: &JobRegistry,
+    results: &ResultStore,
+    profile: &ConnectionProfile,
+    params: ExecuteQueryParams<'_>,
+) -> Result<QueryExecutionResult, AppError> {
+    let billing = require_billing_project(profile)?;
+    if params.sql.trim().is_empty() {
+        return Err(AppError::Config("Query text cannot be empty.".to_string()));
+    }
+
+    let effective_location = params
+        .location
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(profile.default_location.as_str())
+        .to_string();
+
+    let job_id = format!("bq_{}", Uuid::new_v4().simple());
+    let cancel_token = CancellationToken::new();
+    jobs.register(
+        params.tab_id.to_string(),
+        ActiveJob {
+            job_id: job_id.clone(),
+            billing_project_id: billing.to_string(),
+            location: Some(effective_location.clone()),
+            cancel_token: cancel_token.clone(),
+        },
+    )
+    .await;
+
+    let started_at = Utc::now().timestamp();
+    let timer = Instant::now();
+
+    let result = run_job_lifecycle(
+        client,
+        results,
+        profile,
+        billing,
+        &job_id,
+        &effective_location,
+        &params,
+        &cancel_token,
+        timer,
+    )
+    .await;
+
+    jobs.clear(params.tab_id, &job_id).await;
+    let finished_at = Utc::now().timestamp();
+    let elapsed_ms = timer.elapsed().as_millis() as i64;
+
+    match &result {
+        Ok(res) => {
+            let _ = insert_query_history(
+                db,
+                &QueryHistoryInsert {
+                    profile_id: Some(profile.id.clone()),
+                    tab_id: Some(params.tab_id.to_string()),
+                    job_id: Some(res.job_id.clone()),
+                    billing_project_id: billing.to_string(),
+                    location: res.location.clone(),
+                    session_id: res.session_id.clone(),
+                    sql_text: params.sql.to_string(),
+                    status: "success".to_string(),
+                    error_message: None,
+                    elapsed_ms: res.elapsed_ms,
+                    bytes_processed: res.total_bytes_processed,
+                    bytes_billed: res.total_bytes_billed,
+                    cache_hit: res.cache_hit,
+                    estimated_cost_usd: res.estimated_cost_usd,
+                    row_count: Some(res.total_rows as i64),
+                    started_at,
+                    finished_at,
+                },
+            );
+        }
+        Err(err) => {
+            let status_str = if matches!(err, AppError::Cancelled) {
+                "cancelled"
+            } else {
+                "error"
+            };
+            let _ = insert_query_history(
+                db,
+                &QueryHistoryInsert {
+                    profile_id: Some(profile.id.clone()),
+                    tab_id: Some(params.tab_id.to_string()),
+                    job_id: Some(job_id),
+                    billing_project_id: billing.to_string(),
+                    location: Some(effective_location),
+                    session_id: params.session_id.map(ToOwned::to_owned),
+                    sql_text: params.sql.to_string(),
+                    status: status_str.to_string(),
+                    error_message: Some(err.to_string()),
+                    elapsed_ms,
+                    bytes_processed: None,
+                    bytes_billed: None,
+                    cache_hit: false,
+                    estimated_cost_usd: None,
+                    row_count: None,
+                    started_at,
+                    finished_at,
+                },
+            );
+        }
+    }
+
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_job_lifecycle(
+    client: &BigQueryClient,
+    results: &ResultStore,
+    profile: &ConnectionProfile,
+    billing: &str,
+    job_id: &str,
+    location: &str,
+    params: &ExecuteQueryParams<'_>,
+    cancel_token: &CancellationToken,
+    timer: Instant,
+) -> Result<QueryExecutionResult, AppError> {
+    let req = build_query_job_request(QueryJobRequestOptions {
+        billing_project_id: billing,
+        job_id: Some(job_id),
+        location: Some(location),
+        sql: params.sql,
+        dry_run: false,
+        max_bytes_billed: params.max_bytes_billed,
+        create_session: params.create_session,
+        session_id: params.session_id,
+    });
+
+    let insert_path = format!("/projects/{}/jobs", encode(billing));
+    let (status, body) = tokio::select! {
+        _ = cancel_token.cancelled() => return Err(AppError::Cancelled),
+        res = client.post_json(profile, &insert_path, &[], Some(&req), true) => res?,
+    };
+
+    if !status.is_success() {
+        let (msg, diags) = parse_rest_error_diagnostics(&body);
+        return Err(AppError::BigQuery {
+            status: status.as_u16(),
+            message: msg,
+            details: serde_json::to_value(diags).ok(),
+        });
+    }
+
+    let mut job_resp: BqJobResponse = serde_json::from_str(&body)?;
+    let job_path = format!("/projects/{}/jobs/{}", encode(billing), encode(job_id));
+    let poll_intervals_ms = [150_u64, 300, 500, 1000];
+    let mut poll_step = 0_usize;
+
+    loop {
+        if cancel_token.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+
+        let state = job_resp
+            .status
+            .as_ref()
+            .and_then(|s| s.state.as_deref())
+            .unwrap_or("PENDING");
+
+        if state.eq_ignore_ascii_case("DONE") {
+            break;
+        }
+
+        let wait_ms = poll_intervals_ms[poll_step.min(poll_intervals_ms.len() - 1)];
+        poll_step += 1;
+
+        tokio::select! {
+            _ = cancel_token.cancelled() => return Err(AppError::Cancelled),
+            _ = sleep(Duration::from_millis(wait_ms)) => {}
+        }
+
+        let (poll_status, poll_body) = client
+            .get_json(profile, &job_path, &[("location", location)])
+            .await?;
+
+        if !poll_status.is_success() {
+            let (msg, diags) = parse_rest_error_diagnostics(&poll_body);
+            return Err(AppError::BigQuery {
+                status: poll_status.as_u16(),
+                message: msg,
+                details: serde_json::to_value(diags).ok(),
+            });
+        }
+        job_resp = serde_json::from_str(&poll_body)?;
+    }
+
+    if let Some(status_obj) = &job_resp.status {
+        if let Some(err) = &status_obj.error_result {
+            let diags = diagnostics_from_job_errors(Some(err), &status_obj.errors);
+            let msg = err
+                .message
+                .clone()
+                .unwrap_or_else(|| "BigQuery job failed".to_string());
+            return Err(AppError::BigQuery {
+                status: 400,
+                message: msg,
+                details: serde_json::to_value(diags).ok(),
+            });
+        }
+    }
+
+    let actual_location = job_resp
+        .job_reference
+        .as_ref()
+        .and_then(|r| r.location.clone())
+        .or_else(|| Some(location.to_string()));
+
+    let returned_session_id = job_resp
+        .statistics
+        .as_ref()
+        .and_then(|s| s.session_info.as_ref())
+        .and_then(|si| si.session_id.clone())
+        .or_else(|| {
+            params
+                .session_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        });
+
+    let query_stats = job_resp.statistics.as_ref().and_then(|s| s.query.as_ref());
+    let total_bytes_processed = query_stats
+        .and_then(|q| q.total_bytes_processed.as_deref())
+        .or_else(|| {
+            job_resp
+                .statistics
+                .as_ref()
+                .and_then(|s| s.total_bytes_processed.as_deref())
+        })
+        .and_then(|s| s.parse::<i64>().ok());
+    let total_bytes_billed = query_stats
+        .and_then(|q| q.total_bytes_billed.as_deref())
+        .and_then(|s| s.parse::<i64>().ok());
+    let cache_hit = query_stats.and_then(|q| q.cache_hit).unwrap_or(false);
+    let statement_type = query_stats.and_then(|q| q.statement_type.clone());
+
+    let results_path = format!("/projects/{}/queries/{}", encode(billing), encode(job_id));
+    let mut schema: Vec<ColumnSchema> = Vec::new();
+    let mut all_rows: Vec<Vec<serde_json::Value>> = Vec::new();
+    let mut total_rows_reported: Option<u64> = None;
+    let mut page_token: Option<String> = None;
+    let mut has_more_remote_pages = false;
+
+    loop {
+        if cancel_token.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+
+        let remaining_capacity = MAX_LOADED_ROWS.saturating_sub(all_rows.len());
+        if remaining_capacity == 0 {
+            has_more_remote_pages = true;
+            break;
+        }
+        let page_limit = RESULTS_PAGE_SIZE.min(remaining_capacity);
+        let page_limit_str = page_limit.to_string();
+
+        let mut query_params = vec![
+            ("maxResults", page_limit_str.as_str()),
+            ("timeoutMs", "10000"),
+        ];
+        if let Some(ref loc) = actual_location {
+            query_params.push(("location", loc.as_str()));
+        }
+        if let Some(ref tok) = page_token {
+            query_params.push(("pageToken", tok.as_str()));
+        }
+
+        let (res_status, res_body) = tokio::select! {
+            _ = cancel_token.cancelled() => return Err(AppError::Cancelled),
+            res = client.get_json(profile, &results_path, &query_params) => res?,
+        };
+
+        if !res_status.is_success() {
+            let (msg, diags) = parse_rest_error_diagnostics(&res_body);
+            return Err(AppError::BigQuery {
+                status: res_status.as_u16(),
+                message: msg,
+                details: serde_json::to_value(diags).ok(),
+            });
+        }
+
+        let qr: BqQueryResultsResponse = serde_json::from_str(&res_body)?;
+        if !qr.errors.is_empty() {
+            let diags = diagnostics_from_job_errors(None, &qr.errors);
+            let msg = qr.errors[0]
+                .message
+                .clone()
+                .unwrap_or_else(|| "BigQuery query result error".to_string());
+            return Err(AppError::BigQuery {
+                status: 400,
+                message: msg,
+                details: serde_json::to_value(diags).ok(),
+            });
+        }
+
+        if schema.is_empty() {
+            let raw_fields = qr.schema.as_ref().map(|s| s.fields.as_slice()).unwrap_or(&[]);
+            schema = raw_fields.iter().map(ColumnSchema::from).collect();
+            let raw_rows = qr.rows.as_deref().unwrap_or(&[]);
+            all_rows.extend(decode_rows(raw_fields, raw_rows));
+        } else if let Some(ref raw_rows) = qr.rows {
+            if let Some(ref s) = qr.schema {
+                all_rows.extend(decode_rows(&s.fields, raw_rows));
+            } else {
+                // Reconstruct lightweight BqTableFieldSchema from ColumnSchema when subsequent pages omit schema
+                let fields: Vec<_> = schema.iter().map(column_to_bq_field).collect();
+                all_rows.extend(decode_rows(&fields, raw_rows));
+            }
+        }
+
+        if total_rows_reported.is_none() {
+            total_rows_reported = qr
+                .total_rows
+                .as_deref()
+                .and_then(|s| s.parse::<u64>().ok());
+        }
+
+        match qr.page_token {
+            Some(tok) if !tok.is_empty() => {
+                if all_rows.len() >= MAX_LOADED_ROWS {
+                    has_more_remote_pages = true;
+                    break;
+                }
+                page_token = Some(tok);
+            }
+            _ => break,
+        }
+    }
+
+    let loaded_rows = all_rows.len();
+    let total_rows = total_rows_reported.unwrap_or(loaded_rows as u64);
+    let truncated = has_more_remote_pages || total_rows > loaded_rows as u64;
+    let preview_rows: Vec<Vec<serde_json::Value>> =
+        all_rows.iter().take(INITIAL_PREVIEW_ROWS).cloned().collect();
+
+    let buffered = results
+        .store_for_tab(
+            params.tab_id,
+            schema.clone(),
+            all_rows,
+            total_rows,
+            truncated,
+        )
+        .await;
+
+    let bytes_for_cost = total_bytes_billed.or(total_bytes_processed).unwrap_or(0);
+    let estimated_cost_usd = Some(estimate_cost_usd(bytes_for_cost, params.cost_per_tib_usd));
+    let elapsed_ms = timer.elapsed().as_millis() as i64;
+    let console_url = build_console_url(billing, actual_location.as_deref(), job_id);
+
+    Ok(QueryExecutionResult {
+        result_id: buffered.result_id.clone(),
+        job_id: job_id.to_string(),
+        billing_project_id: billing.to_string(),
+        location: actual_location,
+        session_id: returned_session_id,
+        elapsed_ms,
+        total_bytes_processed,
+        total_bytes_billed,
+        cache_hit,
+        estimated_cost_usd,
+        statement_type,
+        console_url,
+        schema,
+        rows: preview_rows,
+        total_rows,
+        loaded_rows,
+        truncated,
+    })
+}
+
+pub async fn abort_session(
+    client: &BigQueryClient,
+    profile: &ConnectionProfile,
+    session_id: &str,
+    location: &str,
+) -> Result<SessionAbortResult, AppError> {
+    let billing = require_billing_project(profile)?;
+    if session_id.trim().is_empty() {
+        return Ok(SessionAbortResult {
+            aborted: true,
+            already_expired: true,
+            message: "No active session ID to abort.".to_string(),
+        });
+    }
+
+    let job_id = format!("bq_abort_{}", Uuid::new_v4().simple());
+    let req = build_query_job_request(QueryJobRequestOptions {
+        billing_project_id: billing,
+        job_id: Some(&job_id),
+        location: Some(location),
+        sql: "CALL BQ.ABORT_SESSION();",
+        dry_run: false,
+        max_bytes_billed: None,
+        create_session: false,
+        session_id: Some(session_id),
+    });
+
+    let insert_path = format!("/projects/{}/jobs", encode(billing));
+    let (status, body) = client.post_json(profile, &insert_path, &[], Some(&req), true).await?;
+
+    if !status.is_success() {
+        let (msg, _) = parse_rest_error_diagnostics(&body);
+        if is_session_expired_error(&msg) || status == StatusCode::NOT_FOUND {
+            return Ok(SessionAbortResult {
+                aborted: true,
+                already_expired: true,
+                message: "Session had already expired or been terminated.".to_string(),
+            });
+        }
+        return Err(AppError::BigQuery {
+            status: status.as_u16(),
+            message: msg,
+            details: None,
+        });
+    }
+
+    let mut job_resp: BqJobResponse = serde_json::from_str(&body)?;
+    let job_path = format!("/projects/{}/jobs/{}", encode(billing), encode(&job_id));
+    for _ in 0..30 {
+        let state = job_resp
+            .status
+            .as_ref()
+            .and_then(|s| s.state.as_deref())
+            .unwrap_or("PENDING");
+        if state.eq_ignore_ascii_case("DONE") {
+            break;
+        }
+        sleep(Duration::from_millis(200)).await;
+        let (poll_status, poll_body) = client
+            .get_json(profile, &job_path, &[("location", location)])
+            .await?;
+        if !poll_status.is_success() {
+            let (msg, _) = parse_rest_error_diagnostics(&poll_body);
+            if is_session_expired_error(&msg) {
+                return Ok(SessionAbortResult {
+                    aborted: true,
+                    already_expired: true,
+                    message: "Session had already expired or been terminated.".to_string(),
+                });
+            }
+            return Err(AppError::BigQuery {
+                status: poll_status.as_u16(),
+                message: msg,
+                details: None,
+            });
+        }
+        job_resp = serde_json::from_str(&poll_body)?;
+    }
+
+    if let Some(err) = job_resp.status.and_then(|s| s.error_result) {
+        let msg = err.message.unwrap_or_else(|| "Session abort failed".to_string());
+        if is_session_expired_error(&msg) {
+            return Ok(SessionAbortResult {
+                aborted: true,
+                already_expired: true,
+                message: "Session had already expired or been terminated.".to_string(),
+            });
+        }
+        return Err(AppError::BigQuery {
+            status: 400,
+            message: msg,
+            details: None,
+        });
+    }
+
+    Ok(SessionAbortResult {
+        aborted: true,
+        already_expired: false,
+        message: "BigQuery session terminated via BQ.ABORT_SESSION().".to_string(),
+    })
+}
+
+pub async fn cancel_query(
+    client: &BigQueryClient,
+    jobs: &JobRegistry,
+    profile: &ConnectionProfile,
+    tab_id: &str,
+) -> Result<bool, AppError> {
+    let Some(active) = jobs.cancel(tab_id).await else {
+        return Ok(false);
+    };
+
+    let path = format!(
+        "/projects/{}/jobs/{}/cancel",
+        encode(&active.billing_project_id),
+        encode(&active.job_id)
+    );
+    let loc_owned = active.location.unwrap_or_default();
+    let params: Vec<(&str, &str)> = if loc_owned.is_empty() {
+        vec![]
+    } else {
+        vec![("location", loc_owned.as_str())]
+    };
+
+    let _ = client
+        .post_json::<serde_json::Value>(profile, &path, &params, None, false)
+        .await;
+    Ok(true)
+}
+
+fn column_to_bq_field(col: &ColumnSchema) -> crate::bigquery::types::BqTableFieldSchema {
+    crate::bigquery::types::BqTableFieldSchema {
+        name: col.name.clone(),
+        field_type: col.field_type.clone(),
+        mode: Some(col.mode.clone()),
+        fields: col.fields.iter().map(column_to_bq_field).collect(),
+    }
+}
+
+fn require_billing_project(profile: &ConnectionProfile) -> Result<&str, AppError> {
+    let billing = profile.billing_project_id.trim();
+    if billing.is_empty() {
+        return Err(AppError::Config(
+            "Configure a Billing Project ID in Connection Settings before running queries."
+                .to_string(),
+        ));
+    }
+    Ok(billing)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_cloud_console_job_url() {
+        let url = build_console_url("my-proj", Some("EU"), "bq_12345");
+        assert!(url.contains("project=my-proj"));
+        assert!(url.contains("j=bq:EU:bq_12345"));
+    }
+
+    #[test]
+    fn detects_expired_session_errors() {
+        assert!(is_session_expired_error(
+            "Not found: Session abc123 has expired"
+        ));
+        assert!(is_session_expired_error("Session xyz was aborted"));
+        assert!(!is_session_expired_error("Syntax error at [1:5]"));
+    }
+}

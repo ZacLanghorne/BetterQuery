@@ -1,0 +1,112 @@
+import { Keyboard, X } from "lucide-react";
+
+interface ShortcutsModalProps {
+  openModal: boolean;
+  onClose: () => void;
+}
+
+const SHORTCUT_GROUPS: {
+  title: string;
+  items: { keys: string; description: string }[];
+}[] = [
+  {
+    title: "Query Execution",
+    items: [
+      {
+        keys: "Ctrl + Enter",
+        description: "Run highlighted selection or statement under cursor",
+      },
+      {
+        keys: "Ctrl + Shift + Enter",
+        description: "Run entire script in active tab",
+      },
+      {
+        keys: "Ctrl + Shift + D",
+        description: "Trigger BigQuery dry-run byte & cost check",
+      },
+      {
+        keys: "Ctrl + Shift + F",
+        description: "Format BigQuery Standard SQL",
+      },
+    ],
+  },
+  {
+    title: "Tabs & Navigation",
+    items: [
+      { keys: "Ctrl + T", description: "Open a new query tab" },
+      { keys: "Ctrl + W", description: "Close the active tab" },
+      { keys: "Ctrl + Tab", description: "Switch to next tab" },
+      { keys: "Ctrl + Shift + Tab", description: "Switch to previous tab" },
+    ],
+  },
+  {
+    title: "Explorer & Workspace",
+    items: [
+      {
+        keys: "Ctrl + K",
+        description: "Open cross-project fuzzy quick search",
+      },
+      {
+        keys: "Ctrl + B",
+        description: "Toggle Database Explorer sidebar",
+      },
+      { keys: "Ctrl + ,", description: "Open Workspace Settings" },
+      { keys: "Ctrl + /", description: "Show Keyboard Shortcuts" },
+    ],
+  },
+];
+
+export function ShortcutsModal({ openModal, onClose }: ShortcutsModalProps) {
+  if (!openModal) return null;
+
+  return (
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-lg rounded-xl border border-zinc-800 bg-zinc-950 shadow-2xl"
+      >
+        <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3.5">
+          <div className="flex items-center gap-2">
+            <Keyboard className="h-4 w-4 text-sky-400" />
+            <h2 className="text-sm font-semibold text-zinc-100">
+              Keyboard Shortcuts
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded p-1 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="max-h-[75vh] space-y-4 overflow-y-auto p-5 text-xs">
+          {SHORTCUT_GROUPS.map((group) => (
+            <div key={group.title}>
+              <h3 className="mb-2 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
+                {group.title}
+              </h3>
+              <div className="divide-y divide-zinc-900 rounded-lg border border-zinc-800 bg-zinc-900/40">
+                {group.items.map((item) => (
+                  <div
+                    key={item.keys}
+                    className="flex items-center justify-between gap-4 px-3 py-2"
+                  >
+                    <span className="text-zinc-300">{item.description}</span>
+                    <kbd className="shrink-0 rounded border border-zinc-700 bg-zinc-950 px-2 py-0.5 font-mono-code text-[11px] text-zinc-200">
+                      {item.keys}
+                    </kbd>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}

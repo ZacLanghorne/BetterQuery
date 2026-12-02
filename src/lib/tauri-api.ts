@@ -1,0 +1,199 @@
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  AdcStatus,
+  AppSettings,
+  BackendErrorPayload,
+  CachedColumnInfo,
+  CachedDatasetSummary,
+  CachedProjectSummary,
+  CachedResourceSummary,
+  ConnectionProfile,
+  ConnectionTestResult,
+  DryRunResponse,
+  FavouriteItem,
+  FavouriteKind,
+  OAuthClientConfig,
+  PagedResult,
+  QueryExecutionResult,
+  QueryHistoryEntry,
+  ResourceSchemaDetail,
+  ResultWindowResponse,
+  SearchHit,
+  SessionAbortResult,
+  SortDirection,
+  WorkspaceTab,
+} from "../types/ipc";
+
+export function normalizeIpcError(err: unknown): BackendErrorPayload {
+  if (typeof err === "object" && err !== null && "message" in err && "code" in err) {
+    return err as BackendErrorPayload;
+  }
+  if (typeof err === "string") {
+    try {
+      const parsed = JSON.parse(err) as BackendErrorPayload;
+      if (parsed && typeof parsed.message === "string") {
+        return parsed;
+      }
+    } catch {
+      // fall through
+    }
+    return { code: "IPC_ERROR", message: err };
+  }
+  if (err instanceof Error) {
+    return { code: "ERROR", message: err.message };
+  }
+  return { code: "UNKNOWN_ERROR", message: String(err) };
+}
+
+export const tauriApi = {
+  getActiveProfile: () => invoke<ConnectionProfile>("profile_get_active"),
+  saveProfile: (profile: ConnectionProfile) =>
+    invoke<ConnectionProfile>("profile_save", { profile }),
+  detectAdc: () => invoke<AdcStatus>("auth_detect_adc"),
+  getOAuthDefaults: () => invoke<OAuthClientConfig>("auth_get_oauth_defaults"),
+  testConnection: (profileOverride?: ConnectionProfile) =>
+    invoke<ConnectionTestResult>("auth_test_connection", {
+      profileOverride: profileOverride ?? null,
+    }),
+  oauthSignIn: (profileOverride?: ConnectionProfile) =>
+    invoke<ConnectionProfile>("auth_oauth_sign_in", {
+      profileOverride: profileOverride ?? null,
+    }),
+  oauthSignOut: () => invoke<ConnectionProfile>("auth_oauth_sign_out"),
+
+  getSettings: () => invoke<AppSettings>("settings_get"),
+  updateSettings: (settings: AppSettings) =>
+    invoke<AppSettings>("settings_update", { settings }),
+
+  tabsLoad: () => invoke<WorkspaceTab[]>("tabs_load"),
+  tabSave: (tab: WorkspaceTab) => invoke<WorkspaceTab>("tab_save", { tab }),
+  tabDelete: (tabId: string) => invoke<void>("tab_delete", { tabId }),
+  tabsSetActive: (tabId: string) => invoke<void>("tabs_set_active", { tabId }),
+  historyList: (limit = 100, search?: string) =>
+    invoke<QueryHistoryEntry[]>("history_list", {
+      limit,
+      search: search ?? null,
+    }),
+
+  dryRunQuery: (request: {
+    sql: string;
+    location?: string | null;
+    sessionId?: string | null;
+  }) => invoke<DryRunResponse>("query_dry_run", { request }),
+
+  executeQuery: (request: {
+    tabId: string;
+    sql: string;
+    location?: string | null;
+    maxBytesBilled?: number | null;
+    createSession?: boolean;
+    sessionId?: string | null;
+  }) => invoke<QueryExecutionResult>("query_execute", { request }),
+
+  cancelQuery: (tabId: string) => invoke<boolean>("query_cancel", { tabId }),
+
+  abortSession: (sessionId: string, location: string) =>
+    invoke<SessionAbortResult>("session_abort", { sessionId, location }),
+
+  resultsFetchWindow: (params: {
+    resultId: string;
+    offset: number;
+    limit: number;
+    sortCol?: number | null;
+    sortDir?: SortDirection | null;
+  }) =>
+    invoke<ResultWindowResponse>("results_fetch_window", {
+      resultId: params.resultId,
+      offset: params.offset,
+      limit: params.limit,
+      sortCol: params.sortCol ?? null,
+      sortDir: params.sortDir ?? null,
+    }),
+
+  resultsExportCsv: (resultId: string, path: string) =>
+    invoke<number>("results_export_csv", { resultId, path }),
+
+  resultsExportJson: (resultId: string, path: string, ndjson: boolean) =>
+    invoke<number>("results_export_json", { resultId, path, ndjson }),
+
+  resultsEvictTab: (tabId: string) => invoke<void>("results_evict_tab", { tabId }),
+
+  // Metadata Indexer & Explorer
+  metadataSyncAll: () => invoke<void>("metadata_sync_all"),
+  metadataSyncProject: (projectId: string) =>
+    invoke<void>("metadata_sync_project", { projectId }),
+  metadataSyncDataset: (projectId: string, datasetId: string) =>
+    invoke<number>("metadata_sync_dataset", { projectId, datasetId }),
+  metadataSyncCancel: () => invoke<boolean>("metadata_sync_cancel"),
+
+  explorerListProjects: () =>
+    invoke<CachedProjectSummary[]>("explorer_list_projects"),
+  explorerListDatasets: (params: {
+    projectId: string;
+    filter?: string;
+    offset?: number;
+    limit?: number;
+  }) =>
+    invoke<PagedResult<CachedDatasetSummary>>("explorer_list_datasets", {
+      projectId: params.projectId,
+      filter: params.filter ?? null,
+      offset: params.offset ?? 0,
+      limit: params.limit ?? 500,
+    }),
+  explorerListResources: (params: {
+    projectId: string;
+    datasetId: string;
+    filter?: string;
+    offset?: number;
+    limit?: number;
+  }) =>
+    invoke<PagedResult<CachedResourceSummary>>("explorer_list_resources", {
+      projectId: params.projectId,
+      datasetId: params.datasetId,
+      filter: params.filter ?? null,
+      offset: params.offset ?? 0,
+      limit: params.limit ?? 500,
+    }),
+  explorerGetResourceSchema: (params: {
+    projectId: string;
+    datasetId: string;
+    resourceName: string;
+    resourceType?: string;
+    forceRefresh?: boolean;
+  }) =>
+    invoke<ResourceSchemaDetail>("explorer_get_resource_schema", {
+      projectId: params.projectId,
+      datasetId: params.datasetId,
+      resourceName: params.resourceName,
+      resourceType: params.resourceType ?? null,
+      forceRefresh: params.forceRefresh ?? false,
+    }),
+  explorerGetColumnsBatch: (tables: [string, string, string][]) =>
+    invoke<Record<string, CachedColumnInfo[]>>("explorer_get_columns_batch", {
+      tables,
+    }),
+  explorerSearchResources: (query: string, limit = 60) =>
+    invoke<SearchHit[]>("explorer_search_resources", { query, limit }),
+  explorerPreviewTable: (params: {
+    tabId: string;
+    projectId: string;
+    datasetId: string;
+    tableName: string;
+  }) =>
+    invoke<QueryExecutionResult>("explorer_preview_table", {
+      tabId: params.tabId,
+      projectId: params.projectId,
+      datasetId: params.datasetId,
+      tableName: params.tableName,
+    }),
+
+  // Favourites
+  favouritesList: () => invoke<FavouriteItem[]>("favourites_list"),
+  favouritesToggle: (input: {
+    kind: FavouriteKind;
+    projectId: string;
+    datasetId?: string | null;
+    resourceName?: string | null;
+    label?: string | null;
+  }) => invoke<boolean>("favourites_toggle", { input }),
+};

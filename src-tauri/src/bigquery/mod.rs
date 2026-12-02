@@ -1,0 +1,116 @@
+pub mod error_parser;
+pub mod jobs;
+pub mod metadata;
+pub mod types;
+pub mod value_decoder;
+
+use crate::auth::AuthManager;
+use crate::db::workspace_repo::ConnectionProfile;
+use crate::error::AppError;
+use reqwest::{Method, StatusCode};
+use serde::Serialize;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::sleep;
+
+pub const BQ_API_BASE: &str = "https://bigquery.googleapis.com/bigquery/v2";
+
+pub struct BigQueryClient {
+    http: reqwest::Client,
+    auth: Arc<AuthManager>,
+}
+
+impl BigQueryClient {
+    pub fn new(http: reqwest::Client, auth: Arc<AuthManager>) -> Self {
+        Self { http, auth }
+    }
+
+    pub async fn get_json(
+        &self,
+        profile: &ConnectionProfile,
+        path: &str,
+        query_params: &[(&str, &str)],
+    ) -> Result<(StatusCode, String), AppError> {
+        self.request_with_retry::<()>(profile, Method::GET, path, query_params, None, true)
+            .await
+    }
+
+    pub async fn post_json<B: Serialize + Sync>(
+        &self,
+        profile: &ConnectionProfile,
+        path: &str,
+        query_params: &[(&str, &str)],
+        body: Option<&B>,
+        idempotent: bool,
+    ) -> Result<(StatusCode, String), AppError> {
+        self.request_with_retry(profile, Method::POST, path, query_params, body, idempotent)
+            .await
+    }
+
+    async fn request_with_retry<B: Serialize + Sync>(
+        &self,
+        profile: &ConnectionProfile,
+        method: Method,
+        path: &str,
+        query_params: &[(&str, &str)],
+        body: Option<&B>,
+        idempotent: bool,
+    ) -> Result<(StatusCode, String), AppError> {
+        let url = format!("{BQ_API_BASE}{path}");
+        let mut refreshed_on_401 = false;
+        let max_attempts = if idempotent { 4 } else { 1 };
+
+        for attempt in 0..max_attempts {
+            let token = self.auth.access_token(profile).await?;
+            let mut req = self
+                .http
+                .request(method.clone(), &url)
+                .bearer_auth(token)
+                .query(query_params);
+
+            if let Some(payload) = body {
+                req = req.json(payload);
+            }
+
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(err) if idempotent && attempt + 1 < max_attempts => {
+                    let backoff_ms = 250 * (1_u64 << attempt);
+                    sleep(Duration::from_millis(backoff_ms)).await;
+                    let _ = err;
+                    continue;
+                }
+                Err(err) => return Err(AppError::Network(err.to_string())),
+            };
+
+            let status = resp.status();
+            let text = resp.text().await?;
+
+            if status == StatusCode::UNAUTHORIZED && !refreshed_on_401 {
+                refreshed_on_401 = true;
+                self.auth.invalidate_token().await;
+                continue;
+            }
+
+            if idempotent
+                && matches!(
+                    status,
+                    StatusCode::TOO_MANY_REQUESTS
+                        | StatusCode::INTERNAL_SERVER_ERROR
+                        | StatusCode::BAD_GATEWAY
+                        | StatusCode::SERVICE_UNAVAILABLE
+                        | StatusCode::GATEWAY_TIMEOUT
+                )
+                && attempt + 1 < max_attempts
+            {
+                let backoff_ms = 250 * (1_u64 << attempt);
+                sleep(Duration::from_millis(backoff_ms)).await;
+                continue;
+            }
+
+            return Ok((status, text));
+        }
+
+        Err(AppError::Network("Exhausted BigQuery retry attempts".to_string()))
+    }
+}

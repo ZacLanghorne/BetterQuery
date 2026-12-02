@@ -1,0 +1,57 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "BetterQuery",
+  "version": "0.1.0",
+  "identifier": "com.betterquery.app",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "BetterQuery",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 1024,
+        "minHeight": 680,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["msi", "nsis"],
+    "publisher": "BetterQuery",
+    "copyright": "Copyright (c) 2026 BetterQuery Contributors",
+    "category": "DeveloperTool",
+    "shortDescription": "Fast Windows desktop IDE for Google BigQuery",
+    "longDescription": "BetterQuery is a fast, modern Windows desktop IDE for Google BigQuery featuring Standard SQL diagnostics, live dry-run cost estimation, per-tab BigQuery sessions, a virtualized 50,000+ row grid, and an instant SQLite metadata search index.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "wix": {
+        "language": "en-US",
+        "upgradeCode": "4a6b5f19-7d3e-4c28-9e14-8c0a9f2d5e31"
+      },
+      "nsis": {
+        "displayLanguageSelector": false,
+        "installMode": "currentUser"
+      }
+    }
+  }
+}

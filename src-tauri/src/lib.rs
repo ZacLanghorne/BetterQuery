@@ -1,0 +1,87 @@
+pub mod auth;
+pub mod bigquery;
+pub mod commands;
+pub mod db;
+pub mod error;
+pub mod indexer;
+pub mod results;
+pub mod state;
+
+use crate::auth::AuthManager;
+use crate::bigquery::BigQueryClient;
+use crate::db::Database;
+use crate::indexer::MetadataIndexer;
+use crate::results::ResultStore;
+use crate::state::{AppState, JobRegistry};
+use std::sync::Arc;
+use tauri::Manager;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let http = reqwest::Client::builder()
+        .gzip(true)
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .expect("failed to build reqwest client");
+
+    let auth = Arc::new(AuthManager::new(http.clone()));
+    let bq = Arc::new(BigQueryClient::new(http, Arc::clone(&auth)));
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(move |app| {
+            let data_dir = app.path().app_data_dir()?;
+            let db_path = data_dir.join("state.db");
+            let db = Database::open_file(&db_path)?;
+
+            app.manage(AppState {
+                db,
+                auth,
+                bq,
+                jobs: JobRegistry::default(),
+                results: ResultStore::default(),
+                indexer: MetadataIndexer::default(),
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::auth::profile_get_active,
+            commands::auth::profile_save,
+            commands::auth::auth_detect_adc,
+            commands::auth::auth_get_oauth_defaults,
+            commands::auth::auth_test_connection,
+            commands::auth::auth_oauth_sign_in,
+            commands::auth::auth_oauth_sign_out,
+            commands::workspace::settings_get,
+            commands::workspace::settings_update,
+            commands::workspace::tabs_load,
+            commands::workspace::tab_save,
+            commands::workspace::tab_delete,
+            commands::workspace::tabs_set_active,
+            commands::workspace::history_list,
+            commands::query::query_dry_run,
+            commands::query::query_execute,
+            commands::query::query_cancel,
+            commands::query::session_abort,
+            commands::results::results_fetch_window,
+            commands::results::results_export_csv,
+            commands::results::results_export_json,
+            commands::results::results_evict_tab,
+            commands::explorer::metadata_sync_all,
+            commands::explorer::metadata_sync_project,
+            commands::explorer::metadata_sync_dataset,
+            commands::explorer::metadata_sync_cancel,
+            commands::explorer::explorer_list_projects,
+            commands::explorer::explorer_list_datasets,
+            commands::explorer::explorer_list_resources,
+            commands::explorer::explorer_get_resource_schema,
+            commands::explorer::explorer_get_columns_batch,
+            commands::explorer::explorer_search_resources,
+            commands::explorer::explorer_preview_table,
+            commands::favourites::favourites_list,
+            commands::favourites::favourites_toggle,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running BetterQuery");
+}

@@ -1,0 +1,82 @@
+name: Release Windows Installers
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Frontend typecheck & unit tests
+        run: |
+          pnpm typecheck
+          pnpm test
+
+      - name: Rust tests & Clippy
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml
+          cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Build Windows x64 MSI & NSIS installers
+        run: pnpm tauri build --target x86_64-pc-windows-msvc
+        env:
+          BETTERQUERY_OAUTH_CLIENT_ID: ${{ secrets.BETTERQUERY_OAUTH_CLIENT_ID }}
+          BETTERQUERY_OAUTH_CLIENT_SECRET: ${{ secrets.BETTERQUERY_OAUTH_CLIENT_SECRET }}
+
+      - name: Generate SHA256 checksums
+        shell: pwsh
+        run: |
+          $msi = Get-ChildItem "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi"
+          $exe = Get-ChildItem "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe"
+          $files = @($msi) + @($exe)
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash
+            "$hash  $($f.Name)"
+          }
+          $outDir = "dist-release"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          foreach ($f in $files) { Copy-Item $f.FullName -Destination $outDir }
+          $lines | Set-Content -Path "$outDir/SHA256SUMS.txt" -Encoding UTF8
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist-release/*.msi
+            dist-release/*-setup.exe
+            dist-release/SHA256SUMS.txt
+          generate_release_notes: true

@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: BetterQuery.BetterQuery
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: BetterQuery
+PublisherUrl: https://github.com/OWNER/BetterQuery
+PublisherSupportUrl: https://github.com/OWNER/BetterQuery/issues
+PackageName: BetterQuery
+PackageUrl: https://github.com/OWNER/BetterQuery
+License: MIT
+ShortDescription: Fast, modern Windows desktop IDE for Google BigQuery.
+Description: >-
+  BetterQuery is a fast Windows 10/11 (x64) desktop IDE for Google BigQuery built
+  with Tauri v2, Monaco Editor, and an embedded SQLite metadata cache. Features live
+  dry-run byte and USD cost estimation, inline Standard SQL diagnostics, per-tab
+  BigQuery sessions, a virtualized 50,000+ row grid with STRUCT/ARRAY/JSON
+  inspection, and instant cross-project fuzzy search.
+Tags:
+  - bigquery
+  - sql
+  - google-cloud
+  - database
+  - ide
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

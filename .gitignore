@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Frontend build output
+dist/
+dist-ssr/
+
+# Rust / Tauri build artifacts
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# SQLite WAL & local env files
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+*.log
