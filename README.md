@@ -161,6 +161,10 @@ winget install BetterQuery.BetterQuery
 
 `.msi` and `-setup.exe` installers (plus `SHA256SUMS.txt`) are also published on [GitHub Releases](https://github.com/ZacLanghorne/BetterQuery/releases). Note that initial GitHub/WinGet releases are currently unsigned while Microsoft Store (MSIX) publishing is pending, so Windows SmartScreen may show a warning on first run.
 
+## Privacy Policy
+
+See [PRIVACY.md](PRIVACY.md) for details on local-only storage (`%APPDATA%` / Windows Credential Manager) and direct Google Cloud API connections.
+
 ---
 
 ## Getting Started

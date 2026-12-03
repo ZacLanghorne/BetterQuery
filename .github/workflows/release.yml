@@ -56,12 +56,17 @@ jobs:
           BETTERQUERY_OAUTH_CLIENT_ID: ${{ secrets.BETTERQUERY_OAUTH_CLIENT_ID }}
           BETTERQUERY_OAUTH_CLIENT_SECRET: ${{ secrets.BETTERQUERY_OAUTH_CLIENT_SECRET }}
 
+      - name: Build unsigned Microsoft Store MSIX
+        shell: pwsh
+        run: .\packaging\msix\build-msix.ps1 -SkipBuild
+
       - name: Generate SHA256 checksums
         shell: pwsh
         run: |
           $msi = Get-ChildItem "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi"
           $exe = Get-ChildItem "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe"
-          $files = @($msi) + @($exe) | Sort-Object Name
+          $msix = Get-ChildItem "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msix/*.msix"
+          $files = @($msi) + @($exe) + @($msix) | Sort-Object Name
           if ($files.Count -eq 0) {
             throw "No installers produced in release/bundle."
           }
@@ -81,6 +86,7 @@ jobs:
           files: |
             dist-release/*.msi
             dist-release/*-setup.exe
+            dist-release/*.msix
             dist-release/SHA256SUMS.txt
           generate_release_notes: true
 
