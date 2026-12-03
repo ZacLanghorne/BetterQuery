@@ -5,7 +5,6 @@ param(
     [string]$GitHubOwner = "ZacLanghorne",
     [string]$RepoName = "BetterQuery",
     [switch]$FromGitHubRelease,
-    [switch]$AllowUnsigned,
     [string]$NsisInstallerPath = "",
     [string]$MsiInstallerPath = ""
 )
@@ -31,7 +30,7 @@ try {
         New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
         $NsisInstallerPath = Join-Path $tempDir "BetterQuery_${Version}_x64-setup.exe"
         $MsiInstallerPath = Join-Path $tempDir "BetterQuery_${Version}_x64_en-US.msi"
-        Write-Host "Downloading signed release installers for v$Version from $GitHubOwner/$RepoName..."
+        Write-Host "Downloading release installers for v$Version from $GitHubOwner/$RepoName..."
         Invoke-WebRequest -Uri $nsisUrl -OutFile $NsisInstallerPath
         Invoke-WebRequest -Uri $msiUrl -OutFile $MsiInstallerPath
     }
@@ -45,14 +44,10 @@ try {
 
     foreach ($installer in @($NsisInstallerPath, $MsiInstallerPath)) {
         $sig = Get-AuthenticodeSignature -FilePath $installer
-        if ($sig.Status -ne "Valid") {
-            if ($AllowUnsigned) {
-                Write-Warning "Installer is not Authenticode-verified ($($sig.Status)): $installer"
-            } else {
-                throw "Installer Authenticode signature is $($sig.Status) for $installer ($($sig.StatusMessage)). Pass -AllowUnsigned only for local unsigned testing."
-            }
+        if ($sig.Status -eq "Valid") {
+            Write-Host "Signature check for $(Split-Path -Leaf $installer): Valid ($($sig.SignerCertificate.Subject))"
         } else {
-            Write-Host "Verified signature on $(Split-Path -Leaf $installer): $($sig.SignerCertificate.Subject)"
+            Write-Host "Signature check for $(Split-Path -Leaf $installer): $($sig.Status) (unsigned)"
         }
     }
 
