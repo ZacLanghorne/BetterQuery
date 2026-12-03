@@ -1,11 +1,24 @@
 import * as monaco from "monaco-editor";
 import editorWorker from "monaco-editor/esm/vs/editor/editor.worker.js?worker";
+import type { EffectiveTheme } from "../store/useSettingsStore";
 
 let initialized = false;
 
 export const BIGQUERY_LANGUAGE_ID = "bigquery-sql";
 export const BETTERQUERY_DARK_THEME = "betterquery-dark";
+export const BETTERQUERY_DARK_MODERN_THEME = "betterquery-dark-modern";
 export const BETTERQUERY_LIGHT_THEME = "betterquery-light";
+
+export function monacoThemeForEffectiveTheme(theme: EffectiveTheme): string {
+  switch (theme) {
+    case "light":
+      return BETTERQUERY_LIGHT_THEME;
+    case "dark-modern":
+      return BETTERQUERY_DARK_MODERN_THEME;
+    default:
+      return BETTERQUERY_DARK_THEME;
+  }
+}
 
 export function ensureMonacoBigQuerySetup(): void {
   if (initialized) return;
@@ -133,6 +146,47 @@ export function ensureMonacoBigQuerySetup(): void {
       "editor.lineHighlightBackground": "#18181b",
       "editor.selectionBackground": "#0284c740",
       "editorCursor.foreground": "#38bdf8",
+    },
+  });
+
+  monaco.editor.defineTheme(BETTERQUERY_DARK_MODERN_THEME, {
+    base: "vs-dark",
+    inherit: true,
+    rules: [
+      { token: "keyword", foreground: "569CD6" },
+      { token: "type", foreground: "4EC9B0" },
+      { token: "predefined", foreground: "DCDCAA" },
+      { token: "identifier.quote", foreground: "9CDCFE" },
+      { token: "string", foreground: "CE9178" },
+      { token: "number", foreground: "B5CEA8" },
+      { token: "comment", foreground: "6A9955", fontStyle: "italic" },
+      { token: "variable", foreground: "4FC1FF" },
+      { token: "operator", foreground: "D4D4D4" },
+      { token: "delimiter", foreground: "CCCCCC" },
+    ],
+    colors: {
+      "editor.background": "#1f1f1f",
+      "editor.foreground": "#cccccc",
+      "editorLineNumber.foreground": "#6e7681",
+      "editorLineNumber.activeForeground": "#cccccc",
+      "editor.lineHighlightBackground": "#282828",
+      "editor.lineHighlightBorder": "#282828",
+      "editor.selectionBackground": "#264f78",
+      "editor.inactiveSelectionBackground": "#3a3d41",
+      "editorCursor.foreground": "#aeafad",
+      "editorIndentGuide.background1": "#404040",
+      "editorIndentGuide.activeBackground1": "#707070",
+      "editorWidget.background": "#202020",
+      "editorWidget.border": "#454545",
+      "editorSuggestWidget.background": "#202020",
+      "editorSuggestWidget.border": "#454545",
+      "editorSuggestWidget.selectedBackground": "#04395e",
+      "editorSuggestWidget.highlightForeground": "#2aaaff",
+      "editorHoverWidget.background": "#202020",
+      "editorHoverWidget.border": "#454545",
+      "scrollbarSlider.background": "#79797966",
+      "scrollbarSlider.hoverBackground": "#646464b3",
+      "scrollbarSlider.activeBackground": "#bfbfbf66",
     },
   });
 

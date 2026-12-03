@@ -2,7 +2,6 @@ import { Loader2, RefreshCw, Search, X } from "lucide-react";
 import { useExplorerStore } from "../../store/useExplorerStore";
 import { FavouritesSection } from "./FavouritesSection";
 import { ResourceTree } from "./ResourceTree";
-import { SchemaPreviewPanel } from "./SchemaPreviewPanel";
 
 export function DatabaseExplorer() {
   const {
@@ -120,8 +119,6 @@ export function DatabaseExplorer() {
       <FavouritesSection />
 
       <ResourceTree />
-
-      <SchemaPreviewPanel />
     </aside>
   );
 }

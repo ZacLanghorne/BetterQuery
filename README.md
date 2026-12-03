@@ -151,7 +151,19 @@ Installers are written to:
 
 *(Optional)* To bake custom default Browser OAuth2 desktop credentials into a release build, set `BETTERQUERY_OAUTH_CLIENT_ID` and `BETTERQUERY_OAUTH_CLIENT_SECRET` in the build environment before running `pnpm tauri build`.
 
-See [packaging/winget/README.md](packaging/winget/README.md) for stamping installer checksums and validating Winget manifests (`winget validate --manifest packaging\winget\manifests`).
+See [packaging/winget/README.md](packaging/winget/README.md) for SignPath Foundation setup, stamping installer checksums, validating Winget manifests (`winget validate --manifest packaging\winget\manifests`), and automated WinGet publishing.
+
+## Installation (Windows 10/11 x64)
+
+```powershell
+winget install BetterQuery.BetterQuery
+```
+
+Signed `.msi` and `-setup.exe` installers (plus `SHA256SUMS.txt`) are also published on [GitHub Releases](https://github.com/ZacLanghorne/BetterQuery/releases).
+
+## Code Signing
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See [docs/CODE_SIGNING_POLICY.md](docs/CODE_SIGNING_POLICY.md) for build provenance and approval details.
 
 ---
 

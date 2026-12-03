@@ -21,6 +21,12 @@ html.light {
   /* Darken bright accent foregrounds so pills and icons stay readable on white */
   --color-sky-300: #0369a1;
   --color-sky-400: #0284c7;
+  --color-cyan-300: #0e7490;
+  --color-cyan-500: #0891b2;
+  --color-teal-300: #0f766e;
+  --color-indigo-300: #4338ca;
+  --color-orange-300: #c2410c;
+  --color-lime-300: #4d7c0f;
   --color-emerald-300: #047857;
   --color-emerald-400: #059669;
   --color-amber-300: #b45309;
@@ -28,11 +34,34 @@ html.light {
   --color-rose-200: #881337;
   --color-rose-300: #be123c;
   --color-rose-400: #e11d48;
+  --color-pink-300: #be185d;
+  --color-pink-400: #db2777;
   --color-violet-200: #5b21b6;
   --color-violet-300: #6d28d9;
   --color-violet-400: #7c3aed;
-  --color-pink-300: #be185d;
-  --color-pink-400: #db2777;
+}
+
+html.dark-modern {
+  color-scheme: dark;
+  /* VS Code Dark Modern workbench surfaces, borders, and foregrounds */
+  --color-zinc-950: #181818;
+  --color-zinc-900: #1f1f1f;
+  --color-zinc-800: #2b2b2b;
+  --color-zinc-700: #3c3c3c;
+  --color-zinc-600: #5a5a5a;
+  --color-zinc-500: #858585;
+  --color-zinc-400: #9d9d9d;
+  --color-zinc-300: #cccccc;
+  --color-zinc-200: #d4d4d4;
+  --color-zinc-100: #f0f0f0;
+
+  /* VS Code Dark Modern signature blue accents */
+  --color-sky-700: #005a9e;
+  --color-sky-600: #0078d4;
+  --color-sky-500: #1a85d6;
+  --color-sky-400: #3794ff;
+  --color-sky-300: #75beff;
+  --color-sky-200: #9cdcfe;
 }
 
 html,
@@ -68,4 +97,18 @@ body,
 
 ::-webkit-scrollbar-thumb:hover {
   background: var(--color-zinc-700);
+}
+
+html.dark-modern ::-webkit-scrollbar-thumb {
+  background: #424242;
+}
+
+html.dark-modern ::-webkit-scrollbar-thumb:hover {
+  background: #5a5a5a;
+}
+
+.bq-drop-caret {
+  border-left: 2px solid var(--color-sky-400, #38bdf8);
+  margin-left: -1px;
+  pointer-events: none;
 }

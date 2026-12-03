@@ -34,6 +34,11 @@ interface FilesState {
   ) => Promise<FsEntry>;
   createNewFolder: (parentDir: string, rawName: string) => Promise<FsEntry>;
   renameEntry: (entry: FsEntry, newName: string) => Promise<FsEntry>;
+  moveEntry: (
+    sourcePath: string,
+    isDir: boolean,
+    targetDir: string
+  ) => Promise<FsEntry>;
   deleteEntry: (entry: FsEntry) => Promise<void>;
   revealInExplorer: (path: string) => Promise<void>;
 }
@@ -241,6 +246,52 @@ export const useFilesStore = create<FilesState>((set, get) => ({
       set({ selectedPath: normalizeWindowsPath(updated.path) });
     }
     return updated;
+  },
+
+  moveEntry: async (sourcePath, isDir, targetDir) => {
+    const moved = await tauriApi.fsMoveEntry(sourcePath, targetDir);
+    useWorkspaceStore
+      .getState()
+      .syncRenamedPath(sourcePath, moved.path, isDir);
+
+    const oldParent = normalizeWindowsPath(parentDirPath(sourcePath));
+    const normTargetDir = normalizeWindowsPath(targetDir);
+    const normOldSource = normalizeWindowsPath(sourcePath);
+    const normMoved = normalizeWindowsPath(moved.path);
+
+    set((prev) => {
+      const nextExpanded: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(prev.expandedDirs)) {
+        if (isDir) {
+          if (k.toLowerCase() === normOldSource.toLowerCase()) {
+            nextExpanded[normMoved] = v;
+            continue;
+          }
+          if (k.toLowerCase().startsWith(`${normOldSource.toLowerCase()}\\`)) {
+            const suffix = k.slice(normOldSource.length);
+            nextExpanded[`${normMoved}${suffix}`] = v;
+            continue;
+          }
+        }
+        nextExpanded[k] = v;
+      }
+      nextExpanded[normTargetDir] = true;
+      return {
+        expandedDirs: nextExpanded,
+        selectedPath: pathsEqual(prev.selectedPath, sourcePath)
+          ? normMoved
+          : prev.selectedPath,
+      };
+    });
+
+    await get().refreshDir(oldParent);
+    if (oldParent.toLowerCase() !== normTargetDir.toLowerCase()) {
+      await get().refreshDir(normTargetDir);
+    }
+    if (get().filterQuery.trim()) {
+      await get().setFilterQuery(get().filterQuery);
+    }
+    return moved;
   },
 
   deleteEntry: async (entry) => {

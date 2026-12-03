@@ -1,4 +1,5 @@
 import {
+  Code2,
   Database,
   Keyboard,
   KeyRound,
@@ -58,9 +59,20 @@ export function HeaderBar({
   const ThemeIcon =
     settings.theme === "light"
       ? Sun
-      : settings.theme === "system"
-        ? Monitor
-        : Moon;
+      : settings.theme === "dark-modern"
+        ? Code2
+        : settings.theme === "system"
+          ? Monitor
+          : Moon;
+
+  const themeLabel =
+    settings.theme === "dark-modern"
+      ? "Dark Modern (VS Code)"
+      : settings.theme === "light"
+        ? "Light"
+        : settings.theme === "system"
+          ? "System"
+          : "Dark";
 
   return (
     <header className="flex h-11 shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-950 px-3">
@@ -122,14 +134,10 @@ export function HeaderBar({
           </kbd>
         </button>
 
-        <span className="hidden text-xs text-zinc-500 lg:inline">
-          Rate: ${settings.costPerTibUsd.toFixed(2)}/TiB
-        </span>
-
         <button
           type="button"
           onClick={() => void cycleTheme()}
-          title={`Theme: ${settings.theme} (click to cycle Dark / Light / System)`}
+          title={`Theme: ${themeLabel} (click to cycle Dark / Dark Modern / Light / System)`}
           className="rounded-md border border-zinc-800 bg-zinc-900/60 p-1.5 text-zinc-300 transition hover:border-zinc-700 hover:bg-zinc-900 hover:text-zinc-100"
         >
           <ThemeIcon className="h-3.5 w-3.5" />
@@ -148,10 +156,9 @@ export function HeaderBar({
           type="button"
           onClick={onOpenSettings}
           title="Workspace Settings (Ctrl+,)"
-          className="flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 py-1 text-xs text-zinc-300 transition hover:border-zinc-700 hover:bg-zinc-900 hover:text-zinc-100"
+          className="rounded-md border border-zinc-800 bg-zinc-900/60 p-1.5 text-zinc-300 transition hover:border-zinc-700 hover:bg-zinc-900 hover:text-zinc-100"
         >
           <Settings className="h-3.5 w-3.5" />
-          <span>Settings</span>
         </button>
       </div>
     </header>

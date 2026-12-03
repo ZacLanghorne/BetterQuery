@@ -35,6 +35,7 @@ const SHORTCUT_GROUPS: {
     items: [
       { keys: "Ctrl + T", description: "Open a new query tab" },
       { keys: "Ctrl + W", description: "Close the active tab" },
+      { keys: "Ctrl + \\", description: "Split editor right / toggle split view" },
       { keys: "Ctrl + Tab", description: "Switch to next tab" },
       { keys: "Ctrl + Shift + Tab", description: "Switch to previous tab" },
     ],
@@ -62,6 +63,19 @@ const SHORTCUT_GROUPS: {
       },
       { keys: "Ctrl + ,", description: "Open Workspace Settings" },
       { keys: "Ctrl + /", description: "Show Keyboard Shortcuts" },
+    ],
+  },
+  {
+    title: "Results Grid",
+    items: [
+      { keys: "Shift + Arrow Keys", description: "Extend cell selection" },
+      {
+        keys: "Ctrl + Shift + Arrow Keys",
+        description: "Select to end of row or column",
+      },
+      { keys: "Ctrl + A", description: "Select entire result set" },
+      { keys: "Ctrl + C", description: "Copy selected cells as TSV" },
+      { keys: "Tab", description: "Toggle Record View for selected row(s)" },
     ],
   },
 ];

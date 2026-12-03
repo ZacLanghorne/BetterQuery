@@ -412,6 +412,62 @@ pub fn rename_entry(old_path: &Path, new_name: &str) -> Result<FsEntry, AppError
     Ok(build_fs_entry(&target, &meta))
 }
 
+pub fn move_entry(source_path: &Path, target_dir: &Path) -> Result<FsEntry, AppError> {
+    if !source_path.exists() {
+        return Err(AppError::Config(format!(
+            "Item no longer exists: {}",
+            source_path.display()
+        )));
+    }
+    if !target_dir.is_dir() {
+        return Err(AppError::Config(format!(
+            "Destination folder does not exist: {}",
+            target_dir.display()
+        )));
+    }
+
+    let file_name = source_path.file_name().ok_or_else(|| {
+        AppError::Config("Cannot move root drive or path without filename.".to_string())
+    })?;
+
+    let canon_source = fs::canonicalize(source_path).unwrap_or_else(|_| source_path.to_path_buf());
+    let canon_target = fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
+
+    if let Some(parent) = canon_source.parent() {
+        if parent == canon_target {
+            let meta = fs::metadata(source_path).map_err(|e| AppError::Internal(e.to_string()))?;
+            return Ok(build_fs_entry(source_path, &meta));
+        }
+    }
+
+    if source_path.is_dir() && (canon_target == canon_source || canon_target.starts_with(&canon_source)) {
+        return Err(AppError::Config(
+            "Cannot move a folder into itself or one of its sub-folders.".to_string(),
+        ));
+    }
+
+    let dest = target_dir.join(file_name);
+    if dest.exists() {
+        return Err(AppError::Config(format!(
+            "An item named '{}' already exists in the destination folder.",
+            file_name.to_string_lossy()
+        )));
+    }
+
+    fs::rename(source_path, &dest).map_err(|e| {
+        AppError::Internal(format!(
+            "Failed moving {} to {}: {e}",
+            source_path.display(),
+            dest.display()
+        ))
+    })?;
+
+    let meta = fs::metadata(&dest).map_err(|e| {
+        AppError::Internal(format!("Failed reading moved entry metadata: {e}"))
+    })?;
+    Ok(build_fs_entry(&dest, &meta))
+}
+
 pub fn delete_entry(path: &Path) -> Result<(), AppError> {
     if !path.exists() {
         return Ok(());
@@ -544,6 +600,35 @@ mod tests {
         assert!(!stat_file(Path::new(&renamed.path)).unwrap().exists);
         delete_entry(Path::new(&models_dir.path)).expect("delete folder");
         assert!(!Path::new(&models_dir.path).exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn moves_files_and_folders_with_cycle_and_collision_checks() {
+        let root = make_temp_root();
+        let src_dir = create_folder(&root, "src").unwrap();
+        let dst_dir = create_folder(&root, "dst").unwrap();
+        let nested_dir = create_folder(Path::new(&dst_dir.path), "nested").unwrap();
+        let file = create_file(Path::new(&src_dir.path), "query.sql", "SELECT 1;").unwrap();
+
+        // Moving file into dst succeeds
+        let moved_file = move_entry(Path::new(&file.path), Path::new(&dst_dir.path)).expect("move file");
+        assert!(!Path::new(&file.path).exists());
+        assert!(Path::new(&moved_file.path).exists());
+
+        // Collision check
+        let dup = create_file(Path::new(&src_dir.path), "query.sql", "SELECT 2;").unwrap();
+        assert!(move_entry(Path::new(&dup.path), Path::new(&dst_dir.path)).is_err());
+
+        // Moving folder into itself or child is rejected
+        assert!(move_entry(Path::new(&dst_dir.path), Path::new(&dst_dir.path)).is_err());
+        assert!(move_entry(Path::new(&dst_dir.path), Path::new(&nested_dir.path)).is_err());
+
+        // Moving dst into src succeeds
+        let moved_dir = move_entry(Path::new(&dst_dir.path), Path::new(&src_dir.path)).expect("move folder");
+        assert!(Path::new(&moved_dir.path).join("nested").is_dir());
+        assert!(Path::new(&moved_dir.path).join("query.sql").is_file());
 
         let _ = fs::remove_dir_all(&root);
     }

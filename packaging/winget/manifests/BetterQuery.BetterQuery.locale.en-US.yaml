@@ -4,11 +4,13 @@ PackageIdentifier: BetterQuery.BetterQuery
 PackageVersion: 0.1.0
 PackageLocale: en-US
 Publisher: BetterQuery
-PublisherUrl: https://github.com/OWNER/BetterQuery
-PublisherSupportUrl: https://github.com/OWNER/BetterQuery/issues
+PublisherUrl: https://github.com/ZacLanghorne/BetterQuery
+PublisherSupportUrl: https://github.com/ZacLanghorne/BetterQuery/issues
 PackageName: BetterQuery
-PackageUrl: https://github.com/OWNER/BetterQuery
+PackageUrl: https://github.com/ZacLanghorne/BetterQuery
 License: MIT
+LicenseUrl: https://github.com/ZacLanghorne/BetterQuery/blob/main/LICENSE
+Copyright: Copyright (c) 2026 BetterQuery Contributors
 ShortDescription: Fast, modern Windows desktop IDE for Google BigQuery.
 Description: >-
   BetterQuery is a fast Windows 10/11 (x64) desktop IDE for Google BigQuery built
@@ -22,5 +24,6 @@ Tags:
   - google-cloud
   - database
   - ide
+ReleaseNotesUrl: https://github.com/ZacLanghorne/BetterQuery/releases/tag/v0.1.0
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0

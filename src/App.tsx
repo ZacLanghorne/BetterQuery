@@ -1,5 +1,5 @@
 import { Database, FolderTree } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { ConnectionModal } from "./components/ConnectionModal";
 import { CostGuardModal } from "./components/editor/CostGuardModal";
 import { EditorToolbar } from "./components/editor/EditorToolbar";
@@ -8,11 +8,18 @@ import { TabBar } from "./components/editor/TabBar";
 import { UnsavedChangesModal } from "./components/editor/UnsavedChangesModal";
 import { DatabaseExplorer } from "./components/explorer/DatabaseExplorer";
 import { QuickSearchModal } from "./components/explorer/QuickSearchModal";
+import { SaveQueryFavouriteModal } from "./components/explorer/SaveQueryFavouriteModal";
 import { FileExplorer } from "./components/files/FileExplorer";
 import { HeaderBar } from "./components/HeaderBar";
 import { ResultsPanel } from "./components/results/ResultsPanel";
 import { SettingsModal } from "./components/SettingsModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
+import { ToastHost } from "./components/ui/ToastHost";
+import {
+  clearActiveDragPayload,
+  readBetterQueryDrag,
+} from "./lib/drag-payload";
+import type { EditorPane } from "./lib/split-tabs";
 import { tauriApi } from "./lib/tauri-api";
 import { useAuthStore } from "./store/useAuthStore";
 import { useExplorerStore } from "./store/useExplorerStore";
@@ -37,6 +44,13 @@ export function App() {
     saveTab,
     saveTabAs,
     activeTabId,
+    splitEnabled,
+    activePane,
+    leftTabId,
+    rightTabId,
+    focusPane,
+    toggleSplit,
+    splitTabToPane,
   } = useWorkspaceStore();
   const { initExplorer, loadProjects, setQuickSearchOpen } = useExplorerStore();
   const {
@@ -56,9 +70,15 @@ export function App() {
   );
   const [sidebarWidth, setSidebarWidth] = useState(290);
   const [editorRatio, setEditorRatio] = useState(0.52);
+  const [editorSplitRatio, setEditorSplitRatio] = useState(0.5);
+  const [dropHoverPane, setDropHoverPane] = useState<
+    EditorPane | "split-right" | null
+  >(null);
 
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const editorSplitContainerRef = useRef<HTMLDivElement | null>(null);
   const draggingVerticalRef = useRef(false);
+  const draggingEditorSplitRef = useRef(false);
   const draggingSidebarRef = useRef(false);
   const restoredFolderRef = useRef(false);
 
@@ -90,6 +110,7 @@ export function App() {
   useEffect(() => {
     if (!settingsLoaded || restoredFolderRef.current) return;
     restoredFolderRef.current = true;
+    if (!settings.restoreLastWorkspaceFolder) return;
     const last = settings.lastWorkspaceFolder;
     if (!last) return;
     void tauriApi
@@ -100,11 +121,17 @@ export function App() {
         }
       })
       .catch(() => {});
-  }, [settingsLoaded, settings.lastWorkspaceFolder, openFolder]);
+  }, [
+    settingsLoaded,
+    settings.restoreLastWorkspaceFolder,
+    settings.lastWorkspaceFolder,
+    openFolder,
+  ]);
 
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (!(e.ctrlKey || e.metaKey)) return;
       const key = e.key.toLowerCase();
       if (key === "k") {
@@ -150,6 +177,9 @@ export function App() {
         const delta = e.shiftKey ? -1 : 1;
         const nextIdx = (curIdx + delta + tabs.length) % tabs.length;
         selectTab(tabs[nextIdx].id);
+      } else if (key === "\\" || e.code === "Backslash") {
+        e.preventDefault();
+        void toggleSplit();
       } else if (key === ",") {
         e.preventDefault();
         setSettingsOpen(true);
@@ -164,6 +194,7 @@ export function App() {
     createTab,
     requestCloseTab,
     selectTab,
+    toggleSplit,
     saveTab,
     saveTabAs,
     tabs,
@@ -176,12 +207,25 @@ export function App() {
   ]);
 
   useEffect(() => {
+    const clearDrop = () => setDropHoverPane(null);
+    window.addEventListener("dragend", clearDrop);
+    return () => window.removeEventListener("dragend", clearDrop);
+  }, []);
+
+  useEffect(() => {
     const onMove = (e: MouseEvent) => {
       if (draggingVerticalRef.current && splitContainerRef.current) {
         const rect = splitContainerRef.current.getBoundingClientRect();
         if (rect.height > 0) {
           const next = (e.clientY - rect.top) / rect.height;
           setEditorRatio(Math.max(0.22, Math.min(0.8, next)));
+        }
+      }
+      if (draggingEditorSplitRef.current && editorSplitContainerRef.current) {
+        const rect = editorSplitContainerRef.current.getBoundingClientRect();
+        if (rect.width > 0) {
+          const next = (e.clientX - rect.left) / rect.width;
+          setEditorSplitRatio(Math.max(0.25, Math.min(0.75, next)));
         }
       }
       if (draggingSidebarRef.current) {
@@ -191,6 +235,7 @@ export function App() {
     };
     const onUp = () => {
       draggingVerticalRef.current = false;
+      draggingEditorSplitRef.current = false;
       draggingSidebarRef.current = false;
     };
     window.addEventListener("mousemove", onMove);
@@ -266,7 +311,7 @@ export function App() {
         )}
 
         <div className="flex min-w-0 flex-1 flex-col">
-          <TabBar />
+          {!splitEnabled && <TabBar pane="left" />}
 
           <main ref={splitContainerRef} className="flex min-h-0 flex-1 flex-col">
             <section
@@ -274,9 +319,149 @@ export function App() {
               className="flex min-h-0 flex-col"
             >
               <EditorToolbar />
-              <div className="min-h-0 flex-1">
-                <SqlEditor />
-              </div>
+              {!splitEnabled ? (
+                <div
+                  className="relative min-h-0 flex-1"
+                  onDragOver={(e) => {
+                    const payload = readBetterQueryDrag(e.dataTransfer);
+                    if (
+                      !payload ||
+                      payload.type !== "editor-tab" ||
+                      tabs.length < 2
+                    ) {
+                      return;
+                    }
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    if (e.clientX >= rect.left + rect.width * 0.55) {
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = "move";
+                      if (dropHoverPane !== "split-right") {
+                        setDropHoverPane("split-right");
+                      }
+                    } else if (dropHoverPane === "split-right") {
+                      setDropHoverPane(null);
+                    }
+                  }}
+                  onDragLeave={(e) => {
+                    if (
+                      e.relatedTarget instanceof Node &&
+                      e.currentTarget.contains(e.relatedTarget)
+                    ) {
+                      return;
+                    }
+                    if (dropHoverPane === "split-right") {
+                      setDropHoverPane(null);
+                    }
+                  }}
+                  onDrop={(e) => {
+                    const payload = readBetterQueryDrag(e.dataTransfer);
+                    const shouldSplit =
+                      payload?.type === "editor-tab" &&
+                      tabs.length >= 2 &&
+                      dropHoverPane === "split-right";
+                    setDropHoverPane(null);
+                    if (!shouldSplit || payload?.type !== "editor-tab") return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    clearActiveDragPayload();
+                    splitTabToPane(payload.tabId, "right");
+                  }}
+                >
+                  <SqlEditor tabId={activeTabId} pane="left" isFocusedPane />
+                  {dropHoverPane === "split-right" && (
+                    <div className="pointer-events-none absolute inset-y-2 right-2 left-1/2 z-20 flex items-center justify-center rounded-md border border-sky-400/60 bg-sky-500/15 text-xs font-medium text-sky-200 backdrop-blur-[1px]">
+                      Drop to Split Right
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div
+                  ref={editorSplitContainerRef}
+                  className="flex min-h-0 flex-1 flex-row"
+                >
+                  {(["left", "right"] as const).map((pane, idx) => {
+                    const paneTabId =
+                      pane === "left" ? leftTabId : (rightTabId ?? "");
+                    const paneWidth =
+                      pane === "left"
+                        ? `${editorSplitRatio * 100}%`
+                        : `${(1 - editorSplitRatio) * 100}%`;
+                    const isHovering = dropHoverPane === pane;
+                    return (
+                      <Fragment key={pane}>
+                        {idx === 1 && (
+                          <div
+                            onMouseDown={() => {
+                              draggingEditorSplitRef.current = true;
+                            }}
+                            title="Drag to resize split editors"
+                            className="group flex w-1.5 shrink-0 cursor-col-resize items-center justify-center border-x border-zinc-800 bg-zinc-900/90 transition hover:bg-sky-500/20"
+                          >
+                            <div className="h-10 w-0.5 rounded-full bg-zinc-700 transition group-hover:bg-sky-400" />
+                          </div>
+                        )}
+                        <div
+                          style={{ width: paneWidth }}
+                          onMouseDown={() => {
+                            if (activePane !== pane) focusPane(pane);
+                          }}
+                          onDragOver={(e) => {
+                            const payload = readBetterQueryDrag(e.dataTransfer);
+                            if (
+                              !payload ||
+                              payload.type !== "editor-tab" ||
+                              payload.fromPane === pane
+                            ) {
+                              return;
+                            }
+                            e.preventDefault();
+                            e.dataTransfer.dropEffect = "move";
+                            if (!isHovering) setDropHoverPane(pane);
+                          }}
+                          onDragLeave={(e) => {
+                            if (
+                              e.relatedTarget instanceof Node &&
+                              e.currentTarget.contains(e.relatedTarget)
+                            ) {
+                              return;
+                            }
+                            if (dropHoverPane === pane) setDropHoverPane(null);
+                          }}
+                          onDrop={(e) => {
+                            const payload = readBetterQueryDrag(e.dataTransfer);
+                            setDropHoverPane(null);
+                            if (
+                              !payload ||
+                              payload.type !== "editor-tab" ||
+                              payload.fromPane === pane
+                            ) {
+                              return;
+                            }
+                            e.preventDefault();
+                            e.stopPropagation();
+                            clearActiveDragPayload();
+                            splitTabToPane(payload.tabId, pane);
+                          }}
+                          className={`relative flex min-w-0 flex-col ${
+                            isHovering
+                              ? "ring-1 ring-inset ring-sky-500/60"
+                              : ""
+                          }`}
+                        >
+                          <TabBar pane={pane} />
+                          <div className="min-h-0 flex-1">
+                            <SqlEditor
+                              tabId={paneTabId}
+                              pane={pane}
+                              isFocusedPane={activePane === pane}
+                            />
+                          </div>
+                        </div>
+                      </Fragment>
+                    );
+                  })}
+                </div>
+              )}
             </section>
 
             <div
@@ -284,8 +469,10 @@ export function App() {
                 draggingVerticalRef.current = true;
               }}
               title="Drag to resize editor and results"
-              className="h-1.5 shrink-0 cursor-row-resize border-y border-zinc-800 bg-zinc-900 transition hover:bg-sky-500/40"
-            />
+              className="group flex h-2 shrink-0 cursor-row-resize items-center justify-center border-y border-zinc-800 bg-zinc-900/90 transition hover:bg-sky-500/20"
+            >
+              <div className="h-0.5 w-10 rounded-full bg-zinc-700 transition group-hover:bg-sky-400" />
+            </div>
 
             <section
               style={{ height: `${(1 - editorRatio) * 100}%` }}
@@ -298,6 +485,7 @@ export function App() {
       </div>
 
       <QuickSearchModal />
+      <SaveQueryFavouriteModal />
       <CostGuardModal />
       <UnsavedChangesModal />
       <ShortcutsModal
@@ -312,6 +500,7 @@ export function App() {
         openModal={settingsOpen}
         onClose={() => setSettingsOpen(false)}
       />
+      <ToastHost />
     </div>
   );
 }

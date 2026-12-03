@@ -20,4 +20,26 @@ describe("formatBigQuerySql", () => {
     const formatted = formatBigQuerySql(input);
     expect(formatted).toContain("-- keep comment\nSELECT 1;\n\nSELECT 2;");
   });
+
+  it("supports lowercase/preserve casing, custom indent, leading commas, and logical breaks", () => {
+    const input =
+      "SeLeCt a, b, Count(*) as cnt from `p.d.t` where x between 1 and 5 and y = 2 or z = 3 group by a, b;";
+    const formatted = formatBigQuerySql(input, {
+      keywordCase: "lower",
+      functionCase: "upper",
+      indentSize: 4,
+      commaStyle: "leading",
+      breakLogicalOperators: true,
+    });
+
+    expect(formatted).toContain("select a\n    , b\n    , COUNT(*) as cnt");
+    expect(formatted).toContain("\nwhere x between 1 and 5\n    and y = 2\n    or z = 3");
+    expect(formatted).toContain("\ngroup by a\n    , b;");
+
+    const preserved = formatBigQuerySql("SeLeCt Count(*) FrOm t;", {
+      keywordCase: "preserve",
+      functionCase: "lower",
+    });
+    expect(preserved).toBe("SeLeCt count(*)\nFrOm t;");
+  });
 });

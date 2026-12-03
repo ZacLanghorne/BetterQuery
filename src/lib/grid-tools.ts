@@ -1,0 +1,91 @@
+export interface SeparatorPreset {
+  id: string;
+  label: string;
+  raw: string;
+}
+
+export const SEPARATOR_PRESETS: SeparatorPreset[] = [
+  { id: "comma_space", label: ", ", raw: ", " },
+  { id: "comma", label: ",", raw: "," },
+  { id: "newline", label: "Newline (\\n)", raw: "\\n" },
+  { id: "comma_newline", label: ",\\n", raw: ",\\n" },
+  { id: "tab", label: "Tab (\\t)", raw: "\\t" },
+  { id: "pipe", label: " | ", raw: " | " },
+];
+
+/**
+ * Converts user-typed escape sequences (`\n`, `\t`, `\r\n`, `\\`) into literal separator characters.
+ */
+export function decodeSeparatorInput(raw: string): string {
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === "\\" && i + 1 < raw.length) {
+      const next = raw[i + 1];
+      if (next === "n") {
+        out += "\n";
+        i += 1;
+        continue;
+      }
+      if (next === "r") {
+        if (raw[i + 2] === "\\" && raw[i + 3] === "n") {
+          out += "\r\n";
+          i += 3;
+        } else {
+          out += "\r";
+          i += 1;
+        }
+        continue;
+      }
+      if (next === "t") {
+        out += "\t";
+        i += 1;
+        continue;
+      }
+      if (next === "\\") {
+        out += "\\";
+        i += 1;
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+export function formatColumnNames(
+  names: string[],
+  separator: string,
+  quoteWithBackticks = false
+): string {
+  const formatted = quoteWithBackticks
+    ? names.map((n) => `\`${n.replace(/`/g, "\\`")}\``)
+    : names;
+  return formatted.join(separator);
+}
+
+/**
+ * Formats numeric calculation metrics cleanly without IEEE-754 trailing noise.
+ */
+export function formatStatNumber(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return "—";
+  }
+  if (Number.isInteger(value)) {
+    return value.toLocaleString("en-US");
+  }
+  const rounded = Number(value.toPrecision(12));
+  return rounded.toLocaleString("en-US", {
+    maximumFractionDigits: 6,
+  });
+}
+
+export function formatFilterLiteralForValue(val: unknown): string {
+  if (val === null || val === undefined) {
+    return "null";
+  }
+  if (typeof val === "object") {
+    return JSON.stringify(val);
+  }
+  return `=${String(val)}`;
+}

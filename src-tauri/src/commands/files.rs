@@ -70,6 +70,15 @@ pub async fn fs_rename_entry(old_path: String, new_name: String) -> Result<FsEnt
 }
 
 #[tauri::command]
+pub async fn fs_move_entry(source_path: String, target_dir: String) -> Result<FsEntry, AppError> {
+    tokio::task::spawn_blocking(move || {
+        fs_workspace::move_entry(&PathBuf::from(source_path), &PathBuf::from(target_dir))
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Move failed: {e}")))?
+}
+
+#[tauri::command]
 pub async fn fs_delete_entry(path: String) -> Result<(), AppError> {
     tokio::task::spawn_blocking(move || fs_workspace::delete_entry(&PathBuf::from(path)))
         .await

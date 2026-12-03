@@ -54,6 +54,34 @@ fn default_row_limit_value() -> Option<i64> {
     Some(200)
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_editor_font_size() -> f64 {
+    13.5
+}
+
+fn default_two() -> u32 {
+    2
+}
+
+fn default_upper() -> String {
+    "upper".to_string()
+}
+
+fn default_trailing() -> String {
+    "trailing".to_string()
+}
+
+fn default_dry_run_debounce_ms() -> u32 {
+    600
+}
+
+fn default_max_result_tabs() -> u32 {
+    20
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -66,6 +94,50 @@ pub struct AppSettings {
     pub last_workspace_folder: Option<String>,
     #[serde(default)]
     pub recent_folders: Vec<String>,
+    // Appearance & Editor
+    #[serde(default = "default_editor_font_size")]
+    pub editor_font_size: f64,
+    #[serde(default = "default_two")]
+    pub editor_tab_size: u32,
+    #[serde(default)]
+    pub editor_word_wrap: bool,
+    #[serde(default)]
+    pub editor_show_minimap: bool,
+    #[serde(default = "default_true")]
+    pub editor_font_ligatures: bool,
+    #[serde(default = "default_true")]
+    pub editor_autocomplete: bool,
+    #[serde(default)]
+    pub auto_capitalize_keywords: bool,
+    // SQL Formatter
+    #[serde(default = "default_upper")]
+    pub formatter_keyword_case: String,
+    #[serde(default = "default_upper")]
+    pub formatter_function_case: String,
+    #[serde(default = "default_two")]
+    pub formatter_indent_size: u32,
+    #[serde(default = "default_trailing")]
+    pub formatter_comma_style: String,
+    #[serde(default)]
+    pub formatter_break_logical_operators: bool,
+    // Query Execution & Cost Safety
+    #[serde(default = "default_true")]
+    pub auto_dry_run: bool,
+    #[serde(default = "default_dry_run_debounce_ms")]
+    pub dry_run_debounce_ms: u32,
+    #[serde(default = "default_true")]
+    pub confirm_before_exceeding_guard: bool,
+    #[serde(default = "default_max_result_tabs")]
+    pub max_result_tabs: u32,
+    // Files & Workspace
+    #[serde(default)]
+    pub auto_save_on_run: bool,
+    #[serde(default)]
+    pub format_on_save: bool,
+    #[serde(default = "default_true")]
+    pub restore_last_workspace_folder: bool,
+    #[serde(default = "default_true")]
+    pub confirm_close_dirty_tab: bool,
 }
 
 impl Default for AppSettings {
@@ -77,6 +149,26 @@ impl Default for AppSettings {
             theme: "dark".to_string(),
             last_workspace_folder: None,
             recent_folders: Vec::new(),
+            editor_font_size: 13.5,
+            editor_tab_size: 2,
+            editor_word_wrap: false,
+            editor_show_minimap: false,
+            editor_font_ligatures: true,
+            editor_autocomplete: true,
+            auto_capitalize_keywords: false,
+            formatter_keyword_case: "upper".to_string(),
+            formatter_function_case: "upper".to_string(),
+            formatter_indent_size: 2,
+            formatter_comma_style: "trailing".to_string(),
+            formatter_break_logical_operators: false,
+            auto_dry_run: true,
+            dry_run_debounce_ms: 600,
+            confirm_before_exceeding_guard: true,
+            max_result_tabs: 20,
+            auto_save_on_run: false,
+            format_on_save: false,
+            restore_last_workspace_folder: true,
+            confirm_close_dirty_tab: true,
         }
     }
 }
@@ -510,11 +602,16 @@ mod tests {
         assert!((defaults.cost_per_tib_usd - 6.25).abs() < f64::EPSILON);
         assert_eq!(defaults.default_row_limit, Some(200));
 
-        // Legacy JSON missing defaultRowLimit should default to Some(200)
+        // Legacy JSON missing newer settings fields should populate all defaults cleanly
         let legacy: AppSettings =
             serde_json::from_str(r#"{"costPerTibUsd":6.25,"defaultMaxBytesBilled":null,"theme":"dark"}"#)
                 .expect("legacy json");
         assert_eq!(legacy.default_row_limit, Some(200));
+        assert!((legacy.editor_font_size - 13.5).abs() < f64::EPSILON);
+        assert_eq!(legacy.formatter_keyword_case, "upper");
+        assert_eq!(legacy.max_result_tabs, 20);
+        assert!(legacy.restore_last_workspace_folder);
+        assert!(!legacy.auto_capitalize_keywords);
 
         // Explicit null means Unlimited
         let unlimited: AppSettings = serde_json::from_str(
@@ -532,11 +629,18 @@ mod tests {
                 theme: "light".to_string(),
                 last_workspace_folder: Some(r"C:\sql\analytics".to_string()),
                 recent_folders: vec![r"C:\sql\analytics".to_string()],
+                auto_capitalize_keywords: true,
+                auto_save_on_run: true,
+                formatter_comma_style: "leading".to_string(),
+                ..AppSettings::default()
             },
         )
         .expect("save settings");
         assert_eq!(updated.default_max_bytes_billed, Some(1_073_741_824));
         assert_eq!(updated.default_row_limit, Some(500));
+        assert!(updated.auto_capitalize_keywords);
+        assert!(updated.auto_save_on_run);
+        assert_eq!(updated.formatter_comma_style, "leading");
 
         let loaded = get_settings(&db).expect("load settings");
         assert!((loaded.cost_per_tib_usd - 7.50).abs() < f64::EPSILON);
@@ -545,6 +649,9 @@ mod tests {
             loaded.last_workspace_folder.as_deref(),
             Some(r"C:\sql\analytics")
         );
+        assert!(loaded.auto_capitalize_keywords);
+        assert!(loaded.auto_save_on_run);
+        assert_eq!(loaded.formatter_comma_style, "leading");
     }
 
     #[test]

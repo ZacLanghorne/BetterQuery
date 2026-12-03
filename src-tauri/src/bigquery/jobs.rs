@@ -10,7 +10,7 @@ use crate::bigquery::BigQueryClient;
 use crate::db::workspace_repo::{insert_query_history, ConnectionProfile, QueryHistoryInsert};
 use crate::db::Database;
 use crate::error::AppError;
-use crate::results::ResultStore;
+use crate::results::{RemoteResultContinuation, ResultStore};
 use crate::state::{ActiveJob, JobRegistry};
 use chrono::Utc;
 use reqwest::StatusCode;
@@ -33,6 +33,109 @@ pub struct ExecuteQueryParams<'a> {
     pub create_session: bool,
     pub session_id: Option<&'a str>,
     pub cost_per_tib_usd: f64,
+}
+
+pub struct QueryResultsPageRequest<'a> {
+    pub billing_project_id: &'a str,
+    pub job_id: &'a str,
+    pub location: Option<&'a str>,
+    pub page_token: &'a str,
+    pub page_size: usize,
+}
+
+/// Fetches and decodes a single BigQuery `jobs.getQueryResults` page for continuation streaming.
+pub async fn fetch_query_results_page(
+    client: &BigQueryClient,
+    profile: &ConnectionProfile,
+    req: &QueryResultsPageRequest<'_>,
+    schema: &[ColumnSchema],
+) -> Result<(Vec<Vec<serde_json::Value>>, Option<String>), AppError> {
+    let qr = get_query_results_raw_page(
+        client,
+        profile,
+        req.billing_project_id,
+        req.job_id,
+        req.location,
+        Some(req.page_token),
+        req.page_size,
+    )
+    .await?;
+
+    let rows = decode_page_rows(&qr, schema);
+    let next_token = qr.page_token.filter(|t| !t.is_empty());
+    Ok((rows, next_token))
+}
+
+async fn get_query_results_raw_page(
+    client: &BigQueryClient,
+    profile: &ConnectionProfile,
+    billing_project_id: &str,
+    job_id: &str,
+    location: Option<&str>,
+    page_token: Option<&str>,
+    page_size: usize,
+) -> Result<BqQueryResultsResponse, AppError> {
+    let results_path = format!(
+        "/projects/{}/queries/{}",
+        encode(billing_project_id),
+        encode(job_id)
+    );
+    let page_limit_str = page_size.to_string();
+    let mut query_params = vec![
+        ("maxResults", page_limit_str.as_str()),
+        ("timeoutMs", "10000"),
+    ];
+    if let Some(loc) = location {
+        query_params.push(("location", loc));
+    }
+    if let Some(tok) = page_token {
+        query_params.push(("pageToken", tok));
+    }
+
+    let (res_status, res_body) = client
+        .get_json(profile, &results_path, &query_params)
+        .await?;
+
+    if !res_status.is_success() {
+        let (msg, diags) = parse_rest_error_diagnostics(&res_body);
+        return Err(AppError::BigQuery {
+            status: res_status.as_u16(),
+            message: msg,
+            details: serde_json::to_value(diags).ok(),
+        });
+    }
+
+    let qr: BqQueryResultsResponse = serde_json::from_str(&res_body)?;
+    if !qr.errors.is_empty() {
+        let diags = diagnostics_from_job_errors(None, &qr.errors);
+        let msg = qr.errors[0]
+            .message
+            .clone()
+            .unwrap_or_else(|| "BigQuery query result error".to_string());
+        return Err(AppError::BigQuery {
+            status: 400,
+            message: msg,
+            details: serde_json::to_value(diags).ok(),
+        });
+    }
+
+    Ok(qr)
+}
+
+fn decode_page_rows(
+    qr: &BqQueryResultsResponse,
+    fallback_schema: &[ColumnSchema],
+) -> Vec<Vec<serde_json::Value>> {
+    let Some(ref raw_rows) = qr.rows else {
+        return Vec::new();
+    };
+    if let Some(ref s) = qr.schema {
+        decode_rows(&s.fields, raw_rows)
+    } else {
+        // Reconstruct lightweight BqTableFieldSchema from ColumnSchema when subsequent pages omit schema
+        let fields: Vec<_> = fallback_schema.iter().map(column_to_bq_field).collect();
+        decode_rows(&fields, raw_rows)
+    }
 }
 
 pub fn build_console_url(project: &str, location: Option<&str>, job_id: &str) -> String {
@@ -437,12 +540,12 @@ async fn run_job_lifecycle(
     let cache_hit = query_stats.and_then(|q| q.cache_hit).unwrap_or(false);
     let statement_type = query_stats.and_then(|q| q.statement_type.clone());
 
-    let results_path = format!("/projects/{}/queries/{}", encode(billing), encode(job_id));
     let mut schema: Vec<ColumnSchema> = Vec::new();
     let mut all_rows: Vec<Vec<serde_json::Value>> = Vec::new();
     let mut total_rows_reported: Option<u64> = None;
     let mut page_token: Option<String> = None;
     let mut has_more_remote_pages = false;
+    let mut continuation_token: Option<String> = None;
 
     loop {
         if cancel_token.is_cancelled() {
@@ -451,64 +554,32 @@ async fn run_job_lifecycle(
 
         let remaining_capacity = MAX_LOADED_ROWS.saturating_sub(all_rows.len());
         if remaining_capacity == 0 {
-            has_more_remote_pages = true;
+            continuation_token = page_token.take();
+            has_more_remote_pages = continuation_token.is_some();
             break;
         }
         let page_limit = RESULTS_PAGE_SIZE.min(remaining_capacity);
-        let page_limit_str = page_limit.to_string();
 
-        let mut query_params = vec![
-            ("maxResults", page_limit_str.as_str()),
-            ("timeoutMs", "10000"),
-        ];
-        if let Some(ref loc) = actual_location {
-            query_params.push(("location", loc.as_str()));
-        }
-        if let Some(ref tok) = page_token {
-            query_params.push(("pageToken", tok.as_str()));
-        }
-
-        let (res_status, res_body) = tokio::select! {
+        let qr = tokio::select! {
             _ = cancel_token.cancelled() => return Err(AppError::Cancelled),
-            res = client.get_json(profile, &results_path, &query_params) => res?,
+            res = get_query_results_raw_page(
+                client,
+                profile,
+                billing,
+                job_id,
+                actual_location.as_deref(),
+                page_token.as_deref(),
+                page_limit,
+            ) => res?,
         };
-
-        if !res_status.is_success() {
-            let (msg, diags) = parse_rest_error_diagnostics(&res_body);
-            return Err(AppError::BigQuery {
-                status: res_status.as_u16(),
-                message: msg,
-                details: serde_json::to_value(diags).ok(),
-            });
-        }
-
-        let qr: BqQueryResultsResponse = serde_json::from_str(&res_body)?;
-        if !qr.errors.is_empty() {
-            let diags = diagnostics_from_job_errors(None, &qr.errors);
-            let msg = qr.errors[0]
-                .message
-                .clone()
-                .unwrap_or_else(|| "BigQuery query result error".to_string());
-            return Err(AppError::BigQuery {
-                status: 400,
-                message: msg,
-                details: serde_json::to_value(diags).ok(),
-            });
-        }
 
         if schema.is_empty() {
             let raw_fields = qr.schema.as_ref().map(|s| s.fields.as_slice()).unwrap_or(&[]);
             schema = raw_fields.iter().map(ColumnSchema::from).collect();
             let raw_rows = qr.rows.as_deref().unwrap_or(&[]);
             all_rows.extend(decode_rows(raw_fields, raw_rows));
-        } else if let Some(ref raw_rows) = qr.rows {
-            if let Some(ref s) = qr.schema {
-                all_rows.extend(decode_rows(&s.fields, raw_rows));
-            } else {
-                // Reconstruct lightweight BqTableFieldSchema from ColumnSchema when subsequent pages omit schema
-                let fields: Vec<_> = schema.iter().map(column_to_bq_field).collect();
-                all_rows.extend(decode_rows(&fields, raw_rows));
-            }
+        } else {
+            all_rows.extend(decode_page_rows(&qr, &schema));
         }
 
         if total_rows_reported.is_none() {
@@ -522,6 +593,7 @@ async fn run_job_lifecycle(
             Some(tok) if !tok.is_empty() => {
                 if all_rows.len() >= MAX_LOADED_ROWS {
                     has_more_remote_pages = true;
+                    continuation_token = Some(tok);
                     break;
                 }
                 page_token = Some(tok);
@@ -536,6 +608,13 @@ async fn run_job_lifecycle(
     let preview_rows: Vec<Vec<serde_json::Value>> =
         all_rows.iter().take(INITIAL_PREVIEW_ROWS).cloned().collect();
 
+    let remote_continuation = continuation_token.map(|next_page_token| RemoteResultContinuation {
+        billing_project_id: billing.to_string(),
+        job_id: job_id.to_string(),
+        location: actual_location.clone(),
+        next_page_token,
+    });
+
     let buffered = results
         .store_for_tab(
             params.tab_id,
@@ -543,6 +622,7 @@ async fn run_job_lifecycle(
             all_rows,
             total_rows,
             truncated,
+            remote_continuation,
         )
         .await;
 

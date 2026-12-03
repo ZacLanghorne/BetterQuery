@@ -5,6 +5,12 @@ on:
     tags:
       - "v*.*.*"
   workflow_dispatch:
+    inputs:
+      sign:
+        description: "Sign binaries and installers via SignPath Foundation (always enabled on v*.*.* tags)"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -50,26 +56,162 @@ jobs:
           cargo test --manifest-path src-tauri/Cargo.toml
           cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 
-      - name: Build Windows x64 MSI & NSIS installers
-        run: pnpm tauri build --target x86_64-pc-windows-msvc
+      - name: Determine signing mode & verify SignPath configuration
+        id: sign-config
+        shell: pwsh
+        env:
+          IS_TAG_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          INPUT_SIGN: ${{ inputs.sign }}
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID || secrets.SIGNPATH_ORGANIZATION_ID }}
+        run: |
+          $isTag = "$env:IS_TAG_RELEASE" -eq "true"
+          $wantSign = $isTag -or ("$env:INPUT_SIGN" -ne "false")
+          "should_sign=$($wantSign.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          if ($wantSign) {
+            if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN) -or [string]::IsNullOrWhiteSpace($env:SIGNPATH_ORGANIZATION_ID)) {
+              Write-Error "SignPath Foundation credentials missing: configure secrets.SIGNPATH_API_TOKEN and vars.SIGNPATH_ORGANIZATION_ID (or secrets.SIGNPATH_ORGANIZATION_ID) before cutting a signed release."
+              exit 1
+            }
+          }
+
+      - name: Build Windows x64 application binary (no bundle)
+        run: pnpm tauri build --no-bundle --target x86_64-pc-windows-msvc
         env:
           BETTERQUERY_OAUTH_CLIENT_ID: ${{ secrets.BETTERQUERY_OAUTH_CLIENT_ID }}
           BETTERQUERY_OAUTH_CLIENT_SECRET: ${{ secrets.BETTERQUERY_OAUTH_CLIENT_SECRET }}
 
+      - name: Stage unsigned binary for SignPath
+        if: steps.sign-config.outputs.should_sign == 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "sign-staging/binary" | Out-Null
+          Copy-Item "src-tauri/target/x86_64-pc-windows-msvc/release/betterquery.exe" -Destination "sign-staging/binary/betterquery.exe" -Force
+
+      - name: Upload unsigned binary artifact
+        id: upload-unsigned-binary
+        if: steps.sign-config.outputs.should_sign == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-binary
+          path: sign-staging/binary
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Sign application binary via SignPath Foundation
+        if: steps.sign-config.outputs.should_sign == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID || secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'betterquery' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.upload-unsigned-binary.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-binary
+
+      - name: Verify and install signed application binary
+        if: steps.sign-config.outputs.should_sign == 'true'
+        shell: pwsh
+        run: |
+          $zips = Get-ChildItem -Path "signed-binary" -Filter "*.zip" -File -ErrorAction SilentlyContinue
+          foreach ($z in $zips) {
+            Expand-Archive -Path $z.FullName -DestinationPath "signed-binary/extracted" -Force
+          }
+          $signedExe = Get-ChildItem -Path "signed-binary" -Filter "betterquery.exe" -Recurse -File | Select-Object -First 1
+          if (-not $signedExe) {
+            throw "Signed betterquery.exe not found in signed-binary output directory."
+          }
+          $sig = Get-AuthenticodeSignature -FilePath $signedExe.FullName
+          if ($sig.Status -ne "Valid") {
+            throw "Signed binary Authenticode verification failed ($($sig.Status)): $($sig.StatusMessage)"
+          }
+          Copy-Item -Path $signedExe.FullName -Destination "src-tauri/target/x86_64-pc-windows-msvc/release/betterquery.exe" -Force
+          Write-Host "Verified signed betterquery.exe: $($sig.SignerCertificate.Subject)"
+
+      - name: Bundle Windows x64 MSI & NSIS installers
+        run: pnpm tauri bundle --bundles msi,nsis --target x86_64-pc-windows-msvc --no-binary-patching
+
+      - name: Stage unsigned installers for SignPath
+        if: steps.sign-config.outputs.should_sign == 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "sign-staging/installers" | Out-Null
+          $msi = Get-ChildItem "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi"
+          $exe = Get-ChildItem "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe"
+          foreach ($f in @($msi) + @($exe)) {
+            Copy-Item -Path $f.FullName -Destination "sign-staging/installers/$($f.Name)" -Force
+          }
+
+      - name: Upload unsigned installers artifact
+        id: upload-unsigned-installers
+        if: steps.sign-config.outputs.should_sign == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-installers
+          path: sign-staging/installers
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Sign MSI & NSIS installers via SignPath Foundation
+        if: steps.sign-config.outputs.should_sign == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID || secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'betterquery' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.upload-unsigned-installers.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-installers
+
+      - name: Verify and collect signed installers
+        if: steps.sign-config.outputs.should_sign == 'true'
+        shell: pwsh
+        run: |
+          $zips = Get-ChildItem -Path "signed-installers" -Filter "*.zip" -File -ErrorAction SilentlyContinue
+          foreach ($z in $zips) {
+            Expand-Archive -Path $z.FullName -DestinationPath "signed-installers/extracted" -Force
+          }
+          $msi = Get-ChildItem -Path "signed-installers" -Filter "*.msi" -Recurse -File | Select-Object -First 1
+          $exe = Get-ChildItem -Path "signed-installers" -Filter "*-setup.exe" -Recurse -File | Select-Object -First 1
+          if (-not $msi) { throw "Signed .msi installer missing from signed-installers." }
+          if (-not $exe) { throw "Signed -setup.exe installer missing from signed-installers." }
+          $outDir = "dist-release"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          foreach ($f in @($msi, $exe)) {
+            $sig = Get-AuthenticodeSignature -FilePath $f.FullName
+            if ($sig.Status -ne "Valid") {
+              throw "Installer signature invalid for $($f.Name) ($($sig.Status)): $($sig.StatusMessage)"
+            }
+            Copy-Item -Path $f.FullName -Destination (Join-Path $outDir $f.Name) -Force
+            Write-Host "Verified signed installer $($f.Name): $($sig.SignerCertificate.Subject)"
+          }
+
+      - name: Collect unsigned installers (manual dry-run only)
+        if: steps.sign-config.outputs.should_sign != 'true'
+        shell: pwsh
+        run: |
+          $outDir = "dist-release"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $msi = Get-ChildItem "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi"
+          $exe = Get-ChildItem "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe"
+          foreach ($f in @($msi) + @($exe)) {
+            Copy-Item -Path $f.FullName -Destination (Join-Path $outDir $f.Name) -Force
+          }
+
       - name: Generate SHA256 checksums
         shell: pwsh
         run: |
-          $msi = Get-ChildItem "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi"
-          $exe = Get-ChildItem "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe"
-          $files = @($msi) + @($exe)
+          $files = Get-ChildItem -Path "dist-release" -File | Where-Object { $_.Extension -in ".msi", ".exe" } | Sort-Object Name
+          if ($files.Count -eq 0) {
+            throw "No installers found in dist-release."
+          }
           $lines = foreach ($f in $files) {
-            $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash
+            $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToUpperInvariant()
             "$hash  $($f.Name)"
           }
-          $outDir = "dist-release"
-          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          foreach ($f in $files) { Copy-Item $f.FullName -Destination $outDir }
-          $lines | Set-Content -Path "$outDir/SHA256SUMS.txt" -Encoding UTF8
+          $lines | Set-Content -Path "dist-release/SHA256SUMS.txt" -Encoding UTF8
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -80,3 +222,29 @@ jobs:
             dist-release/*-setup.exe
             dist-release/SHA256SUMS.txt
           generate_release_notes: true
+
+  publish-winget:
+    needs: build-windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check WinGet automation readiness
+        id: winget-check
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          ENABLE_WINGET_RELEASER: ${{ vars.ENABLE_WINGET_RELEASER }}
+        run: |
+          if [ -n "$WINGET_TOKEN" ] && [ "$ENABLE_WINGET_RELEASER" = "true" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping automatic WinGet PR: submit the initial v0.1.0 manifest PR to microsoft/winget-pkgs first (see packaging/winget/README.md), then set secrets.WINGET_TOKEN and vars.ENABLE_WINGET_RELEASER=true."
+          fi
+
+      - name: Submit updated manifests to microsoft/winget-pkgs
+        if: steps.winget-check.outputs.enabled == 'true'
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: BetterQuery.BetterQuery
+          installers-regex: '\.(exe|msi)$'
+          token: ${{ secrets.WINGET_TOKEN }}

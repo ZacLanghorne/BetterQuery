@@ -1,12 +1,56 @@
 import { create } from "zustand";
+import type { SqlFormatterOptions } from "../lib/bq-sql-formatter";
 import { pathsEqual } from "../lib/path-utils";
 import { tauriApi } from "../lib/tauri-api";
 import type { AppSettings } from "../types/ipc";
 
-export type ThemePreference = "dark" | "light" | "system";
+export type ThemePreference = "dark" | "dark-modern" | "light" | "system";
+export type EffectiveTheme = "dark" | "dark-modern" | "light";
 
-export function resolveEffectiveTheme(pref: string): "dark" | "light" {
+export const DEFAULT_APP_SETTINGS: AppSettings = {
+  costPerTibUsd: 6.25,
+  defaultMaxBytesBilled: null,
+  defaultRowLimit: 200,
+  theme: "dark",
+  lastWorkspaceFolder: null,
+  recentFolders: [],
+  editorFontSize: 13.5,
+  editorTabSize: 2,
+  editorWordWrap: false,
+  editorShowMinimap: false,
+  editorFontLigatures: true,
+  editorAutocomplete: true,
+  autoCapitalizeKeywords: false,
+  formatterKeywordCase: "upper",
+  formatterFunctionCase: "upper",
+  formatterIndentSize: 2,
+  formatterCommaStyle: "trailing",
+  formatterBreakLogicalOperators: false,
+  autoDryRun: true,
+  dryRunDebounceMs: 600,
+  confirmBeforeExceedingGuard: true,
+  maxResultTabs: 20,
+  autoSaveOnRun: false,
+  formatOnSave: false,
+  restoreLastWorkspaceFolder: true,
+  confirmCloseDirtyTab: true,
+};
+
+export function formatterOptionsFromSettings(
+  settings: AppSettings
+): SqlFormatterOptions {
+  return {
+    keywordCase: settings.formatterKeywordCase ?? "upper",
+    functionCase: settings.formatterFunctionCase ?? "upper",
+    indentSize: settings.formatterIndentSize ?? 2,
+    commaStyle: settings.formatterCommaStyle ?? "trailing",
+    breakLogicalOperators: settings.formatterBreakLogicalOperators ?? false,
+  };
+}
+
+export function resolveEffectiveTheme(pref: string): EffectiveTheme {
   if (pref === "light") return "light";
+  if (pref === "dark-modern") return "dark-modern";
   if (pref === "system" && typeof window !== "undefined") {
     return window.matchMedia("(prefers-color-scheme: light)").matches
       ? "light"
@@ -15,11 +59,11 @@ export function resolveEffectiveTheme(pref: string): "dark" | "light" {
   return "dark";
 }
 
-export function applyThemeToDocument(pref: string): "dark" | "light" {
+export function applyThemeToDocument(pref: string): EffectiveTheme {
   const effective = resolveEffectiveTheme(pref);
   if (typeof document !== "undefined") {
     const root = document.documentElement;
-    root.classList.remove("dark", "light");
+    root.classList.remove("dark", "dark-modern", "light");
     root.classList.add(effective);
   }
   return effective;
@@ -27,7 +71,7 @@ export function applyThemeToDocument(pref: string): "dark" | "light" {
 
 interface SettingsState {
   settings: AppSettings;
-  effectiveTheme: "dark" | "light";
+  effectiveTheme: EffectiveTheme;
   loaded: boolean;
   init: () => Promise<void>;
   updateSettings: (next: AppSettings) => Promise<void>;
@@ -38,27 +82,22 @@ interface SettingsState {
 let mediaListenerBound = false;
 
 export const useSettingsStore = create<SettingsState>((set, get) => ({
-  settings: {
-    costPerTibUsd: 6.25,
-    defaultMaxBytesBilled: null,
-    defaultRowLimit: 200,
-    theme: "dark",
-    lastWorkspaceFolder: null,
-    recentFolders: [],
-  },
+  settings: { ...DEFAULT_APP_SETTINGS },
   effectiveTheme: "dark",
   loaded: false,
 
   init: async () => {
     try {
-      const settings = await tauriApi.getSettings();
-      const effectiveTheme = applyThemeToDocument(settings.theme);
+      const raw = await tauriApi.getSettings();
+      const merged: AppSettings = {
+        ...DEFAULT_APP_SETTINGS,
+        ...raw,
+        lastWorkspaceFolder: raw.lastWorkspaceFolder ?? null,
+        recentFolders: raw.recentFolders ?? [],
+      };
+      const effectiveTheme = applyThemeToDocument(merged.theme);
       set({
-        settings: {
-          ...settings,
-          lastWorkspaceFolder: settings.lastWorkspaceFolder ?? null,
-          recentFolders: settings.recentFolders ?? [],
-        },
+        settings: merged,
         effectiveTheme,
         loaded: true,
       });
@@ -81,13 +120,19 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
 
   updateSettings: async (next) => {
     const saved = await tauriApi.updateSettings(next);
-    const effectiveTheme = applyThemeToDocument(saved.theme);
-    set({ settings: saved, effectiveTheme });
+    const merged: AppSettings = {
+      ...DEFAULT_APP_SETTINGS,
+      ...saved,
+      lastWorkspaceFolder: saved.lastWorkspaceFolder ?? null,
+      recentFolders: saved.recentFolders ?? [],
+    };
+    const effectiveTheme = applyThemeToDocument(merged.theme);
+    set({ settings: merged, effectiveTheme });
   },
 
   cycleTheme: async () => {
     const current = get().settings;
-    const order: ThemePreference[] = ["dark", "light", "system"];
+    const order: ThemePreference[] = ["dark", "dark-modern", "light", "system"];
     const idx = order.indexOf(current.theme as ThemePreference);
     const nextTheme = order[(idx + 1) % order.length];
     await get().updateSettings({ ...current, theme: nextTheme });

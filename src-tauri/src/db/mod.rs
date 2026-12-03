@@ -11,7 +11,10 @@ const MIGRATION_001: &str = include_str!("migrations/001_initial.sql");
 const MIGRATION_002: &str = include_str!("migrations/002_scale_metadata_index.sql");
 const MIGRATION_003: &str = include_str!("migrations/003_tab_row_limit.sql");
 const MIGRATION_004: &str = include_str!("migrations/004_tab_file_path.sql");
-const CURRENT_SCHEMA_VERSION: i64 = 4;
+const MIGRATION_005: &str = include_str!("migrations/005_favourite_folders.sql");
+const MIGRATION_006: &str = include_str!("migrations/006_favourite_queries.sql");
+const MIGRATION_007: &str = include_str!("migrations/007_favourite_subfolders.sql");
+const CURRENT_SCHEMA_VERSION: i64 = 7;
 
 #[derive(Clone)]
 pub struct Database {
@@ -60,6 +63,18 @@ impl Database {
         }
         if version < 4 {
             conn.execute_batch(MIGRATION_004)?;
+            conn.pragma_update(None, "user_version", 4_i64)?;
+        }
+        if version < 5 {
+            conn.execute_batch(MIGRATION_005)?;
+            conn.pragma_update(None, "user_version", 5_i64)?;
+        }
+        if version < 6 {
+            conn.execute_batch(MIGRATION_006)?;
+            conn.pragma_update(None, "user_version", 6_i64)?;
+        }
+        if version < 7 {
+            conn.execute_batch(MIGRATION_007)?;
             conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
         }
 
@@ -96,25 +111,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn initializes_schema_v4_and_external_fts5() {
+    fn initializes_schema_v7_and_external_fts5() {
         let db = Database::open_in_memory().expect("open in-memory db");
         db.with_conn(|conn| {
             let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            assert_eq!(version, 4);
+            assert_eq!(version, 7);
+
+            let fk_enabled: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+            assert_eq!(fk_enabled, 1);
 
             let table_count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('profiles', 'settings', 'tabs', 'query_history', 'favourites', 'search_catalog', 'resource_search_fts')",
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('profiles', 'settings', 'tabs', 'query_history', 'favourites', 'favourite_folders', 'search_catalog', 'resource_search_fts')",
                 [],
                 |r| r.get(0),
             )?;
-            assert_eq!(table_count, 7);
+            assert_eq!(table_count, 8);
             Ok(())
         })
         .expect("query schema");
     }
 
     #[test]
-    fn upgrades_v1_database_to_v4_preserving_profiles() {
+    fn upgrades_v1_database_to_v7_preserving_profiles_and_favourites() {
         let conn = Connection::open_in_memory().expect("mem");
         conn.execute_batch(MIGRATION_001).expect("apply v1");
         conn.pragma_update(None, "user_version", 1_i64).expect("set v1");
@@ -124,14 +142,31 @@ mod tests {
             [],
         )
         .expect("seed v1 profile");
+        conn.execute(
+            "INSERT INTO favourites (id, kind, project_id, dataset_id, resource_name, label, created_at)
+             VALUES ('fav-old', 'table', 'my-billing', 'ds', 'tbl', NULL, 20)",
+            [],
+        )
+        .expect("seed v1 favourite");
 
-        let db = Database::configure_and_migrate(conn).expect("upgrade to v4");
+        let db = Database::configure_and_migrate(conn).expect("upgrade to v7");
         db.with_conn(|c| {
             let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            assert_eq!(version, 4);
+            assert_eq!(version, 7);
+            let fk_enabled: i64 = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+            assert_eq!(fk_enabled, 1);
+            let folder_table_count: i64 = c.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'favourite_folders'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(folder_table_count, 1);
             let proj: String =
                 c.query_row("SELECT billing_project_id FROM profiles WHERE id = 'p1'", [], |r| r.get(0))?;
             assert_eq!(proj, "my-billing");
+            let preserved_fav: String =
+                c.query_row("SELECT project_id FROM favourites WHERE id = 'fav-old'", [], |r| r.get(0))?;
+            assert_eq!(preserved_fav, "my-billing");
             Ok(())
         })
         .expect("verify upgraded db");

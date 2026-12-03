@@ -547,7 +547,14 @@ pub async fn preview_table_data(
     let truncated = total_rows > loaded_rows as u64;
 
     let buffered = results
-        .store_for_tab(tab_id, schema.clone(), rows.clone(), total_rows, truncated)
+        .store_for_tab(
+            tab_id,
+            schema.clone(),
+            rows.clone(),
+            total_rows,
+            truncated,
+            None,
+        )
         .await;
 
     Ok(QueryExecutionResult {

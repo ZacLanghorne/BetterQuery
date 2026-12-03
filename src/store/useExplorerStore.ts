@@ -1,10 +1,15 @@
 import { listen } from "@tauri-apps/api/event";
 import { create } from "zustand";
+import {
+  makeColumnExpandKey,
+  makeResourceKey,
+} from "../lib/explorer-column-tree";
 import { normalizeIpcError, tauriApi } from "../lib/tauri-api";
 import type {
   CachedDatasetSummary,
   CachedProjectSummary,
   CachedResourceSummary,
+  FavouriteFolder,
   FavouriteItem,
   FavouriteKind,
   ResourceSchemaDetail,
@@ -34,6 +39,12 @@ interface ResourceCacheBucket {
   loading: boolean;
 }
 
+export interface ResourceSchemaBucket {
+  detail: ResourceSchemaDetail | null;
+  loading: boolean;
+  error: string | null;
+}
+
 function dsKey(projectId: string, datasetId: string): string {
   return `${projectId}.${datasetId}`;
 }
@@ -49,13 +60,14 @@ interface ExplorerState {
   projects: CachedProjectSummary[];
   expandedProjects: Record<string, boolean>;
   expandedDatasets: Record<string, boolean>;
+  expandedResources: Record<string, boolean>;
+  expandedColumnPaths: Record<string, boolean>;
   datasetsByProject: Record<string, DatasetCacheBucket>;
   resourcesByDataset: Record<string, ResourceCacheBucket>;
+  schemasByResource: Record<string, ResourceSchemaBucket>;
   favourites: FavouriteItem[];
+  favouriteFolders: FavouriteFolder[];
   selectedResource: SelectedResourceTarget | null;
-  schemaDetail: ResourceSchemaDetail | null;
-  schemaLoading: boolean;
-  schemaError: string | null;
   syncProgress: SyncProgressEvent | null;
   isSyncing: boolean;
   sidebarFilter: string;
@@ -77,17 +89,39 @@ interface ExplorerState {
   refreshProject: (projectId: string) => Promise<void>;
   refreshDataset: (projectId: string, datasetId: string) => Promise<void>;
   cancelSync: () => Promise<void>;
+  toggleResource: (target: SelectedResourceTarget) => Promise<void>;
+  loadResourceSchema: (
+    target: SelectedResourceTarget,
+    forceRefresh?: boolean
+  ) => Promise<void>;
+  toggleColumnPath: (resourceKey: string, columnPath: string) => void;
   selectResource: (
     target: SelectedResourceTarget,
     forceRefresh?: boolean
   ) => Promise<void>;
-  clearSelectedResource: () => void;
   toggleFavourite: (input: {
     kind: FavouriteKind;
     projectId: string;
     datasetId?: string | null;
     resourceName?: string | null;
+    label?: string | null;
+    folderId?: string | null;
   }) => Promise<void>;
+  renameFavourite: (id: string, label: string | null) => Promise<void>;
+  moveFavourite: (id: string, folderId: string | null) => Promise<void>;
+  createQueryFavourite: (input: {
+    label: string;
+    sqlText: string;
+    folderId?: string | null;
+  }) => Promise<FavouriteItem>;
+  deleteFavourite: (id: string) => Promise<void>;
+  createFavouriteFolder: (
+    name: string,
+    parentId?: string | null
+  ) => Promise<FavouriteFolder>;
+  renameFavouriteFolder: (id: string, name: string) => Promise<void>;
+  moveFavouriteFolder: (id: string, parentId: string | null) => Promise<void>;
+  deleteFavouriteFolder: (id: string) => Promise<void>;
   setSidebarFilter: (q: string) => Promise<void>;
   setQuickSearchOpen: (open: boolean) => void;
   previewResource: (target: {
@@ -104,13 +138,14 @@ export const useExplorerStore = create<ExplorerState>((set, get) => ({
   projects: [],
   expandedProjects: {},
   expandedDatasets: {},
+  expandedResources: {},
+  expandedColumnPaths: {},
   datasetsByProject: {},
   resourcesByDataset: {},
+  schemasByResource: {},
   favourites: [],
+  favouriteFolders: [],
   selectedResource: null,
-  schemaDetail: null,
-  schemaLoading: false,
-  schemaError: null,
   syncProgress: null,
   isSyncing: false,
   sidebarFilter: "",
@@ -176,8 +211,11 @@ export const useExplorerStore = create<ExplorerState>((set, get) => ({
 
   loadFavourites: async () => {
     try {
-      const favourites = await tauriApi.favouritesList();
-      set({ favourites });
+      const [favourites, favouriteFolders] = await Promise.all([
+        tauriApi.favouritesList(),
+        tauriApi.favouriteFoldersList(),
+      ]);
+      set({ favourites, favouriteFolders });
     } catch {
       // ignore
     }
@@ -420,12 +458,42 @@ export const useExplorerStore = create<ExplorerState>((set, get) => ({
     await tauriApi.metadataSyncCancel().catch(() => false);
   },
 
-  selectResource: async (target, forceRefresh = false) => {
-    set({
+  toggleResource: async (target) => {
+    const resKey = makeResourceKey(
+      target.projectId,
+      target.datasetId,
+      target.resourceName
+    );
+    const nextExpanded = !get().expandedResources[resKey];
+    set((prev) => ({
       selectedResource: target,
-      schemaLoading: true,
-      schemaError: null,
-    });
+      expandedResources: { ...prev.expandedResources, [resKey]: nextExpanded },
+    }));
+    if (!nextExpanded) return;
+
+    const bucket = get().schemasByResource[resKey];
+    if (!bucket || (!bucket.detail && !bucket.loading) || bucket.error) {
+      await get().loadResourceSchema(target, false);
+    }
+  },
+
+  loadResourceSchema: async (target, forceRefresh = false) => {
+    const resKey = makeResourceKey(
+      target.projectId,
+      target.datasetId,
+      target.resourceName
+    );
+    set((prev) => ({
+      schemasByResource: {
+        ...prev.schemasByResource,
+        [resKey]: {
+          detail: prev.schemasByResource[resKey]?.detail ?? null,
+          loading: true,
+          error: null,
+        },
+      },
+    }));
+
     try {
       const detail = await tauriApi.explorerGetResourceSchema({
         projectId: target.projectId,
@@ -434,21 +502,125 @@ export const useExplorerStore = create<ExplorerState>((set, get) => ({
         resourceType: target.resourceType,
         forceRefresh,
       });
-      set({ schemaDetail: detail, schemaLoading: false, schemaError: null });
+      set((prev) => ({
+        schemasByResource: {
+          ...prev.schemasByResource,
+          [resKey]: { detail, loading: false, error: null },
+        },
+      }));
     } catch (err) {
-      set({
-        schemaDetail: null,
-        schemaLoading: false,
-        schemaError: normalizeIpcError(err).message,
-      });
+      set((prev) => ({
+        schemasByResource: {
+          ...prev.schemasByResource,
+          [resKey]: {
+            detail: prev.schemasByResource[resKey]?.detail ?? null,
+            loading: false,
+            error: normalizeIpcError(err).message,
+          },
+        },
+      }));
     }
   },
 
-  clearSelectedResource: () =>
-    set({ selectedResource: null, schemaDetail: null, schemaError: null }),
+  toggleColumnPath: (resourceKey, columnPath) => {
+    const key = makeColumnExpandKey(resourceKey, columnPath);
+    set((prev) => ({
+      expandedColumnPaths: {
+        ...prev.expandedColumnPaths,
+        [key]: !prev.expandedColumnPaths[key],
+      },
+    }));
+  },
+
+  selectResource: async (target, forceRefresh = false) => {
+    const resKey = makeResourceKey(
+      target.projectId,
+      target.datasetId,
+      target.resourceName
+    );
+    const dKey = dsKey(target.projectId, target.datasetId);
+
+    set((prev) => ({
+      selectedResource: target,
+      expandedProjects: {
+        ...prev.expandedProjects,
+        [target.projectId]: true,
+      },
+      expandedDatasets: {
+        ...prev.expandedDatasets,
+        [dKey]: true,
+      },
+      expandedResources: {
+        ...prev.expandedResources,
+        [resKey]: true,
+      },
+    }));
+
+    if (!get().datasetsByProject[target.projectId]) {
+      await get().loadDatasets(target.projectId, false);
+    }
+    if (!get().resourcesByDataset[dKey]) {
+      await get().loadResources(target.projectId, target.datasetId, false);
+    }
+    await get().loadResourceSchema(target, forceRefresh);
+  },
 
   toggleFavourite: async (input) => {
     await tauriApi.favouritesToggle(input);
+    await get().loadFavourites();
+  },
+
+  renameFavourite: async (id, label) => {
+    const updated = await tauriApi.favouritesRename(id, label);
+    set((prev) => ({
+      favourites: prev.favourites.map((f) => (f.id === id ? updated : f)),
+    }));
+  },
+
+  moveFavourite: async (id, folderId) => {
+    const updated = await tauriApi.favouritesMove(id, folderId);
+    set((prev) => ({
+      favourites: prev.favourites.map((f) => (f.id === id ? updated : f)),
+    }));
+  },
+
+  createQueryFavourite: async (input) => {
+    const created = await tauriApi.favouritesCreateQuery(input);
+    set((prev) => ({
+      favourites: [created, ...prev.favourites],
+    }));
+    return created;
+  },
+
+  deleteFavourite: async (id) => {
+    await tauriApi.favouritesDelete(id);
+    set((prev) => ({
+      favourites: prev.favourites.filter((f) => f.id !== id),
+    }));
+  },
+
+  createFavouriteFolder: async (name, parentId = null) => {
+    const created = await tauriApi.favouriteFoldersCreate(name, parentId);
+    await get().loadFavourites();
+    return created;
+  },
+
+  renameFavouriteFolder: async (id, name) => {
+    const updated = await tauriApi.favouriteFoldersRename(id, name);
+    set((prev) => ({
+      favouriteFolders: prev.favouriteFolders.map((folder) =>
+        folder.id === id ? updated : folder
+      ),
+    }));
+  },
+
+  moveFavouriteFolder: async (id, parentId) => {
+    await tauriApi.favouriteFoldersMove(id, parentId);
+    await get().loadFavourites();
+  },
+
+  deleteFavouriteFolder: async (id) => {
+    await tauriApi.favouriteFoldersDelete(id);
     await get().loadFavourites();
   },
 
@@ -477,6 +649,7 @@ export const useExplorerStore = create<ExplorerState>((set, get) => ({
 
     // Free zero-cost tabledata.list for native TABLE / SNAPSHOT
     if (upperType === "TABLE" || upperType === "SNAPSHOT") {
+      const previewSql = `SELECT *\nFROM \`${target.projectId}.${target.datasetId}.${target.resourceName}\`\nLIMIT 100;\n`;
       try {
         const res = await tauriApi.explorerPreviewTable({
           tabId: activeTabId,
@@ -484,7 +657,7 @@ export const useExplorerStore = create<ExplorerState>((set, get) => ({
           datasetId: target.datasetId,
           tableName: target.resourceName,
         });
-        workspace.setTabPreviewResult(activeTabId, res);
+        workspace.setTabPreviewResult(activeTabId, res, previewSql);
       } catch (err) {
         workspace.setTabRunError(activeTabId, normalizeIpcError(err).message);
       }

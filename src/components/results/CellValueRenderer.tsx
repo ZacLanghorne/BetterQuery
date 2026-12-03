@@ -1,4 +1,9 @@
 import { Braces, List } from "lucide-react";
+import {
+  classifyDataType,
+  formatTemporalDisplay,
+  getCellTypeStyle,
+} from "../../lib/cell-formatting";
 
 interface CellValueRendererProps {
   value: unknown;
@@ -7,7 +12,11 @@ interface CellValueRendererProps {
   onInspect?: () => void;
 }
 
-export function isComplexValue(value: unknown, fieldType: string, mode: string): boolean {
+export function isComplexValue(
+  value: unknown,
+  fieldType: string,
+  mode: string
+): boolean {
   if (value === null || value === undefined) return false;
   if (typeof value === "object") return true;
   const upper = fieldType.toUpperCase();
@@ -73,25 +82,56 @@ export function CellValueRenderer({
     );
   }
 
-  if (typeof value === "boolean") {
+  const category = classifyDataType(fieldType);
+  const effectiveCategory =
+    category === "string" && typeof value === "boolean"
+      ? "boolean"
+      : category === "string" && typeof value === "number"
+        ? Number.isInteger(value)
+          ? "integer"
+          : "decimal"
+        : category;
+
+  const style = getCellTypeStyle(effectiveCategory, value);
+
+  if (
+    effectiveCategory === "timestamp" ||
+    effectiveCategory === "datetime" ||
+    effectiveCategory === "date" ||
+    effectiveCategory === "time"
+  ) {
+    const formatted = formatTemporalDisplay(value, fieldType);
     return (
-      <span className={value ? "text-emerald-400" : "text-amber-400"}>
-        {String(value)}
+      <span
+        className={`${style.textClass} ${style.tabular ? "tabular-nums" : ""}`}
+        title={
+          formatted.suffix
+            ? `${formatted.main} ${formatted.suffix}`
+            : formatted.main
+        }
+      >
+        {formatted.main}
+        {formatted.suffix && (
+          <span className="ml-1 text-[10px] text-cyan-500/80">
+            {formatted.suffix}
+          </span>
+        )}
       </span>
     );
   }
 
-  if (typeof value === "number") {
-    return <span className="text-pink-300">{String(value)}</span>;
-  }
-
   const text = String(value);
   if (isComplexValue(value, fieldType, mode)) {
-    return (
-      <span className="text-amber-300">{text}</span>
-    );
+    return <span className="text-amber-300">{text}</span>;
   }
-  return <span className="text-zinc-200">{text}</span>;
+
+  return (
+    <span
+      className={`${style.textClass} ${style.tabular ? "tabular-nums" : ""}`}
+    >
+      {text}
+    </span>
+  );
 }
 
 function summarizePreview(val: unknown): string {

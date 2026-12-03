@@ -2,6 +2,12 @@
   "name": "betterquery",
   "private": true,
   "version": "0.1.0",
+  "license": "MIT",
+  "homepage": "https://github.com/ZacLanghorne/BetterQuery",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ZacLanghorne/BetterQuery.git"
+  },
   "type": "module",
   "scripts": {
     "dev": "vite",

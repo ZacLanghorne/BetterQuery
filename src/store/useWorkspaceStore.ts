@@ -1,5 +1,6 @@
 import { save } from "@tauri-apps/plugin-dialog";
 import { create } from "zustand";
+import { formatBigQuerySql } from "../lib/bq-sql-formatter";
 import { getStatementAtOffset } from "../lib/bq-statement-splitter";
 import {
   fileBasename,
@@ -9,8 +10,24 @@ import {
   pathsEqual,
 } from "../lib/path-utils";
 import { normalizeIpcError, tauriApi } from "../lib/tauri-api";
+import {
+  createInitialSplitState,
+  getTabPane,
+  normalizeSplitState,
+  reconcileCloseSplit,
+  reconcileFocusPane,
+  reconcileNewTab,
+  reconcileSelectTab,
+  reconcileSplitToPane,
+  type EditorPane,
+  type ReconciledSplitResult,
+  type SplitTabState,
+} from "../lib/split-tabs";
 import type { DryRunResponse, QueryExecutionResult, WorkspaceTab } from "../types/ipc";
-import { useSettingsStore } from "./useSettingsStore";
+import {
+  formatterOptionsFromSettings,
+  useSettingsStore,
+} from "./useSettingsStore";
 
 const DEFAULT_SQL = `-- BetterQuery
 -- Press Ctrl+Enter to run highlighted selection or statement under cursor.
@@ -83,20 +100,44 @@ export interface GuardConfirmationState {
   estimatedBytes: number;
   estimatedCostUsd: number;
   limitBytes: number;
+  sqlOverride?: string;
+}
+
+export interface ResultTabEntry {
+  id: string;
+  number: number;
+  label: string;
+  sourceTabId: string;
+  sql: string;
+  result: QueryExecutionResult;
+  createdAt: number;
 }
 
 interface WorkspaceState {
   tabs: TabRuntimeState[];
   activeTabId: string;
+  splitEnabled: boolean;
+  activePane: EditorPane;
+  leftTabId: string;
+  rightTabId: string | null;
+  paneByTabId: Record<string, EditorPane>;
   initialized: boolean;
   // Session Mode preference persists across tabs in memory, not across restarts
   preferredSessionMode: boolean;
   preferredLocation: string;
   pendingGuardConfirmation: GuardConfirmationState | null;
   pendingCloseDirtyTabId: string | null;
+  resultTabs: ResultTabEntry[];
+  activeResultTabId: string | null;
+  resultsPanelView: "results" | "history";
+  nextResultNumber: number;
 
   initTabs: (profileId: string | null, defaultLocation: string) => Promise<void>;
-  createTab: (initialSql?: string, title?: string) => Promise<string>;
+  createTab: (
+    initialSql?: string,
+    title?: string,
+    targetPane?: EditorPane
+  ) => Promise<string>;
   openFileInTab: (filePath: string) => Promise<string>;
   saveTab: (tabId: string, defaultDir?: string | null) => Promise<string | null>;
   saveTabAs: (tabId: string, defaultDir?: string | null) => Promise<string | null>;
@@ -105,8 +146,15 @@ interface WorkspaceState {
   unlinkDeletedPath: (deletedPath: string, isDir: boolean) => void;
   requestCloseTab: (tabId: string) => Promise<void>;
   confirmCloseDirtyTab: (action: "save" | "discard" | "cancel") => Promise<void>;
+  duplicateTab: (tabId: string) => Promise<string | null>;
+  closeOtherTabs: (tabId: string) => Promise<void>;
+  closeTabsToRight: (tabId: string) => Promise<void>;
   closeTab: (tabId: string) => Promise<void>;
   selectTab: (tabId: string) => void;
+  focusPane: (pane: EditorPane) => void;
+  toggleSplit: (tabId?: string) => Promise<void>;
+  splitTabToPane: (tabId: string, targetPane: EditorPane) => void;
+  closeSplit: (keepPane?: EditorPane) => void;
   renameTab: (tabId: string, title: string) => void;
   setTabSql: (tabId: string, sql: string) => void;
   setTabSelection: (tabId: string, selectionSql: string) => void;
@@ -125,16 +173,129 @@ interface WorkspaceState {
       bypassGuardCheck?: boolean;
       overrideMaxBytesBilled?: number | null;
       overrideRowLimit?: number | null;
+      sqlOverride?: string;
     }
-  ) => Promise<void>;
+  ) => Promise<QueryExecutionResult | null>;
   dismissGuardConfirmation: () => void;
   confirmGuardExecution: (bypassLimitOnce: boolean) => Promise<void>;
   cancelQuery: (tabId: string) => Promise<void>;
-  setTabPreviewResult: (tabId: string, result: QueryExecutionResult) => void;
+  setTabPreviewResult: (
+    tabId: string,
+    result: QueryExecutionResult,
+    sql?: string
+  ) => void;
   setTabRunError: (tabId: string, message: string | null) => void;
+  selectResultTab: (resultTabId: string) => void;
+  closeResultTab: (resultTabId: string) => void;
+  closeOtherResultTabs: (resultTabId: string) => void;
+  closeAllResultTabs: () => void;
+  setResultsPanelView: (view: "results" | "history") => void;
 }
 
 const saveTimers = new Map<string, number>();
+
+function appendResultTabState(
+  prev: WorkspaceState,
+  sourceTabId: string,
+  sql: string,
+  result: QueryExecutionResult
+): Pick<
+  WorkspaceState,
+  "resultTabs" | "activeResultTabId" | "resultsPanelView" | "nextResultNumber"
+> {
+  const configuredMax = useSettingsStore.getState().settings.maxResultTabs;
+  const maxTabs = Math.max(5, Math.min(50, configuredMax || 20));
+  const num = prev.nextResultNumber;
+  const entry: ResultTabEntry = {
+    id: result.resultId,
+    number: num,
+    label: `Result ${num}`,
+    sourceTabId,
+    sql,
+    result,
+    createdAt: Date.now(),
+  };
+  const nextTabs = [...prev.resultTabs, entry];
+  while (nextTabs.length > maxTabs) {
+    const dropped = nextTabs.shift();
+    if (dropped) {
+      void tauriApi.resultsEvict(dropped.result.resultId).catch(() => {});
+    }
+  }
+  return {
+    resultTabs: nextTabs,
+    activeResultTabId: entry.id,
+    resultsPanelView: "results",
+    nextResultNumber: num + 1,
+  };
+}
+
+function isSqlFilePath(path: string): boolean {
+  const lower = path.toLowerCase();
+  return lower.endsWith(".sql") || lower.endsWith(".bqsql");
+}
+
+async function writeAndSyncTabFile(
+  tabId: string,
+  targetPath: string,
+  rawSql: string,
+  getState: () => WorkspaceState,
+  setState: (
+    partial:
+      | Partial<WorkspaceState>
+      | ((prev: WorkspaceState) => Partial<WorkspaceState>)
+  ) => void
+): Promise<string> {
+  const settings = useSettingsStore.getState().settings;
+  let contentToWrite = rawSql;
+  if (settings.formatOnSave && isSqlFilePath(targetPath)) {
+    const formatted = formatBigQuerySql(
+      rawSql,
+      formatterOptionsFromSettings(settings)
+    );
+    if (formatted) {
+      contentToWrite = rawSql.endsWith("\n") ? `${formatted}\n` : formatted;
+    }
+  }
+
+  const res = await tauriApi.fsWriteFile(targetPath, contentToWrite);
+  setState((prev) => ({
+    tabs: prev.tabs.map((t) =>
+      t.id === tabId
+        ? {
+            ...t,
+            title: res.name,
+            sql: contentToWrite,
+            filePath: res.path,
+            savedSql: contentToWrite,
+            fileModifiedAt: res.modifiedAt,
+          }
+        : t
+    ),
+  }));
+  const updated = getState().tabs.find((t) => t.id === tabId);
+  if (updated) {
+    void tauriApi
+      .tabSave(toPersistedTab(updated, getState().activeTabId === tabId))
+      .catch(() => {});
+  }
+  return res.path;
+}
+
+async function closeTabSequence(
+  targetIds: string[],
+  getState: () => WorkspaceState
+): Promise<void> {
+  for (const id of targetIds) {
+    const current = getState().tabs.find((t) => t.id === id);
+    if (!current) continue;
+    if (isTabDirty(current)) {
+      await getState().requestCloseTab(id);
+      return;
+    }
+    await getState().closeTab(id);
+  }
+}
 
 function makeTabId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -220,14 +381,44 @@ function isSessionExpiredMessage(msg: string): boolean {
   );
 }
 
+function getSplitSlice(state: WorkspaceState): SplitTabState {
+  return {
+    splitEnabled: state.splitEnabled,
+    activePane: state.activePane,
+    leftTabId: state.leftTabId,
+    rightTabId: state.rightTabId,
+    paneByTabId: state.paneByTabId,
+  };
+}
+
+function splitPatch(reconciled: ReconciledSplitResult) {
+  return {
+    activeTabId: reconciled.activeTabId,
+    splitEnabled: reconciled.split.splitEnabled,
+    activePane: reconciled.split.activePane,
+    leftTabId: reconciled.split.leftTabId,
+    rightTabId: reconciled.split.rightTabId,
+    paneByTabId: reconciled.split.paneByTabId,
+  };
+}
+
 export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   tabs: [],
   activeTabId: "",
+  splitEnabled: false,
+  activePane: "left",
+  leftTabId: "",
+  rightTabId: null,
+  paneByTabId: {},
   initialized: false,
   preferredSessionMode: false,
   preferredLocation: "US",
   pendingGuardConfirmation: null,
   pendingCloseDirtyTabId: null,
+  resultTabs: [],
+  activeResultTabId: null,
+  resultsPanelView: "results",
+  nextResultNumber: 1,
 
   initTabs: async (profileId, defaultLocation) => {
     const loc = defaultLocation || "US";
@@ -253,9 +444,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           })
         );
         const active = loaded.find((t) => t.isActive) ?? loaded[0];
+        const reconciled = normalizeSplitState(
+          runtime.map((t) => t.id),
+          active.id,
+          createInitialSplitState(active.id)
+        );
         set({
           tabs: runtime,
-          activeTabId: active.id,
+          ...splitPatch(reconciled),
           initialized: true,
           preferredSessionMode: false,
           preferredLocation: loc,
@@ -281,9 +477,15 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       updatedAt: Math.floor(Date.now() / 1000),
     };
     const initialRuntime = toRuntimeTab(initialPersisted, false);
+    const initialSplit = createInitialSplitState(firstId);
     set({
       tabs: [initialRuntime],
       activeTabId: firstId,
+      splitEnabled: initialSplit.splitEnabled,
+      activePane: initialSplit.activePane,
+      leftTabId: initialSplit.leftTabId,
+      rightTabId: initialSplit.rightTabId,
+      paneByTabId: initialSplit.paneByTabId,
       initialized: true,
       preferredSessionMode: false,
       preferredLocation: loc,
@@ -291,7 +493,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     void tauriApi.tabSave(initialPersisted).catch(() => {});
   },
 
-  createTab: async (initialSql = "", title) => {
+  createTab: async (initialSql = "", title, targetPane) => {
     const state = get();
     const nextOrder =
       state.tabs.length > 0
@@ -318,11 +520,21 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     };
 
     const runtime = toRuntimeTab(persisted, state.preferredSessionMode);
-    set((prev) => ({
-      tabs: [...prev.tabs, runtime],
-      activeTabId: id,
-    }));
+    set((prev) => {
+      const nextTabs = [...prev.tabs, runtime];
+      const reconciled = reconcileNewTab(
+        nextTabs.map((t) => t.id),
+        id,
+        getSplitSlice(prev),
+        targetPane
+      );
+      return {
+        tabs: nextTabs,
+        ...splitPatch(reconciled),
+      };
+    });
     void tauriApi.tabSave(persisted).catch(() => {});
+    void tauriApi.tabsSetActive(id).catch(() => {});
     return id;
   },
 
@@ -363,11 +575,20 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       fileModifiedAt: fileData.modifiedAt,
     };
 
-    set((prev) => ({
-      tabs: [...prev.tabs, runtime],
-      activeTabId: id,
-    }));
+    set((prev) => {
+      const nextTabs = [...prev.tabs, runtime];
+      const reconciled = reconcileNewTab(
+        nextTabs.map((t) => t.id),
+        id,
+        getSplitSlice(prev)
+      );
+      return {
+        tabs: nextTabs,
+        ...splitPatch(reconciled),
+      };
+    });
     void tauriApi.tabSave(persisted).catch(() => {});
+    void tauriApi.tabsSetActive(id).catch(() => {});
     return id;
   },
 
@@ -377,26 +598,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     if (!tab.filePath) {
       return get().saveTabAs(tabId, defaultDir);
     }
-
-    const res = await tauriApi.fsWriteFile(tab.filePath, tab.sql);
-    set((prev) => ({
-      tabs: prev.tabs.map((t) =>
-        t.id === tabId
-          ? {
-              ...t,
-              title: res.name,
-              filePath: res.path,
-              savedSql: t.sql,
-              fileModifiedAt: res.modifiedAt,
-            }
-          : t
-      ),
-    }));
-    const updated = get().tabs.find((t) => t.id === tabId);
-    if (updated) {
-      void tauriApi.tabSave(toPersistedTab(updated, get().activeTabId === tabId)).catch(() => {});
-    }
-    return res.path;
+    return writeAndSyncTabFile(tabId, tab.filePath, tab.sql, get, set);
   },
 
   saveTabAs: async (tabId, defaultDir = null) => {
@@ -421,25 +623,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     });
     if (!chosenPath) return null;
 
-    const res = await tauriApi.fsWriteFile(chosenPath, tab.sql);
-    set((prev) => ({
-      tabs: prev.tabs.map((t) =>
-        t.id === tabId
-          ? {
-              ...t,
-              title: res.name,
-              filePath: res.path,
-              savedSql: t.sql,
-              fileModifiedAt: res.modifiedAt,
-            }
-          : t
-      ),
-    }));
-    const updated = get().tabs.find((t) => t.id === tabId);
-    if (updated) {
-      void tauriApi.tabSave(toPersistedTab(updated, get().activeTabId === tabId)).catch(() => {});
-    }
-    return res.path;
+    return writeAndSyncTabFile(tabId, chosenPath, tab.sql, get, set);
   },
 
   reloadTabFromDisk: async (tabId) => {
@@ -516,7 +700,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   requestCloseTab: async (tabId) => {
     const tab = get().tabs.find((t) => t.id === tabId);
     if (!tab) return;
-    if (isTabDirty(tab)) {
+    const confirmClose =
+      useSettingsStore.getState().settings.confirmCloseDirtyTab;
+    if (confirmClose && isTabDirty(tab)) {
       set({ pendingCloseDirtyTabId: tabId });
       return;
     }
@@ -533,6 +719,35 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       if (!saved) return;
     }
     await get().closeTab(tabId);
+  },
+
+  duplicateTab: async (tabId) => {
+    const state = get();
+    const tab = state.tabs.find((t) => t.id === tabId);
+    if (!tab) return null;
+    const pane = getTabPane(getSplitSlice(state), tabId);
+    return get().createTab(tab.sql, `${tab.title} (Copy)`, pane);
+  },
+
+  closeOtherTabs: async (tabId) => {
+    const state = get();
+    const split = getSplitSlice(state);
+    const pane = getTabPane(split, tabId);
+    const targets = state.tabs
+      .filter((t) => getTabPane(split, t.id) === pane && t.id !== tabId)
+      .map((t) => t.id);
+    await closeTabSequence(targets, get);
+  },
+
+  closeTabsToRight: async (tabId) => {
+    const state = get();
+    const split = getSplitSlice(state);
+    const pane = getTabPane(split, tabId);
+    const paneTabs = state.tabs.filter((t) => getTabPane(split, t.id) === pane);
+    const idx = paneTabs.findIndex((t) => t.id === tabId);
+    if (idx < 0) return;
+    const targets = paneTabs.slice(idx + 1).map((t) => t.id);
+    await closeTabSequence(targets, get);
   },
 
   closeTab: async (tabId) => {
@@ -554,27 +769,162 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       return;
     }
 
+    const split = getSplitSlice(state);
+    const closedPane = getTabPane(split, tabId);
+    const paneTabsBefore = state.tabs.filter(
+      (t) => getTabPane(split, t.id) === closedPane
+    );
+    const remainingInClosedPane = remaining.filter(
+      (t) => getTabPane(split, t.id) === closedPane
+    );
+
+    const closedPaneFallback =
+      remainingInClosedPane.length > 0
+        ? remainingInClosedPane[
+            Math.min(
+              Math.max(
+                0,
+                paneTabsBefore.findIndex((t) => t.id === tabId)
+              ),
+              remainingInClosedPane.length - 1
+            )
+          ].id
+        : null;
+
     let nextActiveId = state.activeTabId;
     if (state.activeTabId === tabId) {
-      const closedIdx = state.tabs.findIndex((t) => t.id === tabId);
-      const fallback = remaining[Math.min(closedIdx, remaining.length - 1)];
-      nextActiveId = fallback.id;
+      if (closedPaneFallback) {
+        nextActiveId = closedPaneFallback;
+      } else {
+        const otherPaneTab =
+          closedPane === "right" ? state.leftTabId : state.rightTabId;
+        nextActiveId =
+          otherPaneTab && remaining.some((t) => t.id === otherPaneTab)
+            ? otherPaneTab
+            : remaining[0].id;
+      }
     }
 
-    set({ tabs: remaining, activeTabId: nextActiveId });
+    const nextSplit = {
+      ...split,
+      leftTabId:
+        closedPane === "left" && state.leftTabId === tabId
+          ? (closedPaneFallback ?? state.leftTabId)
+          : state.leftTabId,
+      rightTabId:
+        closedPane === "right" && state.rightTabId === tabId
+          ? closedPaneFallback
+          : state.rightTabId,
+    };
+
+    const reconciled = normalizeSplitState(
+      remaining.map((t) => t.id),
+      nextActiveId,
+      nextSplit
+    );
+
+    set({ tabs: remaining, ...splitPatch(reconciled) });
     void tauriApi.tabDelete(tabId).catch(() => {});
-    void tauriApi.tabsSetActive(nextActiveId).catch(() => {});
+    if (reconciled.activeTabId) {
+      void tauriApi.tabsSetActive(reconciled.activeTabId).catch(() => {});
+    }
   },
 
   selectTab: (tabId) => {
-    const target = get().tabs.find((t) => t.id === tabId);
+    const state = get();
+    const target = state.tabs.find((t) => t.id === tabId);
     if (!target) return;
+    const reconciled = reconcileSelectTab(
+      state.tabs.map((t) => t.id),
+      tabId,
+      getSplitSlice(state)
+    );
     set({
-      activeTabId: tabId,
+      ...splitPatch(reconciled),
       preferredLocation: target.location,
       preferredSessionMode: target.sessionEnabled,
     });
     void tauriApi.tabsSetActive(tabId).catch(() => {});
+  },
+
+  focusPane: (pane) => {
+    const state = get();
+    const reconciled = reconcileFocusPane(
+      state.tabs.map((t) => t.id),
+      pane,
+      getSplitSlice(state)
+    );
+    const target = state.tabs.find((t) => t.id === reconciled.activeTabId);
+    set({
+      ...splitPatch(reconciled),
+      ...(target
+        ? {
+            preferredLocation: target.location,
+            preferredSessionMode: target.sessionEnabled,
+          }
+        : {}),
+    });
+    if (reconciled.activeTabId) {
+      void tauriApi.tabsSetActive(reconciled.activeTabId).catch(() => {});
+    }
+  },
+
+  toggleSplit: async (tabId) => {
+    const state = get();
+    if (state.splitEnabled) {
+      get().closeSplit(state.activePane);
+      return;
+    }
+    if (state.tabs.length <= 1) {
+      await get().createTab("", undefined, "right");
+      return;
+    }
+    const targetId = tabId ?? state.activeTabId;
+    if (!targetId) return;
+    get().splitTabToPane(targetId, "right");
+  },
+
+  splitTabToPane: (tabId, targetPane) => {
+    const state = get();
+    const target = state.tabs.find((t) => t.id === tabId);
+    if (!target) return;
+    const reconciled = reconcileSplitToPane(
+      state.tabs.map((t) => t.id),
+      tabId,
+      targetPane,
+      getSplitSlice(state)
+    );
+    set({
+      ...splitPatch(reconciled),
+      preferredLocation: target.location,
+      preferredSessionMode: target.sessionEnabled,
+    });
+    if (reconciled.activeTabId) {
+      void tauriApi.tabsSetActive(reconciled.activeTabId).catch(() => {});
+    }
+  },
+
+  closeSplit: (keepPane) => {
+    const state = get();
+    if (!state.splitEnabled) return;
+    const reconciled = reconcileCloseSplit(
+      state.tabs.map((t) => t.id),
+      getSplitSlice(state),
+      keepPane
+    );
+    const target = state.tabs.find((t) => t.id === reconciled.activeTabId);
+    set({
+      ...splitPatch(reconciled),
+      ...(target
+        ? {
+            preferredLocation: target.location,
+            preferredSessionMode: target.sessionEnabled,
+          }
+        : {}),
+    });
+    if (reconciled.activeTabId) {
+      void tauriApi.tabsSetActive(reconciled.activeTabId).catch(() => {});
+    }
   },
 
   renameTab: (tabId, title) => {
@@ -788,10 +1138,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   executeQuery: async (tabId, mode = "current", options) => {
     const tab = get().tabs.find((t) => t.id === tabId);
-    if (!tab || tab.running) return;
+    if (!tab || tab.running) return null;
 
     let sqlToRun: string;
-    if (mode === "all") {
+    if (options?.sqlOverride !== undefined) {
+      sqlToRun = options.sqlOverride;
+    } else if (mode === "all") {
       sqlToRun = tab.sql;
     } else if (tab.selectionSql.trim()) {
       sqlToRun = tab.selectionSql;
@@ -805,17 +1157,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           t.id === tabId ? { ...t, runError: "Nothing to run: editor is empty." } : t
         ),
       }));
-      return;
+      return null;
     }
 
-    const globalDefault =
-      useSettingsStore.getState().settings.defaultMaxBytesBilled;
+    const currentSettings = useSettingsStore.getState().settings;
     const effectiveLimit = resolveEffectiveMaxBytesBilled(
       tab.maxBytesBilled,
-      globalDefault
+      currentSettings.defaultMaxBytesBilled
     );
 
     if (
+      currentSettings.confirmBeforeExceedingGuard &&
       !options?.bypassGuardCheck &&
       effectiveLimit !== null &&
       tab.dryRun?.valid &&
@@ -829,9 +1181,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           estimatedBytes: tab.dryRun.totalBytesProcessed,
           estimatedCostUsd: tab.dryRun.estimatedCostUsd ?? 0,
           limitBytes: effectiveLimit,
+          sqlOverride: options?.sqlOverride,
         },
       });
-      return;
+      return null;
     }
 
     const maxBytesPayload =
@@ -871,6 +1224,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       const resolvedSessionId = res.sessionId ?? tab.sessionId;
       const locked = Boolean(resolvedSessionId);
       set((prev) => ({
+        ...appendResultTabState(prev, tabId, sqlToRun, res),
         tabs: prev.tabs.map((t) =>
           t.id === tabId
             ? {
@@ -886,10 +1240,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             : t
         ),
       }));
+      return res;
     } catch (err) {
       const normalized = normalizeIpcError(err);
       const expired = isSessionExpiredMessage(normalized.message);
       set((prev) => ({
+        resultsPanelView: "results",
         tabs: prev.tabs.map((t) =>
           t.id === tabId
             ? {
@@ -902,6 +1258,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             : t
         ),
       }));
+      return null;
+    } finally {
+      if (useSettingsStore.getState().settings.autoSaveOnRun) {
+        const latest = get().tabs.find((t) => t.id === tabId);
+        if (latest && latest.filePath && isTabDirty(latest)) {
+          await get().saveTab(tabId).catch(() => null);
+        }
+      }
     }
   },
 
@@ -914,6 +1278,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     await get().executeQuery(pending.tabId, pending.mode, {
       bypassGuardCheck: true,
       overrideMaxBytesBilled: bypassLimitOnce ? -1 : undefined,
+      sqlOverride: pending.sqlOverride,
     });
   },
 
@@ -932,8 +1297,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }
   },
 
-  setTabPreviewResult: (tabId, result) => {
+  setTabPreviewResult: (tabId, result, sql = "") => {
     set((prev) => ({
+      ...appendResultTabState(prev, tabId, sql, result),
       tabs: prev.tabs.map((t) =>
         t.id === tabId
           ? {
@@ -962,4 +1328,53 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       ),
     }));
   },
+
+  selectResultTab: (resultTabId) => {
+    if (!get().resultTabs.some((r) => r.id === resultTabId)) return;
+    set({ activeResultTabId: resultTabId, resultsPanelView: "results" });
+  },
+
+  closeResultTab: (resultTabId) => {
+    const state = get();
+    const idx = state.resultTabs.findIndex((r) => r.id === resultTabId);
+    if (idx < 0) return;
+
+    const target = state.resultTabs[idx];
+    const remaining = state.resultTabs.filter((r) => r.id !== resultTabId);
+    let nextActiveId = state.activeResultTabId;
+    if (state.activeResultTabId === resultTabId) {
+      const fallback = remaining[Math.min(idx, remaining.length - 1)];
+      nextActiveId = fallback ? fallback.id : null;
+    }
+
+    set({ resultTabs: remaining, activeResultTabId: nextActiveId });
+    void tauriApi.resultsEvict(target.result.resultId).catch(() => {});
+  },
+
+  closeOtherResultTabs: (resultTabId) => {
+    const state = get();
+    const kept = state.resultTabs.find((r) => r.id === resultTabId);
+    if (!kept) return;
+
+    const removed = state.resultTabs.filter((r) => r.id !== resultTabId);
+    set({
+      resultTabs: [kept],
+      activeResultTabId: kept.id,
+      resultsPanelView: "results",
+    });
+    for (const r of removed) {
+      void tauriApi.resultsEvict(r.result.resultId).catch(() => {});
+    }
+  },
+
+  closeAllResultTabs: () => {
+    const removed = get().resultTabs;
+    if (removed.length === 0) return;
+    set({ resultTabs: [], activeResultTabId: null });
+    for (const r of removed) {
+      void tauriApi.resultsEvict(r.result.resultId).catch(() => {});
+    }
+  },
+
+  setResultsPanelView: (view) => set({ resultsPanelView: view }),
 }));

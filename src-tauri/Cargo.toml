@@ -3,6 +3,8 @@ name = "betterquery"
 version = "0.1.0"
 description = "Fast, high-ergonomics Windows desktop IDE for Google BigQuery"
 authors = ["BetterQuery Contributors"]
+license = "MIT"
+repository = "https://github.com/ZacLanghorne/BetterQuery"
 edition = "2021"
 
 [lib]

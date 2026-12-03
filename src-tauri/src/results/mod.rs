@@ -5,16 +5,27 @@ use crate::error::AppError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use uuid::Uuid;
+
+const MAX_BUFFERED_RESULTS: usize = 50;
+const MAX_DISTINCT_TRACKED: usize = 200_000;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SortDirection {
     Asc,
     Desc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteResultContinuation {
+    pub billing_project_id: String,
+    pub job_id: String,
+    pub location: Option<String>,
+    pub next_page_token: String,
 }
 
 #[derive(Debug, Clone)]
@@ -25,6 +36,7 @@ pub struct BufferedResult {
     pub rows: Vec<Vec<Value>>,
     pub total_rows: u64,
     pub truncated: bool,
+    pub remote_continuation: Option<RemoteResultContinuation>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +46,23 @@ pub struct IndexedRow {
     pub values: Vec<Value>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ColumnFilter {
+    pub col_idx: usize,
+    pub query: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResultWindowQuery {
+    pub result_id: String,
+    pub offset: usize,
+    pub limit: usize,
+    pub sort_col: Option<usize>,
+    pub sort_dir: Option<SortDirection>,
+    pub filters: Vec<ColumnFilter>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResultWindowResponse {
@@ -41,7 +70,57 @@ pub struct ResultWindowResponse {
     pub offset: usize,
     pub limit: usize,
     pub total_loaded_rows: usize,
+    pub filtered_rows: usize,
     pub rows: Vec<IndexedRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectionStatsRequest {
+    pub result_id: String,
+    pub min_row: usize,
+    pub max_row: usize,
+    pub min_col: usize,
+    pub max_col: usize,
+    pub sort_col: Option<usize>,
+    pub sort_dir: Option<SortDirection>,
+    pub filters: Option<Vec<ColumnFilter>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColumnSelectionStats {
+    pub col_idx: usize,
+    pub column_name: String,
+    pub field_type: String,
+    pub total_cells: usize,
+    pub non_null_count: usize,
+    pub null_count: usize,
+    pub numeric_count: usize,
+    pub distinct_count: usize,
+    pub distinct_truncated: bool,
+    pub sum: Option<f64>,
+    pub avg: Option<f64>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectionStatsResponse {
+    pub selected_rows: usize,
+    pub selected_cols: usize,
+    pub total_cells: usize,
+    pub non_null_count: usize,
+    pub null_count: usize,
+    pub numeric_count: usize,
+    pub distinct_count: usize,
+    pub distinct_truncated: bool,
+    pub sum: Option<f64>,
+    pub avg: Option<f64>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub per_column: Vec<ColumnSelectionStats>,
 }
 
 #[derive(Default)]
@@ -52,7 +131,7 @@ pub struct ResultStore {
 #[derive(Default)]
 struct ResultStoreInner {
     by_id: HashMap<String, Arc<BufferedResult>>,
-    tab_latest: HashMap<String, String>,
+    order: VecDeque<String>,
 }
 
 impl ResultStore {
@@ -63,6 +142,7 @@ impl ResultStore {
         rows: Vec<Vec<Value>>,
         total_rows: u64,
         truncated: bool,
+        remote_continuation: Option<RemoteResultContinuation>,
     ) -> Arc<BufferedResult> {
         let result_id = format!("res_{}", Uuid::new_v4().simple());
         let buffered = Arc::new(BufferedResult {
@@ -72,13 +152,17 @@ impl ResultStore {
             rows,
             total_rows,
             truncated,
+            remote_continuation,
         });
 
         let mut guard = self.inner.write().await;
-        if let Some(prev_id) = guard.tab_latest.insert(tab_id.to_string(), result_id.clone()) {
-            guard.by_id.remove(&prev_id);
+        guard.by_id.insert(result_id.clone(), Arc::clone(&buffered));
+        guard.order.push_back(result_id);
+        while guard.order.len() > MAX_BUFFERED_RESULTS {
+            if let Some(oldest_id) = guard.order.pop_front() {
+                guard.by_id.remove(&oldest_id);
+            }
         }
-        guard.by_id.insert(result_id, Arc::clone(&buffered));
         buffered
     }
 
@@ -91,67 +175,479 @@ impl ResultStore {
         })
     }
 
+    pub async fn evict_result(&self, result_id: &str) {
+        let mut guard = self.inner.write().await;
+        guard.by_id.remove(result_id);
+        guard.order.retain(|id| id != result_id);
+    }
+
     pub async fn evict_tab(&self, tab_id: &str) {
         let mut guard = self.inner.write().await;
-        if let Some(prev_id) = guard.tab_latest.remove(tab_id) {
-            guard.by_id.remove(&prev_id);
-        }
+        let inner = &mut *guard;
+        inner.by_id.retain(|_, res| res.tab_id != tab_id);
+        inner.order.retain(|id| inner.by_id.contains_key(id));
     }
 
     pub async fn fetch_window(
         &self,
-        result_id: &str,
-        offset: usize,
-        limit: usize,
-        sort_col: Option<usize>,
-        sort_dir: Option<SortDirection>,
+        query: &ResultWindowQuery,
     ) -> Result<ResultWindowResponse, AppError> {
-        let buffered = self.get(result_id).await?;
-        Ok(slice_buffered_result(&buffered, offset, limit, sort_col, sort_dir))
+        let buffered = self.get(&query.result_id).await?;
+        Ok(slice_buffered_result(&buffered, query))
+    }
+
+    pub async fn compute_selection_stats(
+        &self,
+        req: &SelectionStatsRequest,
+    ) -> Result<SelectionStatsResponse, AppError> {
+        let buffered = self.get(&req.result_id).await?;
+        Ok(compute_stats_for_buffered(&buffered, req))
     }
 }
 
-pub fn slice_buffered_result(
+#[derive(Debug, Clone, PartialEq)]
+enum ParsedFilter {
+    IsNull,
+    IsNotNull,
+    Equals(String, Option<f64>),
+    NotEquals(String, Option<f64>),
+    Gt(String, Option<f64>),
+    Gte(String, Option<f64>),
+    Lt(String, Option<f64>),
+    Lte(String, Option<f64>),
+    NotContains(String),
+    Contains(String),
+}
+
+fn parse_f64_str(s: &str) -> Option<f64> {
+    s.trim().parse::<f64>().ok().filter(|x| x.is_finite())
+}
+
+fn parse_filter_query(raw: &str) -> Option<ParsedFilter> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "null" || lower == "is null" {
+        return Some(ParsedFilter::IsNull);
+    }
+    if lower == "!null" || lower == "is not null" || lower == "not null" {
+        return Some(ParsedFilter::IsNotNull);
+    }
+    if let Some(rhs) = trimmed.strip_prefix(">=") {
+        let r = rhs.trim();
+        if !r.is_empty() {
+            return Some(ParsedFilter::Gte(r.to_ascii_lowercase(), parse_f64_str(r)));
+        }
+    }
+    if let Some(rhs) = trimmed.strip_prefix("<=") {
+        let r = rhs.trim();
+        if !r.is_empty() {
+            return Some(ParsedFilter::Lte(r.to_ascii_lowercase(), parse_f64_str(r)));
+        }
+    }
+    if let Some(rhs) = trimmed.strip_prefix("!=") {
+        let r = rhs.trim();
+        return Some(ParsedFilter::NotEquals(
+            r.to_ascii_lowercase(),
+            parse_f64_str(r),
+        ));
+    }
+    if let Some(rhs) = trimmed.strip_prefix('>') {
+        let r = rhs.trim();
+        if !r.is_empty() {
+            return Some(ParsedFilter::Gt(r.to_ascii_lowercase(), parse_f64_str(r)));
+        }
+    }
+    if let Some(rhs) = trimmed.strip_prefix('<') {
+        let r = rhs.trim();
+        if !r.is_empty() {
+            return Some(ParsedFilter::Lt(r.to_ascii_lowercase(), parse_f64_str(r)));
+        }
+    }
+    if let Some(rhs) = trimmed.strip_prefix('=') {
+        let r = rhs.trim();
+        return Some(ParsedFilter::Equals(
+            r.to_ascii_lowercase(),
+            parse_f64_str(r),
+        ));
+    }
+    if let Some(rhs) = trimmed.strip_prefix('!') {
+        let r = rhs.trim();
+        if !r.is_empty() {
+            return Some(ParsedFilter::NotContains(r.to_ascii_lowercase()));
+        }
+    }
+
+    Some(ParsedFilter::Contains(lower))
+}
+
+fn value_as_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
+        Value::String(s) => parse_f64_str(s),
+        _ => None,
+    }
+}
+
+fn value_display_string(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn compare_for_filter(cell: &Value, rhs_lower: &str, rhs_num: Option<f64>) -> Ordering {
+    if let (Some(a), Some(b)) = (value_as_f64(cell), rhs_num) {
+        return a.total_cmp(&b);
+    }
+    value_display_string(cell)
+        .to_ascii_lowercase()
+        .cmp(&rhs_lower.to_string())
+}
+
+fn matches_filter(cell: &Value, parsed: &ParsedFilter) -> bool {
+    match parsed {
+        ParsedFilter::IsNull => cell.is_null(),
+        ParsedFilter::IsNotNull => !cell.is_null(),
+        ParsedFilter::Equals(rhs_lower, rhs_num) => {
+            if cell.is_null() {
+                return false;
+            }
+            if let (Some(a), Some(b)) = (value_as_f64(cell), *rhs_num) {
+                if (a - b).abs() < 1e-12 {
+                    return true;
+                }
+            }
+            value_display_string(cell).to_ascii_lowercase() == *rhs_lower
+        }
+        ParsedFilter::NotEquals(rhs_lower, rhs_num) => {
+            if cell.is_null() {
+                return true;
+            }
+            if let (Some(a), Some(b)) = (value_as_f64(cell), *rhs_num) {
+                if (a - b).abs() < 1e-12 {
+                    return false;
+                }
+            }
+            value_display_string(cell).to_ascii_lowercase() != *rhs_lower
+        }
+        ParsedFilter::Gt(rhs_lower, rhs_num) => {
+            !cell.is_null() && compare_for_filter(cell, rhs_lower, *rhs_num) == Ordering::Greater
+        }
+        ParsedFilter::Gte(rhs_lower, rhs_num) => {
+            !cell.is_null() && compare_for_filter(cell, rhs_lower, *rhs_num) != Ordering::Less
+        }
+        ParsedFilter::Lt(rhs_lower, rhs_num) => {
+            !cell.is_null() && compare_for_filter(cell, rhs_lower, *rhs_num) == Ordering::Less
+        }
+        ParsedFilter::Lte(rhs_lower, rhs_num) => {
+            !cell.is_null() && compare_for_filter(cell, rhs_lower, *rhs_num) != Ordering::Greater
+        }
+        ParsedFilter::NotContains(rhs_lower) => {
+            if cell.is_null() {
+                return true;
+            }
+            !value_display_string(cell)
+                .to_ascii_lowercase()
+                .contains(rhs_lower)
+        }
+        ParsedFilter::Contains(rhs_lower) => {
+            if cell.is_null() {
+                return false;
+            }
+            value_display_string(cell)
+                .to_ascii_lowercase()
+                .contains(rhs_lower)
+        }
+    }
+}
+
+fn compile_filters(schema_len: usize, filters: &[ColumnFilter]) -> Vec<(usize, ParsedFilter)> {
+    filters
+        .iter()
+        .filter(|f| f.col_idx < schema_len)
+        .filter_map(|f| parse_filter_query(&f.query).map(|parsed| (f.col_idx, parsed)))
+        .collect()
+}
+
+fn build_filtered_sorted_indices(
     buffered: &BufferedResult,
-    offset: usize,
-    limit: usize,
+    filters: &[ColumnFilter],
     sort_col: Option<usize>,
     sort_dir: Option<SortDirection>,
-) -> ResultWindowResponse {
-    let total = buffered.rows.len();
-    let clamped_offset = offset.min(total);
-    let end = clamped_offset.saturating_add(limit).min(total);
+) -> Vec<usize> {
+    let compiled = compile_filters(buffered.schema.len(), filters);
+    let mut indices: Vec<usize> = if compiled.is_empty() {
+        (0..buffered.rows.len()).collect()
+    } else {
+        buffered
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, row)| {
+                let matched = compiled.iter().all(|(col_idx, parsed)| {
+                    let cell = row.get(*col_idx).unwrap_or(&Value::Null);
+                    matches_filter(cell, parsed)
+                });
+                matched.then_some(idx)
+            })
+            .collect()
+    };
 
-    let rows = match (sort_col, sort_dir) {
-        (Some(col_idx), Some(dir)) if col_idx < buffered.schema.len() => {
-            let mut indices: Vec<usize> = (0..total).collect();
+    if let (Some(col_idx), Some(dir)) = (sort_col, sort_dir) {
+        if col_idx < buffered.schema.len() {
             indices.sort_by(|&a, &b| {
                 let va = buffered.rows[a].get(col_idx).unwrap_or(&Value::Null);
                 let vb = buffered.rows[b].get(col_idx).unwrap_or(&Value::Null);
                 compare_cell_values(va, vb, dir)
             });
-            indices[clamped_offset..end]
-                .iter()
-                .map(|&idx| IndexedRow {
-                    row_index: idx,
-                    values: buffered.rows[idx].clone(),
-                })
-                .collect()
         }
-        _ => (clamped_offset..end)
+    }
+
+    indices
+}
+
+pub fn slice_buffered_result(
+    buffered: &BufferedResult,
+    query: &ResultWindowQuery,
+) -> ResultWindowResponse {
+    let total = buffered.rows.len();
+    let compiled = compile_filters(buffered.schema.len(), &query.filters);
+    let has_sort = matches!(
+        (query.sort_col, query.sort_dir),
+        (Some(c), Some(_)) if c < buffered.schema.len()
+    );
+
+    if compiled.is_empty() && !has_sort {
+        let clamped_offset = query.offset.min(total);
+        let end = clamped_offset.saturating_add(query.limit).min(total);
+        let rows = (clamped_offset..end)
             .map(|idx| IndexedRow {
                 row_index: idx,
                 values: buffered.rows[idx].clone(),
             })
-            .collect(),
-    };
+            .collect();
+        return ResultWindowResponse {
+            result_id: buffered.result_id.clone(),
+            offset: clamped_offset,
+            limit: query.limit,
+            total_loaded_rows: total,
+            filtered_rows: total,
+            rows,
+        };
+    }
+
+    let indices = build_filtered_sorted_indices(
+        buffered,
+        &query.filters,
+        query.sort_col,
+        query.sort_dir,
+    );
+    let filtered_total = indices.len();
+    let clamped_offset = query.offset.min(filtered_total);
+    let end = clamped_offset.saturating_add(query.limit).min(filtered_total);
+    let rows = indices[clamped_offset..end]
+        .iter()
+        .map(|&idx| IndexedRow {
+            row_index: idx,
+            values: buffered.rows[idx].clone(),
+        })
+        .collect();
 
     ResultWindowResponse {
         result_id: buffered.result_id.clone(),
         offset: clamped_offset,
-        limit,
+        limit: query.limit,
         total_loaded_rows: total,
+        filtered_rows: filtered_total,
         rows,
+    }
+}
+
+#[derive(Default)]
+struct NumericAccum {
+    count: usize,
+    sum: f64,
+    min: Option<f64>,
+    max: Option<f64>,
+}
+
+impl NumericAccum {
+    fn push(&mut self, v: f64) {
+        self.count += 1;
+        self.sum += v;
+        self.min = Some(match self.min {
+            Some(cur) if cur <= v => cur,
+            _ => v,
+        });
+        self.max = Some(match self.max {
+            Some(cur) if cur >= v => cur,
+            _ => v,
+        });
+    }
+
+    fn avg(&self) -> Option<f64> {
+        (self.count > 0).then(|| self.sum / (self.count as f64))
+    }
+
+    fn sum_opt(&self) -> Option<f64> {
+        (self.count > 0).then_some(self.sum)
+    }
+}
+
+fn empty_selection_stats() -> SelectionStatsResponse {
+    SelectionStatsResponse {
+        selected_rows: 0,
+        selected_cols: 0,
+        total_cells: 0,
+        non_null_count: 0,
+        null_count: 0,
+        numeric_count: 0,
+        distinct_count: 0,
+        distinct_truncated: false,
+        sum: None,
+        avg: None,
+        min: None,
+        max: None,
+        per_column: vec![],
+    }
+}
+
+pub fn compute_stats_for_buffered(
+    buffered: &BufferedResult,
+    req: &SelectionStatsRequest,
+) -> SelectionStatsResponse {
+    let col_count = buffered.schema.len();
+    if col_count == 0 || buffered.rows.is_empty() {
+        return empty_selection_stats();
+    }
+
+    let filters = req.filters.as_deref().unwrap_or(&[]);
+    let compiled = compile_filters(col_count, filters);
+    let has_sort = matches!(
+        (req.sort_col, req.sort_dir),
+        (Some(c), Some(_)) if c < col_count
+    );
+
+    let filtered_indices = if compiled.is_empty() && !has_sort {
+        None
+    } else {
+        Some(build_filtered_sorted_indices(
+            buffered,
+            filters,
+            req.sort_col,
+            req.sort_dir,
+        ))
+    };
+
+    let visible_rows = filtered_indices
+        .as_ref()
+        .map_or(buffered.rows.len(), Vec::len);
+    if visible_rows == 0 || req.min_row > req.max_row || req.min_col > req.max_col {
+        return empty_selection_stats();
+    }
+    if req.min_row >= visible_rows || req.min_col >= col_count {
+        return empty_selection_stats();
+    }
+
+    let row_start = req.min_row;
+    let row_end = req.max_row.min(visible_rows - 1);
+    let col_start = req.min_col;
+    let col_end = req.max_col.min(col_count - 1);
+    let selected_rows = row_end - row_start + 1;
+    let selected_cols = col_end - col_start + 1;
+
+    let mut global_non_null = 0usize;
+    let mut global_null = 0usize;
+    let mut global_num = NumericAccum::default();
+    let mut global_distinct: HashSet<String> = HashSet::new();
+    let mut global_distinct_truncated = false;
+
+    let mut col_non_null = vec![0usize; selected_cols];
+    let mut col_null = vec![0usize; selected_cols];
+    let mut col_nums: Vec<NumericAccum> = (0..selected_cols)
+        .map(|_| NumericAccum::default())
+        .collect();
+    let mut col_distinct: Vec<HashSet<String>> = (0..selected_cols)
+        .map(|_| HashSet::new())
+        .collect();
+    let mut col_distinct_truncated = vec![false; selected_cols];
+
+    for v_row in row_start..=row_end {
+        let orig_idx = filtered_indices.as_ref().map_or(v_row, |v| v[v_row]);
+        let row = &buffered.rows[orig_idx];
+        for (offset_c, col_idx) in (col_start..=col_end).enumerate() {
+            let cell = row.get(col_idx).unwrap_or(&Value::Null);
+            if cell.is_null() {
+                global_null += 1;
+                col_null[offset_c] += 1;
+                continue;
+            }
+            global_non_null += 1;
+            col_non_null[offset_c] += 1;
+
+            if let Some(num) = value_as_f64(cell) {
+                global_num.push(num);
+                col_nums[offset_c].push(num);
+            }
+
+            let disp = value_display_string(cell);
+            if !global_distinct_truncated {
+                if global_distinct.len() < MAX_DISTINCT_TRACKED {
+                    global_distinct.insert(disp.clone());
+                } else if !global_distinct.contains(&disp) {
+                    global_distinct_truncated = true;
+                }
+            }
+            if !col_distinct_truncated[offset_c] {
+                if col_distinct[offset_c].len() < MAX_DISTINCT_TRACKED {
+                    col_distinct[offset_c].insert(disp);
+                } else if !col_distinct[offset_c].contains(&disp) {
+                    col_distinct_truncated[offset_c] = true;
+                }
+            }
+        }
+    }
+
+    let per_column = (col_start..=col_end)
+        .enumerate()
+        .map(|(offset_c, col_idx)| {
+            let schema_col = &buffered.schema[col_idx];
+            ColumnSelectionStats {
+                col_idx,
+                column_name: schema_col.name.clone(),
+                field_type: schema_col.field_type.clone(),
+                total_cells: selected_rows,
+                non_null_count: col_non_null[offset_c],
+                null_count: col_null[offset_c],
+                numeric_count: col_nums[offset_c].count,
+                distinct_count: col_distinct[offset_c].len(),
+                distinct_truncated: col_distinct_truncated[offset_c],
+                sum: col_nums[offset_c].sum_opt(),
+                avg: col_nums[offset_c].avg(),
+                min: col_nums[offset_c].min,
+                max: col_nums[offset_c].max,
+            }
+        })
+        .collect();
+
+    SelectionStatsResponse {
+        selected_rows,
+        selected_cols,
+        total_cells: selected_rows * selected_cols,
+        non_null_count: global_non_null,
+        null_count: global_null,
+        numeric_count: global_num.count,
+        distinct_count: global_distinct.len(),
+        distinct_truncated: global_distinct_truncated,
+        sum: global_num.sum_opt(),
+        avg: global_num.avg(),
+        min: global_num.min,
+        max: global_num.max,
+        per_column,
     }
 }
 
@@ -227,38 +723,271 @@ mod tests {
             rows,
             total_rows: 50_000,
             truncated: false,
+            remote_continuation: None,
         }
     }
 
     #[test]
     fn windows_and_sorts_50k_rows_accurately() {
         let res = make_50k_result();
-        let tail = slice_buffered_result(&res, 49_950, 100, None, None);
+        let tail = slice_buffered_result(
+            &res,
+            &ResultWindowQuery {
+                result_id: res.result_id.clone(),
+                offset: 49_950,
+                limit: 100,
+                sort_col: None,
+                sort_dir: None,
+                filters: vec![],
+            },
+        );
         assert_eq!(tail.total_loaded_rows, 50_000);
+        assert_eq!(tail.filtered_rows, 50_000);
         assert_eq!(tail.rows.len(), 50);
         assert_eq!(tail.rows[0].row_index, 49_950);
         assert_eq!(tail.rows[0].values[0], json!(49_950));
 
-        let sorted_desc =
-            slice_buffered_result(&res, 0, 5, Some(0), Some(SortDirection::Desc));
+        let sorted_desc = slice_buffered_result(
+            &res,
+            &ResultWindowQuery {
+                result_id: res.result_id.clone(),
+                offset: 0,
+                limit: 5,
+                sort_col: Some(0),
+                sort_dir: Some(SortDirection::Desc),
+                filters: vec![],
+            },
+        );
         assert_eq!(sorted_desc.rows[0].values[0], json!(49_999));
         assert_eq!(sorted_desc.rows[0].row_index, 49_999);
     }
 
+    fn make_mixed_result() -> BufferedResult {
+        let schema = vec![
+            ColumnSchema {
+                name: "region".into(),
+                field_type: "STRING".into(),
+                mode: "NULLABLE".into(),
+                fields: vec![],
+            },
+            ColumnSchema {
+                name: "amount".into(),
+                field_type: "NUMERIC".into(),
+                mode: "NULLABLE".into(),
+                fields: vec![],
+            },
+            ColumnSchema {
+                name: "created_date".into(),
+                field_type: "DATE".into(),
+                mode: "NULLABLE".into(),
+                fields: vec![],
+            },
+        ];
+        let rows = vec![
+            vec![json!("US-East"), json!("12.5"), json!("2025-01-10")],
+            vec![json!("EU-West"), json!(100), json!("2025-02-01")],
+            vec![json!("US-West"), Value::Null, json!("2025-03-15")],
+            vec![Value::Null, json!(-2.5), json!("2024-12-31")],
+            vec![json!("us-east"), json!("12.5"), json!("2025-01-20")],
+        ];
+        BufferedResult {
+            result_id: "res_mix".into(),
+            tab_id: "tab_mix".into(),
+            schema,
+            rows,
+            total_rows: 5,
+            truncated: false,
+            remote_continuation: None,
+        }
+    }
+
+    #[test]
+    fn filters_substring_operators_nulls_and_sorts() {
+        let res = make_mixed_result();
+
+        // Substring (case-insensitive)
+        let q1 = slice_buffered_result(
+            &res,
+            &ResultWindowQuery {
+                result_id: res.result_id.clone(),
+                offset: 0,
+                limit: 50,
+                sort_col: None,
+                sort_dir: None,
+                filters: vec![ColumnFilter {
+                    col_idx: 0,
+                    query: "east".into(),
+                }],
+            },
+        );
+        assert_eq!(q1.filtered_rows, 2);
+        assert_eq!(q1.total_loaded_rows, 5);
+        assert_eq!(q1.rows.iter().map(|r| r.row_index).collect::<Vec<_>>(), vec![0, 4]);
+
+        // IS NULL and IS NOT NULL
+        let q_null = slice_buffered_result(
+            &res,
+            &ResultWindowQuery {
+                result_id: res.result_id.clone(),
+                offset: 0,
+                limit: 50,
+                sort_col: None,
+                sort_dir: None,
+                filters: vec![ColumnFilter {
+                    col_idx: 0,
+                    query: "null".into(),
+                }],
+            },
+        );
+        assert_eq!(q_null.filtered_rows, 1);
+        assert_eq!(q_null.rows[0].row_index, 3);
+
+        // Numeric comparison (> 10) + date comparison (>=2025-02-01)
+        let q_gt = slice_buffered_result(
+            &res,
+            &ResultWindowQuery {
+                result_id: res.result_id.clone(),
+                offset: 0,
+                limit: 50,
+                sort_col: None,
+                sort_dir: None,
+                filters: vec![ColumnFilter {
+                    col_idx: 1,
+                    query: "> 10".into(),
+                }],
+            },
+        );
+        assert_eq!(q_gt.filtered_rows, 3);
+
+        let q_multi = slice_buffered_result(
+            &res,
+            &ResultWindowQuery {
+                result_id: res.result_id.clone(),
+                offset: 0,
+                limit: 50,
+                sort_col: Some(2),
+                sort_dir: Some(SortDirection::Desc),
+                filters: vec![
+                    ColumnFilter {
+                        col_idx: 0,
+                        query: "!=EU-West".into(),
+                    },
+                    ColumnFilter {
+                        col_idx: 2,
+                        query: ">=2025-01-01".into(),
+                    },
+                    ColumnFilter {
+                        col_idx: 1,
+                        query: "!null".into(),
+                    },
+                ],
+            },
+        );
+        assert_eq!(q_multi.filtered_rows, 2);
+        assert_eq!(q_multi.rows[0].row_index, 4);
+        assert_eq!(q_multi.rows[1].row_index, 0);
+    }
+
+    #[test]
+    fn computes_selection_stats_across_numeric_strings_nulls_and_filters() {
+        let res = make_mixed_result();
+        // Unfiltered entire amount column (col 1): "12.5", 100, null, -2.5, "12.5"
+        let stats = compute_stats_for_buffered(
+            &res,
+            &SelectionStatsRequest {
+                result_id: res.result_id.clone(),
+                min_row: 0,
+                max_row: 4,
+                min_col: 1,
+                max_col: 1,
+                sort_col: None,
+                sort_dir: None,
+                filters: None,
+            },
+        );
+        assert_eq!(stats.selected_rows, 5);
+        assert_eq!(stats.selected_cols, 1);
+        assert_eq!(stats.total_cells, 5);
+        assert_eq!(stats.non_null_count, 4);
+        assert_eq!(stats.null_count, 1);
+        assert_eq!(stats.numeric_count, 4);
+        assert_eq!(stats.distinct_count, 3);
+        assert!(!stats.distinct_truncated);
+        assert!((stats.sum.unwrap() - 122.5).abs() < 1e-9);
+        assert!((stats.avg.unwrap() - 30.625).abs() < 1e-9);
+        assert!((stats.min.unwrap() - (-2.5)).abs() < 1e-9);
+        assert!((stats.max.unwrap() - 100.0).abs() < 1e-9);
+        assert_eq!(stats.per_column.len(), 1);
+
+        // Filtered by col 0 contains "US-" (rows 0, 2, 4) across cols 0..=1
+        let filtered_stats = compute_stats_for_buffered(
+            &res,
+            &SelectionStatsRequest {
+                result_id: res.result_id.clone(),
+                min_row: 0,
+                max_row: 2,
+                min_col: 0,
+                max_col: 1,
+                sort_col: None,
+                sort_dir: None,
+                filters: Some(vec![ColumnFilter {
+                    col_idx: 0,
+                    query: "US-".into(),
+                }]),
+            },
+        );
+        assert_eq!(filtered_stats.selected_rows, 3);
+        assert_eq!(filtered_stats.selected_cols, 2);
+        assert_eq!(filtered_stats.total_cells, 6);
+        assert_eq!(filtered_stats.numeric_count, 2);
+        assert!((filtered_stats.sum.unwrap() - 25.0).abs() < 1e-9);
+        assert_eq!(filtered_stats.per_column.len(), 2);
+        assert_eq!(filtered_stats.per_column[0].numeric_count, 0);
+        assert_eq!(filtered_stats.per_column[1].numeric_count, 2);
+    }
+
     #[tokio::test]
-    async fn evicts_previous_result_on_tab_rerun() {
+    async fn retains_multiple_results_supports_eviction_and_caps_lru() {
         let store = ResultStore::default();
+        let cont = RemoteResultContinuation {
+            billing_project_id: "proj-1".into(),
+            job_id: "job-1".into(),
+            location: Some("US".into()),
+            next_page_token: "tok-1".into(),
+        };
         let first = store
-            .store_for_tab("tab-a", vec![], vec![vec![json!(1)]], 1, false)
+            .store_for_tab("tab-a", vec![], vec![vec![json!(1)]], 100_005, true, Some(cont.clone()))
             .await;
+        assert_eq!(first.remote_continuation, Some(cont));
+
         let second = store
-            .store_for_tab("tab-a", vec![], vec![vec![json!(2)]], 1, false)
+            .store_for_tab("tab-a", vec![], vec![vec![json!(2)]], 1, false, None)
+            .await;
+        let third = store
+            .store_for_tab("tab-b", vec![], vec![vec![json!(3)]], 1, false, None)
             .await;
 
+        // Both results from the same tab are retained together
+        assert!(store.get(&first.result_id).await.is_ok());
+        assert!(store.get(&second.result_id).await.is_ok());
+        assert_eq!(second.remote_continuation, None);
+
+        // Explicit single-result eviction leaves sibling intact
+        store.evict_result(&first.result_id).await;
         assert!(store.get(&first.result_id).await.is_err());
         assert!(store.get(&second.result_id).await.is_ok());
 
+        // Tab eviction clears remaining results for that tab only
         store.evict_tab("tab-a").await;
         assert!(store.get(&second.result_id).await.is_err());
+        assert!(store.get(&third.result_id).await.is_ok());
+
+        // LRU cap evicts oldest results beyond MAX_BUFFERED_RESULTS
+        for i in 0..MAX_BUFFERED_RESULTS {
+            store
+                .store_for_tab("tab-b", vec![], vec![vec![json!(i)]], 1, false, None)
+                .await;
+        }
+        assert!(store.get(&third.result_id).await.is_err());
     }
 }

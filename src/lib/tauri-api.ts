@@ -7,9 +7,11 @@ import type {
   CachedDatasetSummary,
   CachedProjectSummary,
   CachedResourceSummary,
+  ColumnFilter,
   ConnectionProfile,
   ConnectionTestResult,
   DryRunResponse,
+  FavouriteFolder,
   FavouriteItem,
   FavouriteKind,
   FileReadResult,
@@ -23,6 +25,7 @@ import type {
   ResourceSchemaDetail,
   ResultWindowResponse,
   SearchHit,
+  SelectionStatsResponse,
   SessionAbortResult,
   SortDirection,
   WorkspaceTab,
@@ -106,6 +109,7 @@ export const tauriApi = {
     limit: number;
     sortCol?: number | null;
     sortDir?: SortDirection | null;
+    filters?: ColumnFilter[];
   }) =>
     invoke<ResultWindowResponse>("results_fetch_window", {
       resultId: params.resultId,
@@ -113,6 +117,30 @@ export const tauriApi = {
       limit: params.limit,
       sortCol: params.sortCol ?? null,
       sortDir: params.sortDir ?? null,
+      filters: params.filters && params.filters.length > 0 ? params.filters : null,
+    }),
+
+  resultsComputeStats: (params: {
+    resultId: string;
+    minRow: number;
+    maxRow: number;
+    minCol: number;
+    maxCol: number;
+    sortCol?: number | null;
+    sortDir?: SortDirection | null;
+    filters?: ColumnFilter[];
+  }) =>
+    invoke<SelectionStatsResponse>("results_compute_stats", {
+      request: {
+        resultId: params.resultId,
+        minRow: params.minRow,
+        maxRow: params.maxRow,
+        minCol: params.minCol,
+        maxCol: params.maxCol,
+        sortCol: params.sortCol ?? null,
+        sortDir: params.sortDir ?? null,
+        filters: params.filters && params.filters.length > 0 ? params.filters : null,
+      },
     }),
 
   resultsExportCsv: (resultId: string, path: string) =>
@@ -120,6 +148,8 @@ export const tauriApi = {
 
   resultsExportJson: (resultId: string, path: string, ndjson: boolean) =>
     invoke<number>("results_export_json", { resultId, path, ndjson }),
+
+  resultsEvict: (resultId: string) => invoke<void>("results_evict", { resultId }),
 
   resultsEvictTab: (tabId: string) => invoke<void>("results_evict_tab", { tabId }),
 
@@ -200,7 +230,28 @@ export const tauriApi = {
     datasetId?: string | null;
     resourceName?: string | null;
     label?: string | null;
+    folderId?: string | null;
   }) => invoke<boolean>("favourites_toggle", { input }),
+  favouritesCreateQuery: (input: {
+    label: string;
+    sqlText: string;
+    folderId?: string | null;
+  }) => invoke<FavouriteItem>("favourites_create_query", { input }),
+  favouritesDelete: (id: string) => invoke<void>("favourites_delete", { id }),
+  favouritesRename: (id: string, label: string | null) =>
+    invoke<FavouriteItem>("favourites_rename", { id, label }),
+  favouritesMove: (id: string, folderId: string | null) =>
+    invoke<FavouriteItem>("favourites_move", { id, folderId }),
+  favouriteFoldersList: () =>
+    invoke<FavouriteFolder[]>("favourite_folders_list"),
+  favouriteFoldersCreate: (name: string, parentId: string | null = null) =>
+    invoke<FavouriteFolder>("favourite_folders_create", { name, parentId }),
+  favouriteFoldersRename: (id: string, name: string) =>
+    invoke<FavouriteFolder>("favourite_folders_rename", { id, name }),
+  favouriteFoldersMove: (id: string, parentId: string | null) =>
+    invoke<FavouriteFolder>("favourite_folders_move", { id, parentId }),
+  favouriteFoldersDelete: (id: string) =>
+    invoke<void>("favourite_folders_delete", { id }),
 
   // Filesystem Workspace
   fsListDirectory: (dirPath: string) =>
@@ -216,6 +267,8 @@ export const tauriApi = {
     invoke<FsEntry>("fs_create_folder", { parentDir, name }),
   fsRenameEntry: (oldPath: string, newName: string) =>
     invoke<FsEntry>("fs_rename_entry", { oldPath, newName }),
+  fsMoveEntry: (sourcePath: string, targetDir: string) =>
+    invoke<FsEntry>("fs_move_entry", { sourcePath, targetDir }),
   fsDeleteEntry: (path: string) => invoke<void>("fs_delete_entry", { path }),
   fsStatFile: (path: string) => invoke<FileStatResult>("fs_stat_file", { path }),
   fsRevealInExplorer: (path: string) =>

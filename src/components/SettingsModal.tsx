@@ -1,13 +1,30 @@
-import { X } from "lucide-react";
-import { useEffect, useState } from "react";
-import { type ThemePreference, useSettingsStore } from "../store/useSettingsStore";
+import {
+  Code2,
+  FolderOpen,
+  Palette,
+  RotateCcw,
+  Search,
+  ShieldCheck,
+  Wand2,
+  X,
+} from "lucide-react";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { formatBigQuerySql } from "../lib/bq-sql-formatter";
+import {
+  DEFAULT_APP_SETTINGS,
+  formatterOptionsFromSettings,
+  type ThemePreference,
+  useSettingsStore,
+} from "../store/useSettingsStore";
+import { useToastStore } from "../store/useToastStore";
 import { useWorkspaceStore } from "../store/useWorkspaceStore";
+import type { AppSettings, FormatterCommaStyle, SqlCaseStyle } from "../types/ipc";
 
 const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
 
 const GUARD_PRESETS: { label: string; value: string }[] = [
-  { label: "Unlimited (no global guard)", value: "unlimited" },
+  { label: "Off (no global guard)", value: "unlimited" },
   { label: "100 MiB", value: String(100 * MIB) },
   { label: "1 GiB", value: String(1 * GIB) },
   { label: "10 GiB", value: String(10 * GIB) },
@@ -27,6 +44,140 @@ const ROW_LIMIT_PRESETS: { label: string; value: string }[] = [
   { label: "Custom...", value: "custom" },
 ];
 
+const SAMPLE_FORMAT_SQL = `select user_id, count(*) as orders, sum(total_usd) as revenue from \`my-proj.analytics.orders\` where status = 'paid' and created_at >= '2026-01-01' or is_vip = true group by user_id order by revenue desc limit 100;`;
+
+type SettingsCategoryId =
+  | "appearance"
+  | "editor"
+  | "formatter"
+  | "execution"
+  | "files";
+
+interface CategoryDef {
+  id: SettingsCategoryId;
+  label: string;
+  icon: ReactNode;
+}
+
+const CATEGORIES: CategoryDef[] = [
+  {
+    id: "appearance",
+    label: "Appearance",
+    icon: <Palette className="h-3.5 w-3.5 text-sky-400" />,
+  },
+  {
+    id: "editor",
+    label: "Editor",
+    icon: <Code2 className="h-3.5 w-3.5 text-emerald-400" />,
+  },
+  {
+    id: "formatter",
+    label: "SQL Formatter",
+    icon: <Wand2 className="h-3.5 w-3.5 text-violet-400" />,
+  },
+  {
+    id: "execution",
+    label: "Query Execution",
+    icon: <ShieldCheck className="h-3.5 w-3.5 text-amber-400" />,
+  },
+  {
+    id: "files",
+    label: "Files & Workspace",
+    icon: <FolderOpen className="h-3.5 w-3.5 text-rose-400" />,
+  },
+];
+
+interface SettingEntry {
+  id: string;
+  category: SettingsCategoryId;
+  title: string;
+  description: string;
+  keywords: string;
+  render: () => ReactNode;
+}
+
+function ToggleSwitch({
+  checked,
+  onChange,
+  label,
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  label: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      onClick={() => onChange(!checked)}
+      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
+        checked
+          ? "border-sky-500 bg-sky-600"
+          : "border-zinc-700 bg-zinc-800 hover:border-zinc-600"
+      }`}
+    >
+      <span
+        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+          checked ? "translate-x-4" : "translate-x-0.5"
+        }`}
+      />
+    </button>
+  );
+}
+
+function SettingRow({
+  title,
+  description,
+  children,
+}: {
+  title: string;
+  description: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className="flex flex-col gap-2 border-b border-zinc-900 py-3.5 last:border-b-0 sm:flex-row sm:items-center sm:justify-between sm:gap-6">
+      <div className="min-w-0 flex-1">
+        <div className="text-xs font-medium text-zinc-100">{title}</div>
+        <p className="mt-0.5 text-[11px] leading-relaxed text-zinc-500">
+          {description}
+        </p>
+      </div>
+      <div className="shrink-0">{children}</div>
+    </div>
+  );
+}
+
+function SegmentedOption<T extends string | number>({
+  value,
+  options,
+  onChange,
+}: {
+  value: T;
+  options: readonly { value: T; label: string }[];
+  onChange: (val: T) => void;
+}) {
+  return (
+    <div className="inline-flex rounded-md border border-zinc-800 bg-zinc-900 p-0.5">
+      {options.map((opt) => (
+        <button
+          key={String(opt.value)}
+          type="button"
+          onClick={() => onChange(opt.value)}
+          className={`rounded px-2.5 py-1 text-[11px] font-medium transition ${
+            value === opt.value
+              ? "bg-sky-600 text-white shadow-xs"
+              : "text-zinc-400 hover:text-zinc-200"
+          }`}
+        >
+          {opt.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 interface SettingsModalProps {
   openModal: boolean;
   onClose: () => void;
@@ -35,21 +186,26 @@ interface SettingsModalProps {
 export function SettingsModal({ openModal, onClose }: SettingsModalProps) {
   const { settings, updateSettings } = useSettingsStore();
   const { activeTabId, triggerDryRun } = useWorkspaceStore();
+  const { showToast } = useToastStore();
 
-  const [costPerTib, setCostPerTib] = useState("6.25");
-  const [theme, setTheme] = useState<ThemePreference>("dark");
+  const [activeCategory, setActiveCategory] =
+    useState<SettingsCategoryId>("appearance");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [draft, setDraft] = useState<AppSettings>({ ...DEFAULT_APP_SETTINGS });
+
+  // Specialized preset/custom input mirrors for nullable numeric guards/limits
+  const [costPerTibInput, setCostPerTibInput] = useState("6.25");
   const [guardPreset, setGuardPreset] = useState("unlimited");
   const [customGuardGib, setCustomGuardGib] = useState("5");
   const [rowLimitPreset, setRowLimitPreset] = useState("200");
   const [customRowLimit, setCustomRowLimit] = useState("200");
   const [saving, setSaving] = useState(false);
 
-  useEffect(() => {
-    if (!openModal) return;
-    setCostPerTib(String(settings.costPerTibUsd));
-    setTheme((settings.theme as ThemePreference) || "dark");
+  const hydrateDraft = (source: AppSettings) => {
+    setDraft({ ...DEFAULT_APP_SETTINGS, ...source });
+    setCostPerTibInput(String(source.costPerTibUsd));
 
-    const bytes = settings.defaultMaxBytesBilled;
+    const bytes = source.defaultMaxBytesBilled;
     if (!bytes || bytes <= 0) {
       setGuardPreset("unlimited");
     } else {
@@ -67,7 +223,7 @@ export function SettingsModal({ openModal, onClose }: SettingsModalProps) {
       }
     }
 
-    const rowLimit = settings.defaultRowLimit;
+    const rowLimit = source.defaultRowLimit;
     if (!rowLimit || rowLimit <= 0) {
       setRowLimitPreset("unlimited");
     } else {
@@ -84,12 +240,48 @@ export function SettingsModal({ openModal, onClose }: SettingsModalProps) {
         setCustomRowLimit(String(rowLimit));
       }
     }
+  };
+
+  useEffect(() => {
+    if (!openModal) return;
+    setSearchQuery("");
+    hydrateDraft(settings);
   }, [openModal, settings]);
+
+  useEffect(() => {
+    if (!openModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [openModal, onClose]);
+
+  const formatterPreview = useMemo(
+    () =>
+      formatBigQuerySql(
+        SAMPLE_FORMAT_SQL,
+        formatterOptionsFromSettings(draft)
+      ),
+    [draft]
+  );
 
   if (!openModal) return null;
 
+  const setField = <K extends keyof AppSettings>(key: K, val: AppSettings[K]) => {
+    setDraft((prev) => ({ ...prev, [key]: val }));
+  };
+
+  const handleResetDefaults = () => {
+    hydrateDraft({
+      ...DEFAULT_APP_SETTINGS,
+      lastWorkspaceFolder: settings.lastWorkspaceFolder,
+      recentFolders: settings.recentFolders,
+    });
+  };
+
   const handleSave = async () => {
-    const parsedRate = Number.parseFloat(costPerTib);
+    const parsedRate = Number.parseFloat(costPerTibInput);
     const validRate =
       Number.isFinite(parsedRate) && parsedRate >= 0 ? parsedRate : 6.25;
 
@@ -119,172 +311,700 @@ export function SettingsModal({ openModal, onClose }: SettingsModalProps) {
       }
     }
 
-    setSaving(true);
-    await updateSettings({
-      ...settings,
+    const nextSettings: AppSettings = {
+      ...draft,
+      lastWorkspaceFolder: settings.lastWorkspaceFolder,
+      recentFolders: settings.recentFolders,
       costPerTibUsd: validRate,
       defaultMaxBytesBilled,
       defaultRowLimit,
-      theme,
-    });
-    setSaving(false);
-    onClose();
-    if (activeTabId) {
-      void triggerDryRun(activeTabId);
+      editorFontSize: Math.max(10, Math.min(24, draft.editorFontSize || 13.5)),
+      dryRunDebounceMs: Math.max(
+        200,
+        Math.min(3000, Math.round(draft.dryRunDebounceMs || 600))
+      ),
+      maxResultTabs: Math.max(
+        5,
+        Math.min(50, Math.round(draft.maxResultTabs || 20))
+      ),
+    };
+
+    setSaving(true);
+    try {
+      await updateSettings(nextSettings);
+      showToast("Settings saved", "success");
+      onClose();
+      if (activeTabId && nextSettings.autoDryRun) {
+        void triggerDryRun(activeTabId);
+      }
+    } finally {
+      setSaving(false);
     }
   };
 
+  const entries: SettingEntry[] = [
+    // Appearance
+    {
+      id: "theme",
+      category: "appearance",
+      title: "Appearance Theme",
+      description:
+        "Synchronize the IDE chrome and Monaco SQL editor theme across Dark, Dark Modern (VS Code), Light, or Windows System mode.",
+      keywords: "dark modern vscode vs code light system color theme ui",
+      render: () => (
+        <SegmentedOption
+          value={(draft.theme as ThemePreference) || "dark"}
+          options={[
+            { value: "dark", label: "Dark" },
+            { value: "dark-modern", label: "Dark Modern" },
+            { value: "light", label: "Light" },
+            { value: "system", label: "System" },
+          ]}
+          onChange={(v) => setField("theme", v)}
+        />
+      ),
+    },
+    {
+      id: "font-size",
+      category: "appearance",
+      title: "Editor Font Size",
+      description:
+        "Font size in pixels (10–24 px) for the SQL editor and line height scaling.",
+      keywords: "font size text zoom px",
+      render: () => (
+        <div className="flex items-center gap-2">
+          <input
+            type="number"
+            min={10}
+            max={24}
+            step={0.5}
+            value={draft.editorFontSize}
+            onChange={(e) =>
+              setField(
+                "editorFontSize",
+                Number.parseFloat(e.target.value) || 13.5
+              )
+            }
+            className="w-20 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-right font-mono-code text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+          />
+          <span className="text-[11px] text-zinc-500">px</span>
+        </div>
+      ),
+    },
+    {
+      id: "minimap",
+      category: "appearance",
+      title: "Show Editor Minimap",
+      description:
+        "Display a miniature code overview strip along the right edge of the SQL editor.",
+      keywords: "minimap overview sidebar",
+      render: () => (
+        <ToggleSwitch
+          checked={draft.editorShowMinimap}
+          onChange={(v) => setField("editorShowMinimap", v)}
+          label="Show Editor Minimap"
+        />
+      ),
+    },
+
+    // Editor
+    {
+      id: "auto-cap",
+      category: "editor",
+      title: "Auto-Capitalize SQL Keywords",
+      description:
+        "Automatically uppercase BigQuery SQL keywords (e.g. SELECT, FROM, WHERE) as soon as you type a delimiter, ignoring strings, backticks, and comments.",
+      keywords: "uppercase capitalize keywords typing autocap",
+      render: () => (
+        <ToggleSwitch
+          checked={draft.autoCapitalizeKeywords}
+          onChange={(v) => setField("autoCapitalizeKeywords", v)}
+          label="Auto-Capitalize SQL Keywords"
+        />
+      ),
+    },
+    {
+      id: "word-wrap",
+      category: "editor",
+      title: "Word Wrap",
+      description:
+        "Wrap long SQL lines at the editor viewport width instead of scrolling horizontally.",
+      keywords: "wrap line wrapping soft wrap",
+      render: () => (
+        <ToggleSwitch
+          checked={draft.editorWordWrap}
+          onChange={(v) => setField("editorWordWrap", v)}
+          label="Word Wrap"
+        />
+      ),
+    },
+    {
+      id: "tab-size",
+      category: "editor",
+      title: "Tab Size",
+      description: "Number of spaces inserted when pressing Tab in the editor.",
+      keywords: "indent spaces tab size",
+      render: () => (
+        <SegmentedOption
+          value={draft.editorTabSize}
+          options={[
+            { value: 2, label: "2 spaces" },
+            { value: 4, label: "4 spaces" },
+          ]}
+          onChange={(v) => setField("editorTabSize", v)}
+        />
+      ),
+    },
+    {
+      id: "autocomplete",
+      category: "editor",
+      title: "Auto-Complete Suggestions",
+      description:
+        "Suggest cached projects, datasets, tables, columns, and SQL keywords automatically while typing.",
+      keywords: "intellisense autocomplete suggestions",
+      render: () => (
+        <ToggleSwitch
+          checked={draft.editorAutocomplete}
+          onChange={(v) => setField("editorAutocomplete", v)}
+          label="Auto-Complete Suggestions"
+        />
+      ),
+    },
+    {
+      id: "ligatures",
+      category: "editor",
+      title: "Font Ligatures",
+      description:
+        "Render programming font ligatures (e.g. >=, !=, =>) when supported by your font.",
+      keywords: "ligatures typography font",
+      render: () => (
+        <ToggleSwitch
+          checked={draft.editorFontLigatures}
+          onChange={(v) => setField("editorFontLigatures", v)}
+          label="Font Ligatures"
+        />
+      ),
+    },
+
+    // SQL Formatter
+    {
+      id: "fmt-kw-case",
+      category: "formatter",
+      title: "Keyword Case",
+      description: "Casing applied to SQL clauses and reserved keywords when formatting (Ctrl+Shift+F).",
+      keywords: "formatter uppercase lowercase preserve keywords",
+      render: () => (
+        <SegmentedOption<SqlCaseStyle>
+          value={draft.formatterKeywordCase}
+          options={[
+            { value: "upper", label: "UPPER" },
+            { value: "lower", label: "lower" },
+            { value: "preserve", label: "Preserve" },
+          ]}
+          onChange={(v) => setField("formatterKeywordCase", v)}
+        />
+      ),
+    },
+    {
+      id: "fmt-fn-case",
+      category: "formatter",
+      title: "Function Case",
+      description: "Casing applied to built-in BigQuery SQL functions such as COUNT(), SUM(), and COALESCE().",
+      keywords: "formatter functions uppercase lowercase preserve",
+      render: () => (
+        <SegmentedOption<SqlCaseStyle>
+          value={draft.formatterFunctionCase}
+          options={[
+            { value: "upper", label: "UPPER" },
+            { value: "lower", label: "lower" },
+            { value: "preserve", label: "Preserve" },
+          ]}
+          onChange={(v) => setField("formatterFunctionCase", v)}
+        />
+      ),
+    },
+    {
+      id: "fmt-indent",
+      category: "formatter",
+      title: "Indent Width",
+      description: "Spaces per indentation level for column lists and clause conditions.",
+      keywords: "formatter indent width spaces",
+      render: () => (
+        <SegmentedOption
+          value={draft.formatterIndentSize}
+          options={[
+            { value: 2, label: "2 spaces" },
+            { value: 4, label: "4 spaces" },
+          ]}
+          onChange={(v) => setField("formatterIndentSize", v)}
+        />
+      ),
+    },
+    {
+      id: "fmt-comma",
+      category: "formatter",
+      title: "Comma Style",
+      description: "Place commas at the end of top-level SELECT items or aligned at the start of new lines.",
+      keywords: "formatter leading trailing comma",
+      render: () => (
+        <SegmentedOption<FormatterCommaStyle>
+          value={draft.formatterCommaStyle}
+          options={[
+            { value: "trailing", label: "Trailing (a,)" },
+            { value: "leading", label: "Leading (, a)" },
+          ]}
+          onChange={(v) => setField("formatterCommaStyle", v)}
+        />
+      ),
+    },
+    {
+      id: "fmt-logical",
+      category: "formatter",
+      title: "Break AND / OR onto New Lines",
+      description:
+        "Put top-level AND / OR conditions on separate indented lines while keeping BETWEEN ... AND inline.",
+      keywords: "formatter break logical and or newline",
+      render: () => (
+        <ToggleSwitch
+          checked={draft.formatterBreakLogicalOperators}
+          onChange={(v) => setField("formatterBreakLogicalOperators", v)}
+          label="Break AND / OR onto New Lines"
+        />
+      ),
+    },
+
+    // Query Execution
+    {
+      id: "exec-limit",
+      category: "execution",
+      title: "Default Row Limit (Auto LIMIT)",
+      description:
+        "Automatically appends LIMIT N to queries that don't specify a top-level limit.",
+      keywords: "limit rows default 200 unlimited",
+      render: () => (
+        <div className="flex flex-col items-end gap-1.5">
+          <select
+            value={rowLimitPreset}
+            onChange={(e) => setRowLimitPreset(e.target.value)}
+            className="w-52 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+          >
+            {ROW_LIMIT_PRESETS.map((p) => (
+              <option key={p.value} value={p.value}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+          {rowLimitPreset === "custom" && (
+            <div className="flex items-center gap-1.5">
+              <input
+                type="number"
+                step={50}
+                min={1}
+                value={customRowLimit}
+                onChange={(e) => setCustomRowLimit(e.target.value)}
+                className="w-28 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 font-mono-code text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+              />
+              <span className="text-[11px] text-zinc-400">rows</span>
+            </div>
+          )}
+        </div>
+      ),
+    },
+    {
+      id: "exec-guard",
+      category: "execution",
+      title: "Default Bytes Billed Guard",
+      description:
+        "Default maximumBytesBilled safety limit across tabs unless overridden per tab.",
+      keywords: "guard maximumbytesbilled safety bytes scan",
+      render: () => (
+        <div className="flex flex-col items-end gap-1.5">
+          <select
+            value={guardPreset}
+            onChange={(e) => setGuardPreset(e.target.value)}
+            className="w-52 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+          >
+            {GUARD_PRESETS.map((p) => (
+              <option key={p.value} value={p.value}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+          {guardPreset === "custom" && (
+            <div className="flex items-center gap-1.5">
+              <input
+                type="number"
+                step={0.5}
+                min={0.1}
+                value={customGuardGib}
+                onChange={(e) => setCustomGuardGib(e.target.value)}
+                className="w-28 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 font-mono-code text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+              />
+              <span className="text-[11px] text-zinc-400">GiB</span>
+            </div>
+          )}
+        </div>
+      ),
+    },
+    {
+      id: "exec-pricing",
+      category: "execution",
+      title: "On-Demand Pricing ($ USD per TiB)",
+      description:
+        "Used to calculate estimated query cost (default $6.25/TiB for BigQuery on-demand).",
+      keywords: "cost pricing usd tib money billing",
+      render: () => (
+        <div className="flex items-center gap-1.5">
+          <span className="text-[11px] text-zinc-500">$</span>
+          <input
+            type="number"
+            step={0.25}
+            min={0}
+            value={costPerTibInput}
+            onChange={(e) => setCostPerTibInput(e.target.value)}
+            className="w-24 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-right font-mono-code text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+          />
+          <span className="text-[11px] text-zinc-500">/ TiB</span>
+        </div>
+      ),
+    },
+    {
+      id: "exec-auto-dry-run",
+      category: "execution",
+      title: "Automatic Live Dry Runs",
+      description:
+        "Automatically run BigQuery validation and byte estimation as you edit or switch tabs.",
+      keywords: "dry run automatic estimate diagnostics squiggles",
+      render: () => (
+        <ToggleSwitch
+          checked={draft.autoDryRun}
+          onChange={(v) => setField("autoDryRun", v)}
+          label="Automatic Live Dry Runs"
+        />
+      ),
+    },
+    {
+      id: "exec-debounce",
+      category: "execution",
+      title: "Dry-Run Debounce Delay",
+      description:
+        "How long to wait after your last keystroke before sending a dry-run request (200–3,000 ms).",
+      keywords: "debounce delay dry run ms timing",
+      render: () => (
+        <div className="flex items-center gap-1.5">
+          <input
+            type="number"
+            min={200}
+            max={3000}
+            step={100}
+            disabled={!draft.autoDryRun}
+            value={draft.dryRunDebounceMs}
+            onChange={(e) =>
+              setField(
+                "dryRunDebounceMs",
+                Number.parseInt(e.target.value, 10) || 600
+              )
+            }
+            className="w-24 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-right font-mono-code text-xs text-zinc-100 focus:border-sky-500 focus:outline-none disabled:opacity-50"
+          />
+          <span className="text-[11px] text-zinc-500">ms</span>
+        </div>
+      ),
+    },
+    {
+      id: "exec-confirm-guard",
+      category: "execution",
+      title: "Confirm Before Exceeding Cost Guard",
+      description:
+        "Prompt for confirmation before executing a query whose dry run exceeds your bytes billed guard.",
+      keywords: "confirm modal cost guard prompt",
+      render: () => (
+        <ToggleSwitch
+          checked={draft.confirmBeforeExceedingGuard}
+          onChange={(v) => setField("confirmBeforeExceedingGuard", v)}
+          label="Confirm Before Exceeding Cost Guard"
+        />
+      ),
+    },
+    {
+      id: "exec-max-results",
+      category: "execution",
+      title: "Max Open Result Tabs",
+      description:
+        "Maximum number of numbered Result tabs kept in memory before oldest tabs are evicted (5–50).",
+      keywords: "result tabs buffer memory limit history",
+      render: () => (
+        <div className="flex items-center gap-1.5">
+          <input
+            type="number"
+            min={5}
+            max={50}
+            step={1}
+            value={draft.maxResultTabs}
+            onChange={(e) =>
+              setField(
+                "maxResultTabs",
+                Number.parseInt(e.target.value, 10) || 20
+              )
+            }
+            className="w-20 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-right font-mono-code text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+          />
+          <span className="text-[11px] text-zinc-500">tabs</span>
+        </div>
+      ),
+    },
+
+    // Files & Workspace
+    {
+      id: "files-auto-save",
+      category: "files",
+      title: "Auto-Save File After Query Execution",
+      description:
+        "Automatically save dirty file-backed SQL tabs back to disk after running a query.",
+      keywords: "autosave save run execute file disk",
+      render: () => (
+        <ToggleSwitch
+          checked={draft.autoSaveOnRun}
+          onChange={(v) => setField("autoSaveOnRun", v)}
+          label="Auto-Save File After Query Execution"
+        />
+      ),
+    },
+    {
+      id: "files-format-save",
+      category: "files",
+      title: "Format SQL on Save",
+      description:
+        "Run the BigQuery SQL formatter whenever saving .sql or .bqsql files to disk.",
+      keywords: "format on save prettier sql file",
+      render: () => (
+        <ToggleSwitch
+          checked={draft.formatOnSave}
+          onChange={(v) => setField("formatOnSave", v)}
+          label="Format SQL on Save"
+        />
+      ),
+    },
+    {
+      id: "files-restore-folder",
+      category: "files",
+      title: "Restore Last Workspace Folder",
+      description:
+        "Automatically reopen your previously active local folder in the Files sidebar when BetterQuery launches.",
+      keywords: "restore startup folder workspace files",
+      render: () => (
+        <ToggleSwitch
+          checked={draft.restoreLastWorkspaceFolder}
+          onChange={(v) => setField("restoreLastWorkspaceFolder", v)}
+          label="Restore Last Workspace Folder"
+        />
+      ),
+    },
+    {
+      id: "files-confirm-close",
+      category: "files",
+      title: "Confirm Before Closing Unsaved Tabs",
+      description:
+        "Show an unsaved-changes prompt when closing a modified file-backed tab.",
+      keywords: "confirm close dirty unsaved prompt",
+      render: () => (
+        <ToggleSwitch
+          checked={draft.confirmCloseDirtyTab}
+          onChange={(v) => setField("confirmCloseDirtyTab", v)}
+          label="Confirm Before Closing Unsaved Tabs"
+        />
+      ),
+    },
+  ];
+
+  const normalizedSearch = searchQuery.trim().toLowerCase();
+  const isSearching = normalizedSearch.length > 0;
+
+  const visibleEntries = entries.filter((entry) => {
+    if (!isSearching) {
+      return entry.category === activeCategory;
+    }
+    const haystack = `${entry.title} ${entry.description} ${entry.keywords}`.toLowerCase();
+    return haystack.includes(normalizedSearch);
+  });
+
+  const showFormatterPreview =
+    (!isSearching && activeCategory === "formatter") ||
+    (isSearching && visibleEntries.some((e) => e.category === "formatter"));
+
+  const groupedSearchCategories = isSearching
+    ? CATEGORIES.map((cat) => ({
+        category: cat,
+        items: visibleEntries.filter((e) => e.category === cat.id),
+      })).filter((g) => g.items.length > 0)
+    : [];
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-950 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3.5">
-          <h2 className="text-sm font-semibold text-zinc-100">
-            Workspace Settings
-          </h2>
+      <div className="flex h-[620px] max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950 shadow-2xl">
+        {/* Header + Search */}
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-zinc-800 px-5 py-3">
+          <h2 className="text-sm font-semibold text-zinc-100">Settings</h2>
+
+          <div className="relative max-w-xs flex-1">
+            <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-zinc-500" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search settings..."
+              className="w-full rounded-md border border-zinc-800 bg-zinc-900 py-1.5 pr-7 pl-8 text-xs text-zinc-200 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery("")}
+                title="Clear search"
+                className="absolute top-1.5 right-1.5 rounded p-0.5 text-zinc-500 hover:text-zinc-200"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+
           <button
             type="button"
             onClick={onClose}
+            title="Close Settings"
             className="rounded p-1 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="max-h-[75vh] space-y-4 overflow-y-auto p-5 text-xs">
-          <div>
-            <label className="mb-1.5 block font-medium text-zinc-300">
-              Appearance Theme
-            </label>
-            <div className="grid grid-cols-3 gap-2">
-              {(
-                [
-                  { id: "dark", label: "Dark" },
-                  { id: "light", label: "Light" },
-                  { id: "system", label: "System" },
-                ] as const
-              ).map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setTheme(opt.id)}
-                  className={`rounded-md border px-3 py-2 font-medium transition ${
-                    theme === opt.id
-                      ? "border-sky-500 bg-sky-500/15 text-sky-400"
-                      : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700"
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
+        {/* Two-Pane Body */}
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          {/* Category Sidebar */}
+          <nav className="w-48 shrink-0 overflow-y-auto border-r border-zinc-800 bg-zinc-900/30 p-2">
+            <div className="space-y-0.5">
+              {CATEGORIES.map((cat) => {
+                const selected = !isSearching && activeCategory === cat.id;
+                const matchCount = isSearching
+                  ? visibleEntries.filter((e) => e.category === cat.id).length
+                  : 0;
+                return (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery("");
+                      setActiveCategory(cat.id);
+                    }}
+                    className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-2 text-left text-xs transition ${
+                      selected
+                        ? "bg-zinc-800 font-medium text-zinc-100"
+                        : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 truncate">
+                      {cat.icon}
+                      <span className="truncate">{cat.label}</span>
+                    </span>
+                    {isSearching && matchCount > 0 && (
+                      <span className="rounded bg-zinc-800 px-1.5 py-0.2 text-[10px] text-zinc-300">
+                        {matchCount}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
-          </div>
+          </nav>
 
-          <div>
-            <label className="mb-1.5 block font-medium text-zinc-300">
-              Default Row Limit (Auto LIMIT)
-            </label>
-            <select
-              value={rowLimitPreset}
-              onChange={(e) => setRowLimitPreset(e.target.value)}
-              className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
-            >
-              {ROW_LIMIT_PRESETS.map((p) => (
-                <option key={p.value} value={p.value}>
-                  {p.label}
-                </option>
-              ))}
-            </select>
-
-            {rowLimitPreset === "custom" && (
-              <div className="mt-2 flex items-center gap-2">
-                <input
-                  type="number"
-                  step="50"
-                  min="1"
-                  value={customRowLimit}
-                  onChange={(e) => setCustomRowLimit(e.target.value)}
-                  className="w-32 rounded-md border border-zinc-800 bg-zinc-900 px-3 py-1.5 font-mono-code text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
-                />
-                <span className="text-zinc-400">rows</span>
+          {/* Settings Content */}
+          <div className="min-w-0 flex-1 overflow-y-auto px-6 py-4">
+            {isSearching ? (
+              groupedSearchCategories.length === 0 ? (
+                <div className="flex h-full items-center justify-center text-xs text-zinc-500">
+                  No settings match &quot;{searchQuery}&quot;.
+                </div>
+              ) : (
+                <div className="space-y-6">
+                  {groupedSearchCategories.map(({ category, items }) => (
+                    <div key={category.id}>
+                      <div className="mb-1 flex items-center gap-1.5 border-b border-zinc-800 pb-1.5 text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
+                        {category.icon}
+                        <span>{category.label}</span>
+                      </div>
+                      {items.map((item) => (
+                        <SettingRow
+                          key={item.id}
+                          title={item.title}
+                          description={item.description}
+                        >
+                          {item.render()}
+                        </SettingRow>
+                      ))}
+                    </div>
+                  ))}
+                </div>
+              )
+            ) : (
+              <div>
+                <div className="mb-2 flex items-center gap-2 border-b border-zinc-800 pb-2 text-xs font-semibold text-zinc-200">
+                  {CATEGORIES.find((c) => c.id === activeCategory)?.icon}
+                  <span>
+                    {CATEGORIES.find((c) => c.id === activeCategory)?.label}
+                  </span>
+                </div>
+                {visibleEntries.map((item) => (
+                  <SettingRow
+                    key={item.id}
+                    title={item.title}
+                    description={item.description}
+                  >
+                    {item.render()}
+                  </SettingRow>
+                ))}
               </div>
             )}
 
-            <p className="mt-1 text-[11px] text-zinc-500">
-              Automatically appends <code className="font-mono-code">LIMIT N</code>{" "}
-              to queries that don&apos;t specify a top-level limit.
-            </p>
-          </div>
-
-          <div>
-            <label className="mb-1.5 block font-medium text-zinc-300">
-              On-Demand Pricing ($ USD per TiB)
-            </label>
-            <input
-              type="number"
-              step="0.25"
-              min="0"
-              value={costPerTib}
-              onChange={(e) => setCostPerTib(e.target.value)}
-              className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-3 py-2 font-mono-code text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
-            />
-            <p className="mt-1 text-[11px] text-zinc-500">
-              Default is $6.25/TiB (standard Google BigQuery on-demand rate).
-            </p>
-          </div>
-
-          <div>
-            <label className="mb-1.5 block font-medium text-zinc-300">
-              Default Safety Guard (maximumBytesBilled)
-            </label>
-            <select
-              value={guardPreset}
-              onChange={(e) => setGuardPreset(e.target.value)}
-              className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
-            >
-              {GUARD_PRESETS.map((p) => (
-                <option key={p.value} value={p.value}>
-                  {p.label}
-                </option>
-              ))}
-            </select>
-
-            {guardPreset === "custom" && (
-              <div className="mt-2 flex items-center gap-2">
-                <input
-                  type="number"
-                  step="0.5"
-                  min="0.1"
-                  value={customGuardGib}
-                  onChange={(e) => setCustomGuardGib(e.target.value)}
-                  className="w-32 rounded-md border border-zinc-800 bg-zinc-900 px-3 py-1.5 font-mono-code text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
-                />
-                <span className="text-zinc-400">GiB</span>
+            {showFormatterPreview && (
+              <div className="mt-4 rounded-lg border border-zinc-800 bg-zinc-900/50 p-3">
+                <div className="mb-1.5 text-[11px] font-medium text-zinc-400">
+                  Live Formatter Preview
+                </div>
+                <pre className="max-h-44 overflow-auto whitespace-pre-wrap font-mono-code text-[11px] leading-relaxed text-zinc-200">
+                  {formatterPreview}
+                </pre>
               </div>
             )}
-
-            <p className="mt-1 text-[11px] text-zinc-500">
-              Prevents accidental expensive scans across tabs unless overridden
-              per tab.
-            </p>
           </div>
         </div>
 
-        <div className="flex justify-end gap-2 border-t border-zinc-800 px-5 py-3">
+        {/* Footer */}
+        <div className="flex shrink-0 items-center justify-between border-t border-zinc-800 px-5 py-3">
           <button
             type="button"
-            onClick={onClose}
-            className="rounded-md px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+            onClick={handleResetDefaults}
+            className="flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-400 transition hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-200"
           >
-            Cancel
+            <RotateCcw className="h-3.5 w-3.5" />
+            <span>Reset to Defaults</span>
           </button>
-          <button
-            type="button"
-            onClick={() => void handleSave()}
-            disabled={saving}
-            className="rounded-md bg-sky-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
-          >
-            {saving ? "Saving..." : "Save"}
-          </button>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-md px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSave()}
+              disabled={saving}
+              className="rounded-md bg-sky-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+            >
+              {saving ? "Saving..." : "Save Settings"}
+            </button>
+          </div>
         </div>
       </div>
     </div>

@@ -13,14 +13,20 @@ import {
   ShieldCheck,
   Sparkles,
   Square,
+  Star,
 } from "lucide-react";
 import { useMemo } from "react";
+import { openSaveQueryFavouriteModal } from "../explorer/SaveQueryFavouriteModal";
 import {
   getStatementAtOffset,
   splitBigQueryStatements,
 } from "../../lib/bq-statement-splitter";
 import { formatBytes, formatCostUsd } from "../../lib/format";
 import { relativePathFrom } from "../../lib/path-utils";
+import {
+  buildGuardSelectorState,
+  buildRowLimitSelectorState,
+} from "../../lib/toolbar-options";
 import { useFilesStore } from "../../store/useFilesStore";
 import { useSettingsStore } from "../../store/useSettingsStore";
 import {
@@ -38,31 +44,6 @@ const LOCATIONS = [
   "europe-west1",
   "europe-west2",
   "asia-northeast1",
-];
-
-const MIB = 1024 ** 2;
-const GIB = 1024 ** 3;
-
-const TAB_GUARD_OPTIONS: { label: string; value: string }[] = [
-  { label: "Inherit default", value: "default" },
-  { label: "Unlimited", value: "-1" },
-  { label: "100 MiB", value: String(100 * MIB) },
-  { label: "1 GiB", value: String(1 * GIB) },
-  { label: "10 GiB", value: String(10 * GIB) },
-  { label: "50 GiB", value: String(50 * GIB) },
-  { label: "100 GiB", value: String(100 * GIB) },
-];
-
-const TAB_ROW_LIMIT_OPTIONS: { label: string; value: string }[] = [
-  { label: "Inherit default", value: "default" },
-  { label: "Unlimited", value: "-1" },
-  { label: "100", value: "100" },
-  { label: "200", value: "200" },
-  { label: "500", value: "500" },
-  { label: "1,000", value: "1000" },
-  { label: "5,000", value: "5000" },
-  { label: "10,000", value: "10000" },
-  { label: "50,000", value: "50000" },
 ];
 
 export function EditorToolbar() {
@@ -106,19 +87,15 @@ export function EditorToolbar() {
       ? `Run statement under cursor (lines ${stmtInfo.active.startLine}-${stmtInfo.active.endLine}) · Ctrl+Enter`
       : "Run query (Ctrl+Enter)";
 
-  const guardSelectValue =
-    tab.maxBytesBilled === null
-      ? "default"
-      : tab.maxBytesBilled < 0
-        ? "-1"
-        : String(tab.maxBytesBilled);
+  const guardSelector = buildGuardSelectorState(
+    tab.maxBytesBilled,
+    settings.defaultMaxBytesBilled
+  );
 
-  const rowLimitSelectValue =
-    tab.rowLimit === null
-      ? "default"
-      : tab.rowLimit < 0
-        ? "-1"
-        : String(tab.rowLimit);
+  const rowLimitSelector = buildRowLimitSelectorState(
+    tab.rowLimit,
+    settings.defaultRowLimit
+  );
 
   const effectiveLimit = resolveEffectiveMaxBytesBilled(
     tab.maxBytesBilled,
@@ -156,7 +133,7 @@ export function EditorToolbar() {
             onClick={() => void executeQuery(tab.id, "current")}
             disabled={tab.running}
             title={runTooltip}
-            className="flex items-center gap-1.5 rounded-md bg-sky-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50"
+            className="flex h-7 items-center gap-1.5 rounded-md bg-sky-600 px-3 text-xs font-medium text-white shadow-xs transition hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {tab.running ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -164,9 +141,6 @@ export function EditorToolbar() {
               <Play className="h-3.5 w-3.5 fill-current" />
             )}
             <span>{runLabel}</span>
-            <kbd className="ml-1 hidden rounded bg-sky-700/70 px-1 py-0.5 text-[10px] font-normal text-sky-100 sm:inline">
-              Ctrl+Enter
-            </kbd>
           </button>
 
           {stmtInfo.count > 1 && !hasSelection && !tab.running && (
@@ -174,7 +148,7 @@ export function EditorToolbar() {
               type="button"
               onClick={() => void executeQuery(tab.id, "all")}
               title="Run entire script (Ctrl+Shift+Enter)"
-              className="flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 transition hover:border-zinc-600 hover:bg-zinc-800"
+              className="flex h-7 items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 text-xs text-zinc-300 transition hover:border-zinc-600 hover:bg-zinc-800"
             >
               <span>Run All ({stmtInfo.count})</span>
             </button>
@@ -185,22 +159,12 @@ export function EditorToolbar() {
               type="button"
               onClick={() => void cancelQuery(tab.id)}
               disabled={tab.cancelling}
-              className="flex items-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/25 disabled:opacity-50"
+              className="flex h-7 items-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/25 disabled:opacity-50"
             >
               <Square className="h-3 w-3 fill-current" />
               <span>{tab.cancelling ? "Cancelling..." : "Cancel"}</span>
             </button>
           )}
-
-          <button
-            type="button"
-            onClick={() => void triggerDryRun(tab.id)}
-            title="Run dry-run validation now (Ctrl+Shift+D)"
-            className="flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 transition hover:border-zinc-600 hover:bg-zinc-800"
-          >
-            <Sparkles className="h-3.5 w-3.5 text-amber-400" />
-            <span>Dry Run</span>
-          </button>
 
           <div className="h-4 w-px bg-zinc-800" />
 
@@ -213,25 +177,44 @@ export function EditorToolbar() {
                 ? `Save to ${tab.filePath} (Ctrl+S)`
                 : "Save script to file (Ctrl+S)"
             }
-            className={`flex items-center gap-1 rounded-md border px-2 py-1.5 text-xs transition ${
+            className={`flex h-7 items-center gap-1 rounded-md border px-2 text-xs transition ${
               dirty || !tab.filePath
                 ? "border-sky-500/40 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20"
-                : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700 hover:bg-zinc-800"
+                : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-200"
             }`}
           >
             <Save className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">
-              {dirty ? "Save*" : tab.filePath ? "Saved" : "Save"}
-            </span>
+            {(dirty || !tab.filePath) && (
+              <span className="hidden sm:inline">{dirty ? "Save*" : "Save"}</span>
+            )}
           </button>
 
           <button
             type="button"
             onClick={() => void handleSaveAs()}
             title="Save As... (Ctrl+Shift+S)"
-            className="rounded-md border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-400 transition hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-200"
+            className="flex h-7 w-7 items-center justify-center rounded-md border border-zinc-800 bg-zinc-900 text-zinc-400 transition hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-200"
           >
             <SaveAll className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
+            disabled={!tab.sql.trim()}
+            onClick={() =>
+              openSaveQueryFavouriteModal(
+                hasSelection ? tab.selectionSql : tab.sql,
+                tab.title
+              )
+            }
+            title={
+              hasSelection
+                ? "Save selected SQL to Favourites"
+                : "Save query to Favourites"
+            }
+            className="flex h-7 w-7 items-center justify-center rounded-md border border-zinc-800 bg-zinc-900 text-zinc-400 transition hover:border-amber-500/40 hover:bg-zinc-800 hover:text-amber-300 disabled:opacity-40"
+          >
+            <Star className="h-3.5 w-3.5" />
           </button>
 
           {tab.filePath && (
@@ -239,7 +222,7 @@ export function EditorToolbar() {
               type="button"
               onClick={() => void reloadTabFromDisk(tab.id)}
               title="Reload file content from disk"
-              className="rounded-md border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-400 transition hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-200"
+              className="flex h-7 w-7 items-center justify-center rounded-md border border-zinc-800 bg-zinc-900 text-zinc-400 transition hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-200"
             >
               <RefreshCw className="h-3.5 w-3.5" />
             </button>
@@ -257,7 +240,7 @@ export function EditorToolbar() {
                 ? "Session is active; use End Session in the tab bar to terminate it"
                 : "Toggle BigQuery Session Mode for this tab (persists temp tables across runs)"
             }
-            className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs transition ${
+            className={`flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs transition ${
               tab.sessionId
                 ? "border-violet-500/50 bg-violet-500/15 text-violet-200"
                 : tab.sessionEnabled
@@ -282,9 +265,8 @@ export function EditorToolbar() {
                 ? "Location is locked for the duration of this BigQuery session"
                 : "Processing location for this tab"
             }
-            className="flex items-center gap-1.5 text-xs text-zinc-400"
+            className="flex items-center text-xs text-zinc-400"
           >
-            <span className="hidden xl:inline">Location:</span>
             <div className="relative flex items-center">
               <select
                 value={tab.location}
@@ -293,7 +275,7 @@ export function EditorToolbar() {
                   setTabLocation(tab.id, e.target.value);
                   void triggerDryRun(tab.id);
                 }}
-                className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+                className="h-7 rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {LOCATIONS.map((loc) => (
                   <option key={loc} value={loc}>
@@ -318,7 +300,7 @@ export function EditorToolbar() {
               }`}
             />
             <select
-              value={guardSelectValue}
+              value={guardSelector.selectedValue}
               onChange={(e) => {
                 const v = e.target.value;
                 if (v === "default") {
@@ -327,17 +309,11 @@ export function EditorToolbar() {
                   setTabMaxBytesBilled(tab.id, Number.parseInt(v, 10));
                 }
               }}
-              className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
+              className="h-7 rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
             >
-              {TAB_GUARD_OPTIONS.map((opt) => (
+              {guardSelector.options.map((opt) => (
                 <option key={opt.value} value={opt.value}>
-                  {opt.value === "default"
-                    ? `Guard: ${
-                        settings.defaultMaxBytesBilled
-                          ? formatBytes(settings.defaultMaxBytesBilled)
-                          : "Off"
-                      }`
-                    : `Guard: ${opt.label}`}
+                  {opt.label}
                 </option>
               ))}
             </select>
@@ -346,10 +322,10 @@ export function EditorToolbar() {
           {/* Default Row Limit Selector */}
           <label
             title="Default row limit appended to queries without an explicit LIMIT"
-            className="flex items-center gap-1 text-xs text-zinc-400"
+            className="flex items-center text-xs text-zinc-400"
           >
             <select
-              value={rowLimitSelectValue}
+              value={rowLimitSelector.selectedValue}
               onChange={(e) => {
                 const v = e.target.value;
                 if (v === "default") {
@@ -358,43 +334,40 @@ export function EditorToolbar() {
                   setTabRowLimit(tab.id, Number.parseInt(v, 10));
                 }
               }}
-              className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
+              className="h-7 rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
             >
-              {TAB_ROW_LIMIT_OPTIONS.map((opt) => (
+              {rowLimitSelector.options.map((opt) => (
                 <option key={opt.value} value={opt.value}>
-                  {opt.value === "default"
-                    ? `Limit: ${
-                        settings.defaultRowLimit && settings.defaultRowLimit > 0
-                          ? settings.defaultRowLimit.toLocaleString()
-                          : "Off"
-                      }`
-                    : `Limit: ${opt.label}`}
+                  {opt.label}
                 </option>
               ))}
             </select>
           </label>
         </div>
 
-        {/* Live Dry Run Cost & Diagnostic Badge */}
+        {/* Clickable Live Dry Run Cost & Diagnostic Badge */}
         <div className="flex items-center gap-2 text-xs">
-          {tab.dryRunStatus === "validating" && (
-            <span className="flex items-center gap-1.5 rounded-full border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-400">
+          {tab.dryRunStatus === "validating" ? (
+            <span className="flex h-7 items-center gap-1.5 rounded-full border border-zinc-700 bg-zinc-900 px-2.5 text-zinc-400">
               <Loader2 className="h-3 w-3 animate-spin" />
               Estimating...
             </span>
-          )}
-
-          {tab.dryRunStatus === "valid" && tab.dryRun && (
-            <span
-              title={
+          ) : tab.dryRunStatus === "valid" && tab.dryRun ? (
+            <button
+              type="button"
+              onClick={() => void triggerDryRun(tab.id)}
+              title={[
+                "Dry run estimate · Click or press Ctrl+Shift+D to refresh",
                 tab.dryRun.referencedTables.length > 0
                   ? `Tables: ${tab.dryRun.referencedTables.join(", ")}`
-                  : "Valid BigQuery Standard SQL"
-              }
-              className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 ${
+                  : null,
+              ]
+                .filter(Boolean)
+                .join("\n")}
+              className={`flex h-7 items-center gap-1.5 rounded-full border px-2.5 transition ${
                 exceedsGuard
-                  ? "border-amber-500/45 bg-amber-500/15 text-amber-300"
-                  : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                  ? "border-amber-500/45 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
+                  : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20"
               }`}
             >
               {exceedsGuard ? (
@@ -404,24 +377,24 @@ export function EditorToolbar() {
               )}
               <span>
                 {exceedsGuard
-                  ? `Exceeds ${formatBytes(effectiveLimit)} guard · `
-                  : "Will process "}
+                  ? `Exceeds ${formatBytes(effectiveLimit)} · `
+                  : ""}
                 <strong className="font-semibold">
                   {formatBytes(tab.dryRun.totalBytesProcessed)}
                 </strong>{" "}
-                ({formatCostUsd(tab.dryRun.estimatedCostUsd)})
+                · {formatCostUsd(tab.dryRun.estimatedCostUsd)}
               </span>
-            </span>
-          )}
-
-          {tab.dryRunStatus === "error" && (
-            <span
-              title={
+            </button>
+          ) : tab.dryRunStatus === "error" ? (
+            <button
+              type="button"
+              onClick={() => void triggerDryRun(tab.id)}
+              title={`${
                 tab.dryRunError ??
                 tab.dryRun?.diagnostics.map((d) => d.message).join("\n") ??
                 "Dry run failed"
-              }
-              className="flex max-w-md items-center gap-1.5 truncate rounded-full border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-rose-300"
+              }\n\nClick or press Ctrl+Shift+D to re-validate`}
+              className="flex h-7 max-w-md items-center gap-1.5 truncate rounded-full border border-rose-500/30 bg-rose-500/10 px-2.5 text-rose-300 transition hover:bg-rose-500/20"
             >
               <AlertCircle className="h-3.5 w-3.5 shrink-0" />
               <span className="truncate">
@@ -429,7 +402,17 @@ export function EditorToolbar() {
                   tab.dryRun?.diagnostics[0]?.message ??
                   "Syntax / validation error"}
               </span>
-            </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void triggerDryRun(tab.id)}
+              title="Run dry-run estimate & validation (Ctrl+Shift+D)"
+              className="flex h-7 items-center gap-1.5 rounded-full border border-zinc-800 bg-zinc-900 px-2.5 text-zinc-400 transition hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-200"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-amber-400" />
+              <span>Dry Run</span>
+            </button>
           )}
         </div>
       </div>

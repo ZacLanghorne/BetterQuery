@@ -1,15 +1,32 @@
-import { Clock, FilePlus2, RefreshCw, Search } from "lucide-react";
+import {
+  Clock,
+  Copy,
+  FilePlus2,
+  RefreshCw,
+  Search,
+  Star,
+  TerminalSquare,
+} from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { formatBytes, formatCostUsd, formatDurationMs } from "../../lib/format";
+import { openSaveQueryFavouriteModal } from "../explorer/SaveQueryFavouriteModal";
 import { tauriApi } from "../../lib/tauri-api";
+import { useToastStore } from "../../store/useToastStore";
 import { useWorkspaceStore } from "../../store/useWorkspaceStore";
 import type { QueryHistoryEntry } from "../../types/ipc";
+import {
+  ContextMenu,
+  type ContextMenuItem,
+  type ContextMenuState,
+} from "../ui/ContextMenu";
 
 export function QueryHistoryTab() {
   const { createTab } = useWorkspaceStore();
+  const { showToast } = useToastStore();
   const [entries, setEntries] = useState<QueryHistoryEntry[]>([]);
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(false);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
   const loadHistory = useCallback(async (q: string) => {
     setLoading(true);
@@ -24,6 +41,70 @@ export function QueryHistoryTab() {
   useEffect(() => {
     void loadHistory(search);
   }, [loadHistory, search]);
+
+  const openHistoryContextMenu = (
+    e: React.MouseEvent,
+    item: QueryHistoryEntry
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const items: ContextMenuItem[] = [
+      {
+        kind: "action",
+        id: "hist-open",
+        label: "Open in New Tab",
+        icon: <FilePlus2 className="h-3.5 w-3.5 text-sky-400" />,
+        onSelect: () => createTab(item.sqlText).then(() => undefined),
+      },
+      {
+        kind: "action",
+        id: "hist-copy-sql",
+        label: "Copy Query",
+        icon: <Copy className="h-3.5 w-3.5 text-zinc-400" />,
+        onSelect: async () => {
+          await navigator.clipboard.writeText(item.sqlText);
+          showToast("Copied query", "success");
+        },
+      },
+      {
+        kind: "action",
+        id: "hist-insert-sql",
+        label: "Insert Query at Cursor",
+        icon: <TerminalSquare className="h-3.5 w-3.5 text-zinc-400" />,
+        onSelect: () => {
+          window.dispatchEvent(
+            new CustomEvent("betterquery:insert-sql", { detail: item.sqlText })
+          );
+        },
+      },
+      {
+        kind: "action",
+        id: "hist-save-fav",
+        label: "Save Query to Favourites...",
+        icon: <Star className="h-3.5 w-3.5 text-amber-400" />,
+        onSelect: () => openSaveQueryFavouriteModal(item.sqlText),
+      },
+    ];
+
+    if (item.jobId) {
+      const jobId = item.jobId;
+      items.push(
+        { kind: "separator", id: "sep-hist-job" },
+        {
+          kind: "action",
+          id: "hist-copy-job",
+          label: "Copy Job ID",
+          icon: <Copy className="h-3.5 w-3.5 text-zinc-400" />,
+          onSelect: async () => {
+            await navigator.clipboard.writeText(jobId);
+            showToast("Copied Job ID", "success");
+          },
+        }
+      );
+    }
+
+    setContextMenu({ x: e.clientX, y: e.clientY, items });
+  };
 
   return (
     <div className="flex h-full flex-col">
@@ -57,6 +138,7 @@ export function QueryHistoryTab() {
           entries.map((item) => (
             <div
               key={item.id}
+              onContextMenu={(e) => openHistoryContextMenu(e, item)}
               className="flex items-start justify-between gap-4 px-3 py-2.5 text-xs hover:bg-zinc-900/40"
             >
               <div className="min-w-0 flex-1 space-y-1">
@@ -116,6 +198,8 @@ export function QueryHistoryTab() {
           ))
         )}
       </div>
+
+      <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
     </div>
   );
 }

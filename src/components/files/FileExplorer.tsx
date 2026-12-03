@@ -18,7 +18,14 @@ import {
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import {
+  clearActiveDragPayload,
+  getActiveDragPayload,
+  readBetterQueryDrag,
+  startBetterQueryDrag,
+} from "../../lib/drag-payload";
+import {
   fileBasename,
+  isPathInsideDir,
   normalizeWindowsPath,
   parentDirPath,
   pathsEqual,
@@ -27,8 +34,14 @@ import {
 import { normalizeIpcError } from "../../lib/tauri-api";
 import { useFilesStore } from "../../store/useFilesStore";
 import { useSettingsStore } from "../../store/useSettingsStore";
+import { useToastStore } from "../../store/useToastStore";
 import { isTabDirty, useWorkspaceStore } from "../../store/useWorkspaceStore";
 import type { FsEntry } from "../../types/ipc";
+import {
+  ContextMenu,
+  type ContextMenuItem,
+  type ContextMenuState,
+} from "../ui/ContextMenu";
 
 type InlineDraft =
   | {
@@ -41,12 +54,6 @@ type InlineDraft =
       entry: FsEntry;
       depth: number;
     };
-
-interface ContextMenuState {
-  x: number;
-  y: number;
-  entry: FsEntry;
-}
 
 export function FileExplorer() {
   const {
@@ -71,18 +78,26 @@ export function FileExplorer() {
     createNewFile,
     createNewFolder,
     renameEntry,
+    moveEntry,
     deleteEntry,
     revealInExplorer,
   } = useFilesStore();
 
   const { settings } = useSettingsStore();
   const { tabs, activeTabId, openFileInTab } = useWorkspaceStore();
+  const { showToast } = useToastStore();
 
   const [inlineDraft, setInlineDraft] = useState<InlineDraft | null>(null);
   const [draftName, setDraftName] = useState("");
   const [draftError, setDraftError] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [pendingDelete, setPendingDelete] = useState<FsEntry | null>(null);
+  const [draggedEntry, setDraggedEntry] = useState<{
+    path: string;
+    name: string;
+    isDir: boolean;
+  } | null>(null);
+  const [dragOverDir, setDragOverDir] = useState<string | null>(null);
 
   const activeTab = tabs.find((t) => t.id === activeTabId);
 
@@ -165,6 +180,50 @@ export function FileExplorer() {
       await deleteEntry(target);
     } catch (err) {
       setDraftError(normalizeIpcError(err).message);
+    }
+  };
+
+  const getActiveDraggedEntry = () => {
+    const payload = getActiveDragPayload();
+    if (payload?.type === "workspace-entry") return payload;
+    return draggedEntry;
+  };
+
+  const canDropIntoDir = (
+    dragged: { path: string; isDir: boolean } | null,
+    targetDir: string
+  ): boolean => {
+    if (!dragged) return false;
+    if (pathsEqual(parentDirPath(dragged.path), targetDir)) return false;
+    if (dragged.isDir && isPathInsideDir(targetDir, dragged.path)) return false;
+    return true;
+  };
+
+  const handleDropIntoDir = async (
+    e: React.DragEvent,
+    targetDir: string
+  ) => {
+    const payload = readBetterQueryDrag(e.dataTransfer);
+    const source =
+      payload?.type === "workspace-entry" ? payload : draggedEntry;
+    setDraggedEntry(null);
+    setDragOverDir(null);
+    clearActiveDragPayload();
+    if (!source || !canDropIntoDir(source, targetDir)) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+
+    try {
+      await moveEntry(source.path, source.isDir, targetDir);
+      showToast(
+        `Moved "${source.name}" to ${fileBasename(targetDir)}`,
+        "success"
+      );
+    } catch (err) {
+      const msg = normalizeIpcError(err).message;
+      setDraftError(msg);
+      showToast(msg, "error", 4000);
     }
   };
 
@@ -296,10 +355,57 @@ export function FileExplorer() {
             !entry.isDir && pathsEqual(activeTab?.filePath, entry.path);
           const isDirty =
             !entry.isDir && dirtyPaths.has(norm.toLowerCase());
+          const isDropTarget =
+            entry.isDir && dragOverDir !== null && pathsEqual(dragOverDir, norm);
+
+          const onFolderDragEnterOrOver = (e: React.DragEvent) => {
+            if (!entry.isDir) return;
+            const current = getActiveDraggedEntry();
+            if (!canDropIntoDir(current, norm)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            e.dataTransfer.dropEffect = "move";
+            if (!pathsEqual(dragOverDir, norm)) {
+              setDragOverDir(norm);
+            }
+          };
 
           return (
             <div key={entry.path}>
               <div
+                draggable={!isRenaming}
+                onDragStart={(e) => {
+                  e.stopPropagation();
+                  startBetterQueryDrag(e.dataTransfer, {
+                    type: "workspace-entry",
+                    path: entry.path,
+                    name: entry.name,
+                    isDir: entry.isDir,
+                  });
+                  setDraggedEntry({
+                    path: entry.path,
+                    name: entry.name,
+                    isDir: entry.isDir,
+                  });
+                }}
+                onDragEnd={() => {
+                  setDraggedEntry(null);
+                  setDragOverDir(null);
+                  clearActiveDragPayload();
+                }}
+                onDragEnter={onFolderDragEnterOrOver}
+                onDragOver={onFolderDragEnterOrOver}
+                onDragLeave={(e) => {
+                  if (!entry.isDir) return;
+                  if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+                  if (pathsEqual(dragOverDir, norm)) {
+                    setDragOverDir(null);
+                  }
+                }}
+                onDrop={(e) => {
+                  if (!entry.isDir) return;
+                  void handleDropIntoDir(e, norm);
+                }}
                 style={{ paddingLeft: depth * 14 + 8 }}
                 onClick={() => {
                   setSelected(entry.path, entry.isDir);
@@ -311,8 +417,9 @@ export function FileExplorer() {
                 }}
                 onContextMenu={(e) => {
                   e.preventDefault();
+                  e.stopPropagation();
                   setSelected(entry.path, entry.isDir);
-                  setContextMenu({ x: e.clientX, y: e.clientY, entry });
+                  openEntryContextMenu(e, entry, depth);
                 }}
                 onKeyDown={(e) => {
                   if (e.key === "F2") {
@@ -322,11 +429,13 @@ export function FileExplorer() {
                 }}
                 tabIndex={0}
                 className={`group flex cursor-pointer items-center justify-between gap-1 py-1 pr-2 text-xs outline-none ${
-                  isActiveFile
-                    ? "bg-sky-500/15 text-sky-100"
-                    : isSelected
-                      ? "bg-zinc-900 text-zinc-100"
-                      : "text-zinc-300 hover:bg-zinc-900/70"
+                  isDropTarget
+                    ? "rounded bg-sky-500/20 text-sky-100 ring-1 ring-inset ring-sky-400"
+                    : isActiveFile
+                      ? "bg-sky-500/15 text-sky-100"
+                      : isSelected
+                        ? "bg-zinc-900 text-zinc-100"
+                        : "text-zinc-300 hover:bg-zinc-900/70"
                 }`}
               >
                 <div className="flex min-w-0 flex-1 items-center gap-1.5">
@@ -436,11 +545,107 @@ export function FileExplorer() {
     );
   };
 
+  const openEntryContextMenu = (
+    e: React.MouseEvent,
+    entry: FsEntry,
+    depth = 0
+  ) => {
+    const items: ContextMenuItem[] = [
+      { kind: "header", id: "hdr-fs", label: entry.name },
+    ];
+
+    if (entry.isDir) {
+      items.push(
+        {
+          kind: "action",
+          id: "fs-new-sql",
+          label: "New SQL Script",
+          icon: <FileCode2 className="h-3.5 w-3.5 text-sky-400" />,
+          onSelect: () => startCreate("new_sql", entry.path, depth + 1),
+        },
+        {
+          kind: "action",
+          id: "fs-new-file",
+          label: "New File",
+          icon: <FilePlus className="h-3.5 w-3.5 text-zinc-400" />,
+          onSelect: () => startCreate("new_file", entry.path, depth + 1),
+        },
+        {
+          kind: "action",
+          id: "fs-new-folder",
+          label: "New Folder",
+          icon: <FolderPlus className="h-3.5 w-3.5 text-amber-400" />,
+          onSelect: () => startCreate("new_folder", entry.path, depth + 1),
+        },
+        { kind: "separator", id: "sep-fs-create" }
+      );
+    } else {
+      items.push(
+        {
+          kind: "action",
+          id: "fs-open",
+          label: "Open in Editor",
+          icon: <FileIcon entry={entry} />,
+          onSelect: () => openFileInTab(entry.path),
+        },
+        { kind: "separator", id: "sep-fs-open" }
+      );
+    }
+
+    items.push(
+      {
+        kind: "action",
+        id: "fs-rename",
+        label: "Rename",
+        icon: <Pencil className="h-3.5 w-3.5 text-zinc-400" />,
+        shortcut: "F2",
+        onSelect: () => startRename(entry, depth),
+      },
+      {
+        kind: "action",
+        id: "fs-copy-full",
+        label: "Copy Full Path",
+        icon: <Copy className="h-3.5 w-3.5 text-zinc-400" />,
+        onSelect: async () => {
+          await navigator.clipboard.writeText(entry.path);
+          showToast("Copied full path", "success");
+        },
+      },
+      {
+        kind: "action",
+        id: "fs-copy-rel",
+        label: "Copy Relative Path",
+        icon: <Copy className="h-3.5 w-3.5 text-zinc-400" />,
+        onSelect: async () => {
+          await navigator.clipboard.writeText(
+            relativePathFrom(entry.path, rootPath)
+          );
+          showToast("Copied relative path", "success");
+        },
+      },
+      {
+        kind: "action",
+        id: "fs-reveal",
+        label: "Reveal in File Explorer",
+        icon: <ExternalLink className="h-3.5 w-3.5 text-zinc-400" />,
+        onSelect: () => revealInExplorer(entry.path),
+      },
+      { kind: "separator", id: "sep-fs-del" },
+      {
+        kind: "action",
+        id: "fs-delete",
+        label: "Delete",
+        danger: true,
+        icon: <Trash2 className="h-3.5 w-3.5" />,
+        onSelect: () => setPendingDelete(entry),
+      }
+    );
+
+    setContextMenu({ x: e.clientX, y: e.clientY, items });
+  };
+
   return (
-    <div
-      onClick={() => setContextMenu(null)}
-      className="relative flex h-full flex-col bg-zinc-950"
-    >
+    <div className="relative flex h-full flex-col bg-zinc-950">
       {/* Folder Toolbar */}
       <div className="flex h-9 shrink-0 items-center justify-between gap-1 border-b border-zinc-800 px-2.5">
         <span
@@ -553,7 +758,38 @@ export function FileExplorer() {
       )}
 
       {/* File Tree or Filtered Results */}
-      <div className="min-h-0 flex-1 overflow-auto py-1">
+      <div
+        onDragEnter={(e) => {
+          const current = getActiveDraggedEntry();
+          if (!canDropIntoDir(current, rootPath)) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "move";
+          if (!pathsEqual(dragOverDir, rootPath)) {
+            setDragOverDir(rootPath);
+          }
+        }}
+        onDragOver={(e) => {
+          const current = getActiveDraggedEntry();
+          if (!canDropIntoDir(current, rootPath)) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "move";
+          if (!pathsEqual(dragOverDir, rootPath)) {
+            setDragOverDir(rootPath);
+          }
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+          if (pathsEqual(dragOverDir, rootPath)) {
+            setDragOverDir(null);
+          }
+        }}
+        onDrop={(e) => void handleDropIntoDir(e, rootPath)}
+        className={`min-h-0 flex-1 overflow-auto py-1 ${
+          dragOverDir !== null && pathsEqual(dragOverDir, rootPath)
+            ? "bg-sky-500/10 ring-1 ring-inset ring-sky-500/30"
+            : ""
+        }`}
+      >
         {filterQuery.trim() ? (
           searchResults.length === 0 ? (
             <div className="px-3 py-6 text-center text-xs text-zinc-500">
@@ -561,10 +797,57 @@ export function FileExplorer() {
             </div>
           ) : (
             searchResults.map((item) => {
+              const norm = normalizeWindowsPath(item.path);
               const isActive = pathsEqual(activeTab?.filePath, item.path);
+              const isDropTarget =
+                item.isDir && dragOverDir !== null && pathsEqual(dragOverDir, norm);
+              const onSearchDirDrag = (e: React.DragEvent) => {
+                if (!item.isDir) return;
+                const current = getActiveDraggedEntry();
+                if (!canDropIntoDir(current, norm)) return;
+                e.preventDefault();
+                e.stopPropagation();
+                e.dataTransfer.dropEffect = "move";
+                if (!pathsEqual(dragOverDir, norm)) {
+                  setDragOverDir(norm);
+                }
+              };
               return (
                 <div
                   key={item.path}
+                  draggable
+                  onDragStart={(e) => {
+                    e.stopPropagation();
+                    startBetterQueryDrag(e.dataTransfer, {
+                      type: "workspace-entry",
+                      path: item.path,
+                      name: item.name,
+                      isDir: item.isDir,
+                    });
+                    setDraggedEntry({
+                      path: item.path,
+                      name: item.name,
+                      isDir: item.isDir,
+                    });
+                  }}
+                  onDragEnd={() => {
+                    setDraggedEntry(null);
+                    setDragOverDir(null);
+                    clearActiveDragPayload();
+                  }}
+                  onDragEnter={onSearchDirDrag}
+                  onDragOver={onSearchDirDrag}
+                  onDragLeave={(e) => {
+                    if (!item.isDir) return;
+                    if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+                    if (pathsEqual(dragOverDir, norm)) {
+                      setDragOverDir(null);
+                    }
+                  }}
+                  onDrop={(e) => {
+                    if (!item.isDir) return;
+                    void handleDropIntoDir(e, norm);
+                  }}
                   onClick={() => {
                     if (item.isDir) {
                       void toggleDir(item.path);
@@ -572,10 +855,18 @@ export function FileExplorer() {
                       void openFileInTab(item.path);
                     }
                   }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSelected(item.path, item.isDir);
+                    openEntryContextMenu(e, item, 0);
+                  }}
                   className={`flex cursor-pointer items-center gap-2 px-3 py-1.5 text-xs ${
-                    isActive
-                      ? "bg-sky-500/15 text-sky-100"
-                      : "text-zinc-300 hover:bg-zinc-900/70"
+                    isDropTarget
+                      ? "rounded bg-sky-500/20 text-sky-100 ring-1 ring-inset ring-sky-400"
+                      : isActive
+                        ? "bg-sky-500/15 text-sky-100"
+                        : "text-zinc-300 hover:bg-zinc-900/70"
                   }`}
                 >
                   {item.isDir ? (
@@ -598,100 +889,7 @@ export function FileExplorer() {
         )}
       </div>
 
-      {/* Right-Click Context Menu */}
-      {contextMenu && (
-        <div
-          style={{ top: contextMenu.y, left: contextMenu.x }}
-          onClick={(e) => e.stopPropagation()}
-          className="fixed z-50 w-48 rounded-lg border border-zinc-800 bg-zinc-950 py-1 text-xs shadow-2xl"
-        >
-          {contextMenu.entry.isDir && (
-            <>
-              <button
-                type="button"
-                onClick={() => startCreate("new_sql", contextMenu.entry.path, 1)}
-                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-zinc-200 hover:bg-zinc-900"
-              >
-                <FileCode2 className="h-3.5 w-3.5 text-sky-400" />
-                <span>New SQL Script</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => startCreate("new_file", contextMenu.entry.path, 1)}
-                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-zinc-200 hover:bg-zinc-900"
-              >
-                <FilePlus className="h-3.5 w-3.5 text-zinc-400" />
-                <span>New File</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => startCreate("new_folder", contextMenu.entry.path, 1)}
-                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-zinc-200 hover:bg-zinc-900"
-              >
-                <FolderPlus className="h-3.5 w-3.5 text-amber-400" />
-                <span>New Folder</span>
-              </button>
-              <div className="my-1 h-px bg-zinc-800" />
-            </>
-          )}
-          <button
-            type="button"
-            onClick={() => startRename(contextMenu.entry, 0)}
-            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-zinc-200 hover:bg-zinc-900"
-          >
-            <Pencil className="h-3.5 w-3.5 text-zinc-400" />
-            <span>Rename</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              void navigator.clipboard.writeText(contextMenu.entry.path);
-              setContextMenu(null);
-            }}
-            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-zinc-200 hover:bg-zinc-900"
-          >
-            <Copy className="h-3.5 w-3.5 text-zinc-400" />
-            <span>Copy Full Path</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              void navigator.clipboard.writeText(
-                relativePathFrom(contextMenu.entry.path, rootPath)
-              );
-              setContextMenu(null);
-            }}
-            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-zinc-200 hover:bg-zinc-900"
-          >
-            <Copy className="h-3.5 w-3.5 text-zinc-400" />
-            <span>Copy Relative Path</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              void revealInExplorer(contextMenu.entry.path);
-              setContextMenu(null);
-            }}
-            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-zinc-200 hover:bg-zinc-900"
-          >
-            <ExternalLink className="h-3.5 w-3.5 text-zinc-400" />
-            <span>Reveal in File Explorer</span>
-          </button>
-          <div className="my-1 h-px bg-zinc-800" />
-          <button
-            type="button"
-            onClick={() => {
-              const target = contextMenu.entry;
-              setContextMenu(null);
-              setPendingDelete(target);
-            }}
-            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-rose-400 hover:bg-zinc-900"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            <span>Delete</span>
-          </button>
-        </div>
-      )}
+      <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
 
       {/* Delete Confirmation Modal */}
       {pendingDelete && (

@@ -38,6 +38,9 @@ export interface ConnectionTestResult {
   visibleProjectCount: number;
 }
 
+export type SqlCaseStyle = "upper" | "lower" | "preserve";
+export type FormatterCommaStyle = "trailing" | "leading";
+
 export interface AppSettings {
   costPerTibUsd: number;
   defaultMaxBytesBilled: number | null;
@@ -45,6 +48,30 @@ export interface AppSettings {
   theme: string;
   lastWorkspaceFolder: string | null;
   recentFolders: string[];
+  // Appearance & Editor
+  editorFontSize: number;
+  editorTabSize: number;
+  editorWordWrap: boolean;
+  editorShowMinimap: boolean;
+  editorFontLigatures: boolean;
+  editorAutocomplete: boolean;
+  autoCapitalizeKeywords: boolean;
+  // SQL Formatter
+  formatterKeywordCase: SqlCaseStyle;
+  formatterFunctionCase: SqlCaseStyle;
+  formatterIndentSize: number;
+  formatterCommaStyle: FormatterCommaStyle;
+  formatterBreakLogicalOperators: boolean;
+  // Query Execution & Cost Safety
+  autoDryRun: boolean;
+  dryRunDebounceMs: number;
+  confirmBeforeExceedingGuard: boolean;
+  maxResultTabs: number;
+  // Files & Workspace
+  autoSaveOnRun: boolean;
+  formatOnSave: boolean;
+  restoreLastWorkspaceFolder: boolean;
+  confirmCloseDirtyTab: boolean;
 }
 
 export interface WorkspaceTab {
@@ -133,6 +160,11 @@ export interface SessionAbortResult {
 
 export type SortDirection = "asc" | "desc";
 
+export interface ColumnFilter {
+  colIdx: number;
+  query: string;
+}
+
 export interface IndexedRow {
   rowIndex: number;
   values: unknown[];
@@ -143,7 +175,40 @@ export interface ResultWindowResponse {
   offset: number;
   limit: number;
   totalLoadedRows: number;
+  filteredRows: number;
   rows: IndexedRow[];
+}
+
+export interface ColumnSelectionStats {
+  colIdx: number;
+  columnName: string;
+  fieldType: string;
+  totalCells: number;
+  nonNullCount: number;
+  nullCount: number;
+  numericCount: number;
+  distinctCount: number;
+  distinctTruncated: boolean;
+  sum: number | null;
+  avg: number | null;
+  min: number | null;
+  max: number | null;
+}
+
+export interface SelectionStatsResponse {
+  selectedRows: number;
+  selectedCols: number;
+  totalCells: number;
+  nonNullCount: number;
+  nullCount: number;
+  numericCount: number;
+  distinctCount: number;
+  distinctTruncated: boolean;
+  sum: number | null;
+  avg: number | null;
+  min: number | null;
+  max: number | null;
+  perColumn: ColumnSelectionStats[];
 }
 
 export interface CachedProjectSummary {
@@ -230,7 +295,21 @@ export interface SyncProgressEvent {
   message: string;
 }
 
-export type FavouriteKind = "project" | "dataset" | "table" | "view" | "routine";
+export type FavouriteKind =
+  | "project"
+  | "dataset"
+  | "table"
+  | "view"
+  | "routine"
+  | "query";
+
+export interface FavouriteFolder {
+  id: string;
+  name: string;
+  parentId: string | null;
+  sortOrder: number;
+  createdAt: number;
+}
 
 export interface FavouriteItem {
   id: string;
@@ -239,6 +318,9 @@ export interface FavouriteItem {
   datasetId: string | null;
   resourceName: string | null;
   label: string | null;
+  folderId: string | null;
+  resourceType: string | null;
+  sqlText: string | null;
   createdAt: number;
 }
 

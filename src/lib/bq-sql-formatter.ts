@@ -1,4 +1,6 @@
-const UPPERCASE_KEYWORDS = new Set([
+import type { FormatterCommaStyle, SqlCaseStyle } from "../types/ipc";
+
+export const UPPERCASE_KEYWORDS = new Set([
   "SELECT", "FROM", "WHERE", "GROUP", "BY", "HAVING", "ORDER", "ASC", "DESC",
   "LIMIT", "OFFSET", "QUALIFY", "WINDOW", "OVER", "PARTITION", "ROWS", "RANGE",
   "UNBOUNDED", "PRECEDING", "FOLLOWING", "CURRENT", "ROW", "AS", "WITH",
@@ -38,9 +40,23 @@ const MULTI_WORD_CLAUSES = new Set([
   "CROSS JOIN",
 ]);
 
+export interface SqlFormatterOptions {
+  keywordCase?: SqlCaseStyle;
+  functionCase?: SqlCaseStyle;
+  indentSize?: number;
+  commaStyle?: FormatterCommaStyle;
+  breakLogicalOperators?: boolean;
+}
+
 interface Token {
   kind: "word" | "symbol" | "whitespace" | "literal_or_comment";
   text: string;
+}
+
+function applyCase(raw: string, style: SqlCaseStyle): string {
+  if (style === "lower") return raw.toLowerCase();
+  if (style === "preserve") return raw;
+  return raw.toUpperCase();
 }
 
 function tokenizeSql(sql: string): Token[] {
@@ -157,10 +173,20 @@ function tokenizeSql(sql: string): Token[] {
 }
 
 /**
- * Formats BigQuery Standard SQL by uppercasing keywords and breaking top-level
- * clauses onto clean lines while preserving literals, backticks, and comments.
+ * Formats BigQuery Standard SQL according to configurable case, indentation,
+ * comma placement, and logical-operator line breaks while preserving literals,
+ * backticks, and comments.
  */
-export function formatBigQuerySql(sql: string): string {
+export function formatBigQuerySql(
+  sql: string,
+  options?: SqlFormatterOptions
+): string {
+  const keywordCase = options?.keywordCase ?? "upper";
+  const functionCase = options?.functionCase ?? "upper";
+  const indentUnit = " ".repeat(Math.max(1, Math.min(8, options?.indentSize ?? 2)));
+  const commaStyle = options?.commaStyle ?? "trailing";
+  const breakLogicalOperators = options?.breakLogicalOperators ?? false;
+
   const rawTokens = tokenizeSql(sql.trim()).filter(
     (t) => t.kind !== "whitespace"
   );
@@ -168,6 +194,7 @@ export function formatBigQuerySql(sql: string): string {
 
   const out: string[] = [];
   let parenDepth = 0;
+  let pendingBetweenAnd = false;
 
   const pushSpaceIfNeeded = () => {
     const last = out[out.length - 1];
@@ -189,7 +216,7 @@ export function formatBigQuerySql(sql: string): string {
       out.push("\n");
     }
     if (indent > 0) {
-      out.push("  ".repeat(indent));
+      out.push(indentUnit.repeat(indent));
     }
   };
 
@@ -219,41 +246,72 @@ export function formatBigQuerySql(sql: string): string {
       const prevIsDot = prev?.text === ".";
       const upper = tok.text.toUpperCase();
       const isFuncCall = next?.text === "(" && UPPERCASE_FUNCTIONS.has(upper);
-      const wordText =
-        !prevIsDot && (UPPERCASE_KEYWORDS.has(upper) || isFuncCall)
-          ? upper
-          : tok.text;
 
-      // Check 2- or 3-word clauses at top level
+      let wordText = tok.text;
+      if (!prevIsDot) {
+        if (isFuncCall) {
+          wordText = applyCase(tok.text, functionCase);
+        } else if (UPPERCASE_KEYWORDS.has(upper)) {
+          wordText = applyCase(tok.text, keywordCase);
+        }
+      }
+
       if (parenDepth === 0 && !prevIsDot) {
+        const nextTok = i + 1 < rawTokens.length ? rawTokens[i + 1] : null;
+        const next2Tok = i + 2 < rawTokens.length ? rawTokens[i + 2] : null;
         const nextUpper =
-          next?.kind === "word" ? next.text.toUpperCase() : "";
+          nextTok?.kind === "word" ? nextTok.text.toUpperCase() : "";
         const next2Upper =
-          i + 2 < rawTokens.length && rawTokens[i + 2].kind === "word"
-            ? rawTokens[i + 2].text.toUpperCase()
-            : "";
+          next2Tok?.kind === "word" ? next2Tok.text.toUpperCase() : "";
         const twoWord = `${upper} ${nextUpper}`;
         const threeWord = `${upper} ${nextUpper} ${next2Upper}`;
 
-        if (MULTI_WORD_CLAUSES.has(threeWord)) {
+        if (MULTI_WORD_CLAUSES.has(threeWord) && nextTok && next2Tok) {
+          pendingBetweenAnd = false;
           if (out.length > 0) pushNewline(0);
-          out.push(threeWord);
+          out.push(
+            [tok.text, nextTok.text, next2Tok.text]
+              .map((part) => applyCase(part, keywordCase))
+              .join(" ")
+          );
           i += 2;
           continue;
         }
-        if (MULTI_WORD_CLAUSES.has(twoWord)) {
+        if (MULTI_WORD_CLAUSES.has(twoWord) && nextTok) {
+          pendingBetweenAnd = false;
           if (out.length > 0) pushNewline(0);
-          out.push(twoWord);
+          out.push(
+            [tok.text, nextTok.text]
+              .map((part) => applyCase(part, keywordCase))
+              .join(" ")
+          );
           i += 1;
           continue;
         }
-        if (CLAUSE_BREAK_TRIGGERS.has(upper) && out.length > 0) {
+        if (CLAUSE_BREAK_TRIGGERS.has(upper)) {
+          pendingBetweenAnd = false;
+          if (out.length > 0) {
+            pushNewline(0);
+            out.push(wordText);
+            continue;
+          }
+        }
+        if (upper === "JOIN") {
+          pendingBetweenAnd = false;
           pushNewline(0);
           out.push(wordText);
           continue;
         }
-        if (upper === "JOIN") {
-          pushNewline(0);
+        if (upper === "BETWEEN") {
+          pendingBetweenAnd = true;
+        } else if (upper === "AND" && pendingBetweenAnd) {
+          pendingBetweenAnd = false;
+        } else if (
+          breakLogicalOperators &&
+          (upper === "AND" || upper === "OR") &&
+          out.length > 0
+        ) {
+          pushNewline(1);
           out.push(wordText);
           continue;
         }
@@ -281,10 +339,16 @@ export function formatBigQuerySql(sql: string): string {
     }
     if (tok.text === ",") {
       while (out.length > 0 && out[out.length - 1] === " ") out.pop();
-      out.push(",");
       if (parenDepth === 0) {
-        pushNewline(1);
+        if (commaStyle === "leading") {
+          pushNewline(1);
+          out.push(", ");
+        } else {
+          out.push(",");
+          pushNewline(1);
+        }
       } else {
+        out.push(",");
         out.push(" ");
       }
       continue;
@@ -295,6 +359,7 @@ export function formatBigQuerySql(sql: string): string {
       continue;
     }
     if (tok.text === ";") {
+      pendingBetweenAnd = false;
       while (out.length > 0 && out[out.length - 1] === " ") out.pop();
       out.push(";");
       if (i + 1 < rawTokens.length) {
