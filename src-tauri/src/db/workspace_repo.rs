@@ -134,6 +134,8 @@ pub struct AppSettings {
     pub formatter_comma_style: String,
     #[serde(default)]
     pub formatter_break_logical_operators: bool,
+    #[serde(default)]
+    pub formatter_custom_config: Option<String>,
     // Query Execution & Cost Safety
     #[serde(default = "default_true")]
     pub auto_dry_run: bool,
@@ -195,6 +197,7 @@ impl Default for AppSettings {
             formatter_indent_size: 2,
             formatter_comma_style: "trailing".to_string(),
             formatter_break_logical_operators: false,
+            formatter_custom_config: None,
             auto_dry_run: true,
             dry_run_debounce_ms: 600,
             confirm_before_exceeding_guard: true,

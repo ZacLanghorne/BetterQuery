@@ -32,6 +32,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   formatterIndentSize: 2,
   formatterCommaStyle: "trailing",
   formatterBreakLogicalOperators: false,
+  formatterCustomConfig: null,
   autoDryRun: true,
   dryRunDebounceMs: 600,
   confirmBeforeExceedingGuard: true,
@@ -60,6 +61,7 @@ export function formatterOptionsFromSettings(
     indentSize: settings.formatterIndentSize ?? 2,
     commaStyle: settings.formatterCommaStyle ?? "trailing",
     breakLogicalOperators: settings.formatterBreakLogicalOperators ?? false,
+    customConfigJson: settings.formatterCustomConfig ?? null,
   };
 }
 

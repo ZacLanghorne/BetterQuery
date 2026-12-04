@@ -18,7 +18,12 @@ import {
   X,
 } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
-import { formatBigQuerySql } from "../lib/bq-sql-formatter";
+import {
+  buildFullFormatterConfigTemplate,
+  formatBigQuerySqlDetailed,
+  KNOWN_CUSTOM_FORMATTER_KEYS,
+  parseCustomFormatterConfig,
+} from "../lib/bq-sql-formatter";
 import { buildChatModelPickerState } from "../lib/copilot-chat-parser";
 import { useCopilotStore } from "../store/useCopilotStore";
 import {
@@ -61,7 +66,7 @@ const ROW_LIMIT_PRESETS: { label: string; value: string }[] = [
   { label: "Custom...", value: "custom" },
 ];
 
-const SAMPLE_FORMAT_SQL = `select user_id, count(*) as orders, sum(total_usd) as revenue from \`my-proj.analytics.orders\` where status = 'paid' and created_at >= '2026-01-01' or is_vip = true group by user_id order by revenue desc limit 100;`;
+const SAMPLE_FORMAT_SQL = `with paid_orders as (select user_id, cast(amount as int64) as amt_cents, total_usd from \`my-proj.analytics.orders\` where status = 'paid' and created_at >= '2026-01-01' or is_vip = true) select user_id, count(*) as orders, sum(total_usd) as revenue from paid_orders group by user_id order by revenue desc limit 100; select current_date() as run_date;`;
 
 export type SettingsCategoryId =
   | "appearance"
@@ -308,9 +313,14 @@ export function SettingsModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [openModal, onClose]);
 
+  const customConfigValidation = useMemo(
+    () => parseCustomFormatterConfig(draft.formatterCustomConfig),
+    [draft.formatterCustomConfig]
+  );
+
   const formatterPreview = useMemo(
     () =>
-      formatBigQuerySql(
+      formatBigQuerySqlDetailed(
         SAMPLE_FORMAT_SQL,
         formatterOptionsFromSettings(draft)
       ),
@@ -362,6 +372,12 @@ export function SettingsModal({
       }
     }
 
+    const parsedCustom = parseCustomFormatterConfig(draft.formatterCustomConfig);
+    if (parsedCustom.error) {
+      showToast(`Formatter JSON Config: ${parsedCustom.error}`, "error", 4500);
+      return;
+    }
+
     const nextSettings: AppSettings = {
       ...draft,
       lastWorkspaceFolder: settings.lastWorkspaceFolder,
@@ -382,6 +398,9 @@ export function SettingsModal({
         150,
         Math.min(2000, Math.round(draft.copilotInlineDebounceMs || 400))
       ),
+      formatterCustomConfig: draft.formatterCustomConfig?.trim()
+        ? draft.formatterCustomConfig.trim()
+        : null,
       copilotChatModel: draft.copilotChatModel?.trim() || null,
       copilotEnterpriseUri: draft.copilotEnterpriseUri?.trim() || null,
       copilotServerPath: draft.copilotServerPath?.trim() || null,
@@ -629,7 +648,7 @@ export function SettingsModal({
       id: "fmt-comma",
       category: "formatter",
       title: "Comma Style",
-      description: "Place commas at the end of top-level SELECT items or aligned at the start of new lines.",
+      description: "Place commas at the end of lines or aligned at the start of new lines.",
       keywords: "formatter leading trailing comma",
       render: () => (
         <SegmentedOption<FormatterCommaStyle>
@@ -639,21 +658,6 @@ export function SettingsModal({
             { value: "leading", label: "Leading (, a)" },
           ]}
           onChange={(v) => setField("formatterCommaStyle", v)}
-        />
-      ),
-    },
-    {
-      id: "fmt-logical",
-      category: "formatter",
-      title: "Break AND / OR onto New Lines",
-      description:
-        "Put top-level AND / OR conditions on separate indented lines while keeping BETWEEN ... AND inline.",
-      keywords: "formatter break logical and or newline",
-      render: () => (
-        <ToggleSwitch
-          checked={draft.formatterBreakLogicalOperators}
-          onChange={(v) => setField("formatterBreakLogicalOperators", v)}
-          label="Break AND / OR onto New Lines"
         />
       ),
     },
@@ -1093,7 +1097,10 @@ export function SettingsModal({
 
   const showFormatterPreview =
     (!isSearching && activeCategory === "formatter") ||
-    (isSearching && visibleEntries.some((e) => e.category === "formatter"));
+    (isSearching &&
+      (visibleEntries.some((e) => e.category === "formatter") ||
+        "formatter sql-formatter json custom config indentstyle tabularleft tabularright datatypecase identifiercase denseoperators newlinebeforesemicolon expressionwidth linesbetweenqueries logicaloperatornewline usetabs dialect"
+          .includes(normalizedSearch)));
 
   const groupedSearchCategories = isSearching
     ? CATEGORIES.map((cat) => ({
@@ -1392,13 +1399,121 @@ export function SettingsModal({
             )}
 
             {showFormatterPreview && (
-              <div className="mt-4 rounded-lg border border-zinc-800 bg-zinc-900/50 p-3">
-                <div className="mb-1.5 text-[11px] font-medium text-zinc-400">
-                  Live Formatter Preview
+              <div className="mt-4 space-y-4">
+                {/* Advanced sql-formatter JSON Config */}
+                <div className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-medium text-zinc-100">
+                        Advanced Config (JSON)
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-zinc-400">
+                        Powered by <code className="font-mono-code text-zinc-300">sql-formatter</code> (BigQuery dialect). Non-empty JSON keys override the basic controls above.
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setField(
+                            "formatterCustomConfig",
+                            buildFullFormatterConfigTemplate(
+                              formatterOptionsFromSettings(draft)
+                            )
+                          )
+                        }
+                        className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-800"
+                      >
+                        Populate All Options
+                      </button>
+                      <button
+                        type="button"
+                        disabled={
+                          !draft.formatterCustomConfig?.trim() ||
+                          Boolean(customConfigValidation.error)
+                        }
+                        onClick={() => {
+                          if (!draft.formatterCustomConfig?.trim()) return;
+                          try {
+                            const pretty = JSON.stringify(
+                              JSON.parse(draft.formatterCustomConfig),
+                              null,
+                              2
+                            );
+                            setField("formatterCustomConfig", pretty);
+                          } catch {
+                            // handled by live validation error
+                          }
+                        }}
+                        className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
+                      >
+                        Format JSON
+                      </button>
+                      {draft.formatterCustomConfig?.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => setField("formatterCustomConfig", null)}
+                          className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <textarea
+                    rows={7}
+                    spellCheck={false}
+                    value={draft.formatterCustomConfig ?? ""}
+                    onChange={(e) =>
+                      setField(
+                        "formatterCustomConfig",
+                        e.target.value.length > 0 ? e.target.value : null
+                      )
+                    }
+                    placeholder={`{\n  "indentStyle": "tabularLeft",\n  "dataTypeCase": "upper",\n  "logicalOperatorNewline": "before",\n  "expressionWidth": 50,\n  "denseOperators": false,\n  "linesBetweenQueries": 1\n}`}
+                    className={`mt-2.5 w-full resize-y rounded-md border bg-zinc-950 p-2.5 font-mono-code text-[11px] leading-relaxed text-zinc-100 placeholder:text-zinc-600 focus:outline-none ${
+                      customConfigValidation.error
+                        ? "border-rose-500/60 focus:border-rose-400"
+                        : "border-zinc-800 focus:border-sky-500"
+                    }`}
+                  />
+
+                  {customConfigValidation.error && (
+                    <div className="mt-2 rounded border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-200">
+                      {customConfigValidation.error}
+                    </div>
+                  )}
+
+                  {!customConfigValidation.error &&
+                    customConfigValidation.warnings.length > 0 && (
+                      <div className="mt-2 rounded border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+                        {customConfigValidation.warnings.join(" ")}
+                      </div>
+                    )}
+
+                  <div className="mt-2 text-[10px] leading-relaxed text-zinc-500">
+                    Supported keys:{" "}
+                    <span className="font-mono-code text-zinc-400">
+                      {KNOWN_CUSTOM_FORMATTER_KEYS.join(", ")}
+                    </span>
+                  </div>
                 </div>
-                <pre className="max-h-44 overflow-auto whitespace-pre-wrap font-mono-code text-[11px] leading-relaxed text-zinc-200">
-                  {formatterPreview}
-                </pre>
+
+                {/* Live Formatter Preview */}
+                <div className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-3">
+                  <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-zinc-400">
+                    <span>Live Formatter Preview</span>
+                    {formatterPreview.formatError && (
+                      <span className="text-amber-300">
+                        {formatterPreview.formatError}
+                      </span>
+                    )}
+                  </div>
+                  <pre className="max-h-52 overflow-auto whitespace-pre-wrap font-mono-code text-[11px] leading-relaxed text-zinc-200">
+                    {formatterPreview.formatted}
+                  </pre>
+                </div>
               </div>
             )}
           </div>

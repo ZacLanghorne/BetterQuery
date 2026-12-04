@@ -548,7 +548,7 @@ describe("useWorkspaceStore", () => {
     await useWorkspaceStore.getState().executeQuery(tabId);
     expect(tauriApi.fsWriteFile).toHaveBeenCalledWith(
       "C:\\sql\\auto.sql",
-      "SELECT id\nFROM `p.d.t`\nWHERE id = 1;"
+      "SELECT\n  id\nFROM\n  `p.d.t`\nWHERE\n  id = 1;"
     );
 
     const savedTab = useWorkspaceStore.getState().tabs.find((t) => t.id === tabId)!;

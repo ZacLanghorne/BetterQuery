@@ -65,6 +65,7 @@ export interface AppSettings {
   formatterIndentSize: number;
   formatterCommaStyle: FormatterCommaStyle;
   formatterBreakLogicalOperators: boolean;
+  formatterCustomConfig: string | null;
   // Query Execution & Cost Safety
   autoDryRun: boolean;
   dryRunDebounceMs: number;

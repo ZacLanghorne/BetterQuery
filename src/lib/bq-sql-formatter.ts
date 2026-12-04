@@ -1,3 +1,16 @@
+import {
+  format as formatWithSqlFormatter,
+  supportedDialects,
+  type DataTypeCase,
+  type FormatOptionsWithLanguage,
+  type FunctionCase,
+  type IdentifierCase,
+  type IndentStyle,
+  type KeywordCase,
+  type LogicalOperatorNewline,
+  type ParamTypes,
+  type SqlLanguage,
+} from "sql-formatter";
 import type { FormatterCommaStyle, SqlCaseStyle } from "../types/ipc";
 
 export const UPPERCASE_KEYWORDS = new Set([
@@ -13,368 +26,600 @@ export const UPPERCASE_KEYWORDS = new Set([
   "MERGE", "MATCHED", "DECLARE", "DEFAULT", "BEGIN", "CALL", "STRUCT", "ARRAY",
 ]);
 
-const UPPERCASE_FUNCTIONS = new Set([
-  "COUNT", "SUM", "AVG", "MIN", "MAX", "ANY_VALUE", "ARRAY_AGG", "STRING_AGG",
-  "COUNTIF", "COALESCE", "IFNULL", "NULLIF", "SAFE_DIVIDE", "CONCAT", "FORMAT",
-  "SUBSTR", "SPLIT", "TRIM", "LOWER", "UPPER", "LENGTH", "PARSE_JSON",
-  "JSON_VALUE", "JSON_QUERY", "TO_JSON_STRING", "DATE_TRUNC", "TIMESTAMP_TRUNC",
-  "GENERATE_ARRAY", "ARRAY_LENGTH", "ROW_NUMBER", "RANK", "DENSE_RANK", "LAG", "LEAD",
-]);
-
-const CLAUSE_BREAK_TRIGGERS = new Set([
-  "SELECT", "FROM", "WHERE", "HAVING", "QUALIFY", "LIMIT", "OFFSET", "VALUES",
-]);
-
-const MULTI_WORD_CLAUSES = new Set([
-  "GROUP BY",
-  "ORDER BY",
-  "UNION ALL",
-  "UNION DISTINCT",
-  "LEFT JOIN",
-  "LEFT OUTER JOIN",
-  "RIGHT JOIN",
-  "RIGHT OUTER JOIN",
-  "INNER JOIN",
-  "FULL JOIN",
-  "FULL OUTER JOIN",
-  "CROSS JOIN",
-]);
-
 export interface SqlFormatterOptions {
   keywordCase?: SqlCaseStyle;
   functionCase?: SqlCaseStyle;
   indentSize?: number;
   commaStyle?: FormatterCommaStyle;
   breakLogicalOperators?: boolean;
+  customConfigJson?: string | null;
 }
 
-interface Token {
-  kind: "word" | "symbol" | "whitespace" | "literal_or_comment";
-  text: string;
+export type CustomFormatterConfig = FormatOptionsWithLanguage & {
+  commaStyle?: FormatterCommaStyle;
+};
+
+export interface CustomConfigParseResult {
+  config: CustomFormatterConfig;
+  error: string | null;
+  warnings: string[];
 }
 
-function applyCase(raw: string, style: SqlCaseStyle): string {
-  if (style === "lower") return raw.toLowerCase();
-  if (style === "preserve") return raw;
-  return raw.toUpperCase();
+export interface FormatSqlDetailedResult {
+  formatted: string;
+  configError: string | null;
+  formatError: string | null;
 }
 
-function tokenizeSql(sql: string): Token[] {
-  const tokens: Token[] = [];
-  const len = sql.length;
-  let i = 0;
+const VALID_CASE_STYLES = new Set<KeywordCase>(["upper", "lower", "preserve"]);
+const VALID_INDENT_STYLES = new Set<IndentStyle>([
+  "standard",
+  "tabularLeft",
+  "tabularRight",
+]);
+const VALID_LOGICAL_NEWLINES = new Set<LogicalOperatorNewline>([
+  "before",
+  "after",
+]);
+const VALID_COMMA_STYLES = new Set<FormatterCommaStyle>(["trailing", "leading"]);
+const VALID_DIALECTS = new Set<string>(supportedDialects);
 
-  while (i < len) {
-    const ch = sql[i];
-    const next = i + 1 < len ? sql[i + 1] : "";
+export const KNOWN_CUSTOM_FORMATTER_KEYS = [
+  "language",
+  "tabWidth",
+  "useTabs",
+  "keywordCase",
+  "dataTypeCase",
+  "functionCase",
+  "identifierCase",
+  "indentStyle",
+  "logicalOperatorNewline",
+  "expressionWidth",
+  "linesBetweenQueries",
+  "denseOperators",
+  "newlineBeforeSemicolon",
+  "commaStyle",
+  "paramTypes",
+] as const;
 
-    if (/\s/.test(ch)) {
-      const start = i;
-      while (i < len && /\s/.test(sql[i])) i += 1;
-      tokens.push({ kind: "whitespace", text: sql.slice(start, i) });
+const KNOWN_KEY_SET = new Set<string>(KNOWN_CUSTOM_FORMATTER_KEYS);
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return typeof val === "object" && val !== null && !Array.isArray(val);
+}
+
+/**
+ * Parses and validates user-supplied `sql-formatter` JSON configuration.
+ */
+export function parseCustomFormatterConfig(
+  rawJson: string | null | undefined
+): CustomConfigParseResult {
+  const trimmed = rawJson?.trim() ?? "";
+  if (!trimmed) {
+    return { config: {}, error: null, warnings: [] };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { config: {}, error: `Invalid JSON: ${msg}`, warnings: [] };
+  }
+
+  if (!isPlainObject(parsed)) {
+    return {
+      config: {},
+      error: "Custom config must be a JSON object (e.g. {\"indentStyle\": \"tabularLeft\"}).",
+      warnings: [],
+    };
+  }
+
+  const config: CustomFormatterConfig = {};
+  const warnings: string[] = [];
+
+  for (const key of Object.keys(parsed)) {
+    if (!KNOWN_KEY_SET.has(key)) {
+      warnings.push(`Unknown option "${key}" ignored.`);
+    }
+  }
+
+  if ("language" in parsed && parsed.language !== undefined) {
+    if (
+      typeof parsed.language !== "string" ||
+      !VALID_DIALECTS.has(parsed.language)
+    ) {
+      return {
+        config: {},
+        error: `"language" must be a supported sql-formatter dialect (e.g. "bigquery").`,
+        warnings,
+      };
+    }
+    config.language = parsed.language as SqlLanguage;
+  }
+
+  if ("tabWidth" in parsed && parsed.tabWidth !== undefined) {
+    if (
+      typeof parsed.tabWidth !== "number" ||
+      !Number.isInteger(parsed.tabWidth) ||
+      parsed.tabWidth < 1 ||
+      parsed.tabWidth > 16
+    ) {
+      return {
+        config: {},
+        error: `"tabWidth" must be an integer between 1 and 16.`,
+        warnings,
+      };
+    }
+    config.tabWidth = parsed.tabWidth;
+  }
+
+  if ("useTabs" in parsed && parsed.useTabs !== undefined) {
+    if (typeof parsed.useTabs !== "boolean") {
+      return {
+        config: {},
+        error: `"useTabs" must be a boolean (true or false).`,
+        warnings,
+      };
+    }
+    config.useTabs = parsed.useTabs;
+  }
+
+  const parseCaseField = (
+    field: "keywordCase" | "dataTypeCase" | "functionCase" | "identifierCase"
+  ): KeywordCase | undefined | "INVALID" => {
+    if (!(field in parsed) || parsed[field] === undefined) return undefined;
+    const v = parsed[field];
+    if (typeof v !== "string" || !VALID_CASE_STYLES.has(v as KeywordCase)) {
+      return "INVALID";
+    }
+    return v as KeywordCase;
+  };
+
+  for (const field of [
+    "keywordCase",
+    "dataTypeCase",
+    "functionCase",
+    "identifierCase",
+  ] as const) {
+    const res = parseCaseField(field);
+    if (res === "INVALID") {
+      return {
+        config: {},
+        error: `"${field}" must be "upper", "lower", or "preserve".`,
+        warnings,
+      };
+    }
+    if (res !== undefined) {
+      if (field === "keywordCase") config.keywordCase = res;
+      if (field === "dataTypeCase") config.dataTypeCase = res as DataTypeCase;
+      if (field === "functionCase") config.functionCase = res as FunctionCase;
+      if (field === "identifierCase") {
+        config.identifierCase = res as IdentifierCase;
+      }
+    }
+  }
+
+  if ("indentStyle" in parsed && parsed.indentStyle !== undefined) {
+    const v = parsed.indentStyle;
+    if (typeof v !== "string" || !VALID_INDENT_STYLES.has(v as IndentStyle)) {
+      return {
+        config: {},
+        error: `"indentStyle" must be "standard", "tabularLeft", or "tabularRight".`,
+        warnings,
+      };
+    }
+    config.indentStyle = v as IndentStyle;
+  }
+
+  if (
+    "logicalOperatorNewline" in parsed &&
+    parsed.logicalOperatorNewline !== undefined
+  ) {
+    const v = parsed.logicalOperatorNewline;
+    if (
+      typeof v !== "string" ||
+      !VALID_LOGICAL_NEWLINES.has(v as LogicalOperatorNewline)
+    ) {
+      return {
+        config: {},
+        error: `"logicalOperatorNewline" must be "before" or "after".`,
+        warnings,
+      };
+    }
+    config.logicalOperatorNewline = v as LogicalOperatorNewline;
+  }
+
+  if ("expressionWidth" in parsed && parsed.expressionWidth !== undefined) {
+    const v = parsed.expressionWidth;
+    if (
+      typeof v !== "number" ||
+      !Number.isInteger(v) ||
+      v < 1 ||
+      v > 500
+    ) {
+      return {
+        config: {},
+        error: `"expressionWidth" must be an integer between 1 and 500.`,
+        warnings,
+      };
+    }
+    config.expressionWidth = v;
+  }
+
+  if (
+    "linesBetweenQueries" in parsed &&
+    parsed.linesBetweenQueries !== undefined
+  ) {
+    const v = parsed.linesBetweenQueries;
+    if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > 10) {
+      return {
+        config: {},
+        error: `"linesBetweenQueries" must be an integer between 0 and 10.`,
+        warnings,
+      };
+    }
+    config.linesBetweenQueries = v;
+  }
+
+  if ("denseOperators" in parsed && parsed.denseOperators !== undefined) {
+    if (typeof parsed.denseOperators !== "boolean") {
+      return {
+        config: {},
+        error: `"denseOperators" must be a boolean (true or false).`,
+        warnings,
+      };
+    }
+    config.denseOperators = parsed.denseOperators;
+  }
+
+  if (
+    "newlineBeforeSemicolon" in parsed &&
+    parsed.newlineBeforeSemicolon !== undefined
+  ) {
+    if (typeof parsed.newlineBeforeSemicolon !== "boolean") {
+      return {
+        config: {},
+        error: `"newlineBeforeSemicolon" must be a boolean (true or false).`,
+        warnings,
+      };
+    }
+    config.newlineBeforeSemicolon = parsed.newlineBeforeSemicolon;
+  }
+
+  if ("commaStyle" in parsed && parsed.commaStyle !== undefined) {
+    const v = parsed.commaStyle;
+    if (
+      typeof v !== "string" ||
+      !VALID_COMMA_STYLES.has(v as FormatterCommaStyle)
+    ) {
+      return {
+        config: {},
+        error: `"commaStyle" must be "trailing" or "leading".`,
+        warnings,
+      };
+    }
+    config.commaStyle = v as FormatterCommaStyle;
+  }
+
+  if ("paramTypes" in parsed && parsed.paramTypes !== undefined) {
+    if (!isPlainObject(parsed.paramTypes)) {
+      return {
+        config: {},
+        error: `"paramTypes" must be an object (e.g. {"named": ["@"]}).`,
+        warnings,
+      };
+    }
+    config.paramTypes = parsed.paramTypes as ParamTypes;
+  }
+
+  return { config, error: null, warnings };
+}
+
+export function resolveEffectiveFormatterConfig(options?: SqlFormatterOptions): {
+  sqlFormatterOptions: FormatOptionsWithLanguage;
+  commaStyle: FormatterCommaStyle;
+  configError: string | null;
+} {
+  const keywordCase = options?.keywordCase ?? "upper";
+  const functionCase = options?.functionCase ?? "upper";
+  const tabWidth = Math.max(1, Math.min(16, options?.indentSize ?? 2));
+  const baseCommaStyle = options?.commaStyle ?? "trailing";
+
+  const parsedCustom = parseCustomFormatterConfig(options?.customConfigJson);
+  const { commaStyle: customCommaStyle, ...customSqlOpts } = parsedCustom.config;
+
+  const sqlFormatterOptions: FormatOptionsWithLanguage = {
+    language: "bigquery",
+    tabWidth,
+    useTabs: false,
+    keywordCase,
+    dataTypeCase: keywordCase,
+    functionCase,
+    identifierCase: "preserve",
+    indentStyle: "standard",
+    logicalOperatorNewline: "before",
+    expressionWidth: 50,
+    linesBetweenQueries: 1,
+    denseOperators: false,
+    newlineBeforeSemicolon: false,
+    ...customSqlOpts,
+  };
+
+  return {
+    sqlFormatterOptions,
+    commaStyle: customCommaStyle ?? baseCommaStyle,
+    configError: parsedCustom.error,
+  };
+}
+
+/**
+ * Generates a formatted JSON config snapshot containing every supported option
+ * so users can inspect or customize all `sql-formatter` settings directly.
+ */
+export function buildFullFormatterConfigTemplate(
+  options?: SqlFormatterOptions
+): string {
+  const resolved = resolveEffectiveFormatterConfig(options);
+  const template = {
+    language: resolved.sqlFormatterOptions.language ?? "bigquery",
+    tabWidth: resolved.sqlFormatterOptions.tabWidth ?? 2,
+    useTabs: resolved.sqlFormatterOptions.useTabs ?? false,
+    keywordCase: resolved.sqlFormatterOptions.keywordCase ?? "upper",
+    dataTypeCase: resolved.sqlFormatterOptions.dataTypeCase ?? "upper",
+    functionCase: resolved.sqlFormatterOptions.functionCase ?? "upper",
+    identifierCase: resolved.sqlFormatterOptions.identifierCase ?? "preserve",
+    indentStyle: resolved.sqlFormatterOptions.indentStyle ?? "standard",
+    logicalOperatorNewline:
+      resolved.sqlFormatterOptions.logicalOperatorNewline ?? "before",
+    expressionWidth: resolved.sqlFormatterOptions.expressionWidth ?? 50,
+    linesBetweenQueries:
+      resolved.sqlFormatterOptions.linesBetweenQueries ?? 1,
+    denseOperators: resolved.sqlFormatterOptions.denseOperators ?? false,
+    newlineBeforeSemicolon:
+      resolved.sqlFormatterOptions.newlineBeforeSemicolon ?? false,
+    commaStyle: resolved.commaStyle,
+    ...(resolved.sqlFormatterOptions.paramTypes
+      ? { paramTypes: resolved.sqlFormatterOptions.paramTypes }
+      : {}),
+  };
+  return JSON.stringify(template, null, 2);
+}
+
+/**
+ * Converts code-level trailing commas at line endings into leading commas on
+ * the subsequent line while skipping strings, backticks, and comments.
+ */
+export function applyLeadingCommas(formattedSql: string): string {
+  if (!formattedSql.includes(",")) return formattedSql;
+
+  const lines = formattedSql.split("\n");
+  // Track trailing code-level comma offset (column index within each line)
+  const trailingCommaCol: (number | null)[] = new Array(lines.length).fill(null);
+
+  type LexState =
+    | "code"
+    | "single"
+    | "double"
+    | "triple_single"
+    | "triple_double"
+    | "backtick"
+    | "block_comment";
+
+  let state: LexState = "code";
+  let lineIdx = 0;
+  let colIdx = 0;
+  let candidateCommaCol: number | null = null;
+  let commentStartedOnLine = false;
+
+  for (let i = 0; i < formattedSql.length; i++) {
+    const ch = formattedSql[i];
+    const next = i + 1 < formattedSql.length ? formattedSql[i + 1] : "";
+
+    if (ch === "\n") {
+      trailingCommaCol[lineIdx] = candidateCommaCol;
+      lineIdx += 1;
+      colIdx = 0;
+      candidateCommaCol = null;
+      commentStartedOnLine = false;
+      continue;
+    }
+
+    if (state === "block_comment") {
+      if (ch === "*" && next === "/") {
+        state = "code";
+        i += 1;
+        colIdx += 2;
+        continue;
+      }
+      colIdx += 1;
+      continue;
+    }
+
+    if (state === "triple_single") {
+      if (ch === "\\" && next) {
+        i += 1;
+        colIdx += 2;
+        continue;
+      }
+      if (ch === "'" && next === "'" && formattedSql[i + 2] === "'") {
+        state = "code";
+        i += 2;
+        colIdx += 3;
+        continue;
+      }
+      colIdx += 1;
+      continue;
+    }
+
+    if (state === "triple_double") {
+      if (ch === "\\" && next) {
+        i += 1;
+        colIdx += 2;
+        continue;
+      }
+      if (ch === '"' && next === '"' && formattedSql[i + 2] === '"') {
+        state = "code";
+        i += 2;
+        colIdx += 3;
+        continue;
+      }
+      colIdx += 1;
+      continue;
+    }
+
+    if (state === "single") {
+      if (ch === "\\" && next) {
+        i += 1;
+        colIdx += 2;
+        continue;
+      }
+      if (ch === "'") state = "code";
+      colIdx += 1;
+      continue;
+    }
+
+    if (state === "double") {
+      if (ch === "\\" && next) {
+        i += 1;
+        colIdx += 2;
+        continue;
+      }
+      if (ch === '"') state = "code";
+      colIdx += 1;
+      continue;
+    }
+
+    if (state === "backtick") {
+      if (ch === "\\" && next) {
+        i += 1;
+        colIdx += 2;
+        continue;
+      }
+      if (ch === "`") state = "code";
+      colIdx += 1;
+      continue;
+    }
+
+    // state === "code"
+    if (commentStartedOnLine) {
+      colIdx += 1;
+      continue;
+    }
+
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      colIdx += 1;
       continue;
     }
 
     if ((ch === "-" && next === "-") || ch === "#") {
-      const start = i;
-      while (i < len && sql[i] !== "\n") i += 1;
-      tokens.push({ kind: "literal_or_comment", text: sql.slice(start, i) });
+      commentStartedOnLine = true;
+      colIdx += 1;
       continue;
     }
 
     if (ch === "/" && next === "*") {
-      const start = i;
-      i += 2;
-      while (i < len && !(sql[i] === "*" && sql[i + 1] === "/")) i += 1;
-      i = Math.min(len, i + 2);
-      tokens.push({ kind: "literal_or_comment", text: sql.slice(start, i) });
+      state = "block_comment";
+      candidateCommaCol = null;
+      i += 1;
+      colIdx += 2;
+      continue;
+    }
+
+    if (ch === "'") {
+      state =
+        next === "'" && formattedSql[i + 2] === "'" ? "triple_single" : "single";
+      candidateCommaCol = null;
+      colIdx += 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      state =
+        next === '"' && formattedSql[i + 2] === '"' ? "triple_double" : "double";
+      candidateCommaCol = null;
+      colIdx += 1;
       continue;
     }
 
     if (ch === "`") {
-      const start = i;
-      i += 1;
-      while (i < len) {
-        if (sql[i] === "\\" && i + 1 < len) {
-          i += 2;
-          continue;
-        }
-        if (sql[i] === "`") {
-          i += 1;
-          break;
-        }
-        i += 1;
-      }
-      tokens.push({ kind: "literal_or_comment", text: sql.slice(start, i) });
+      state = "backtick";
+      candidateCommaCol = null;
+      colIdx += 1;
       continue;
     }
 
-    if (
-      (ch === "'" || ch === '"') &&
-      sql[i + 1] === ch &&
-      sql[i + 2] === ch
-    ) {
-      const start = i;
-      const q = ch;
-      i += 3;
-      while (i < len) {
-        if (sql[i] === "\\" && i + 1 < len) {
-          i += 2;
-          continue;
-        }
-        if (sql[i] === q && sql[i + 1] === q && sql[i + 2] === q) {
-          i += 3;
-          break;
-        }
-        i += 1;
-      }
-      tokens.push({ kind: "literal_or_comment", text: sql.slice(start, i) });
-      continue;
+    if (ch === ",") {
+      candidateCommaCol = colIdx;
+    } else {
+      candidateCommaCol = null;
     }
+    colIdx += 1;
+  }
+  trailingCommaCol[lineIdx] = candidateCommaCol;
 
-    if (ch === "'" || ch === '"') {
-      const start = i;
-      const q = ch;
-      i += 1;
-      while (i < len) {
-        if (sql[i] === "\\" && i + 1 < len) {
-          i += 2;
-          continue;
-        }
-        if (sql[i] === q) {
-          i += 1;
-          break;
-        }
-        i += 1;
-      }
-      tokens.push({ kind: "literal_or_comment", text: sql.slice(start, i) });
-      continue;
-    }
+  for (let i = lines.length - 2; i >= 0; i--) {
+    const commaCol = trailingCommaCol[i];
+    if (commaCol === null) continue;
+    const nextLine = lines[i + 1];
+    const nextTrimmed = nextLine.trimStart();
+    if (!nextTrimmed || nextTrimmed.startsWith(")")) continue;
 
-    if (/[A-Za-z_]/.test(ch)) {
-      const start = i;
-      while (i < len && /[A-Za-z0-9_]/.test(sql[i])) i += 1;
-      tokens.push({ kind: "word", text: sql.slice(start, i) });
-      continue;
-    }
+    const line = lines[i];
+    const before = line.slice(0, commaCol).replace(/[ \t]+$/, "");
+    const after = line.slice(commaCol + 1);
+    lines[i] = after.trim().length > 0 ? `${before}${after}` : before;
 
-    if (/[0-9]/.test(ch)) {
-      const start = i;
-      while (i < len && /[0-9.]/.test(sql[i])) i += 1;
-      tokens.push({ kind: "literal_or_comment", text: sql.slice(start, i) });
-      continue;
-    }
-
-    tokens.push({ kind: "symbol", text: ch });
-    i += 1;
+    const indentMatch = /^([ \t]*)(.*)$/.exec(nextLine);
+    const indent = indentMatch?.[1] ?? "";
+    const rest = indentMatch?.[2] ?? nextLine;
+    lines[i + 1] = `${indent}, ${rest}`;
   }
 
-  return tokens;
+  return lines.join("\n");
 }
 
 /**
- * Formats BigQuery Standard SQL according to configurable case, indentation,
- * comma placement, and logical-operator line breaks while preserving literals,
- * backticks, and comments.
+ * Formats BigQuery Standard SQL using `sql-formatter` (`language: "bigquery"`)
+ * merged with optional JSON overrides, returning detailed parse/format status.
+ */
+export function formatBigQuerySqlDetailed(
+  sql: string,
+  options?: SqlFormatterOptions
+): FormatSqlDetailedResult {
+  if (!sql.trim()) {
+    return { formatted: "", configError: null, formatError: null };
+  }
+
+  const resolved = resolveEffectiveFormatterConfig(options);
+
+  try {
+    let formatted = formatWithSqlFormatter(sql, resolved.sqlFormatterOptions);
+    if (resolved.commaStyle === "leading") {
+      formatted = applyLeadingCommas(formatted);
+    }
+    return {
+      formatted: formatted.trim(),
+      configError: resolved.configError,
+      formatError: null,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      formatted: sql.trim(),
+      configError: resolved.configError,
+      formatError: msg,
+    };
+  }
+}
+
+/**
+ * Formats BigQuery Standard SQL using `sql-formatter` with configurable options
+ * and optional advanced JSON overrides.
  */
 export function formatBigQuerySql(
   sql: string,
   options?: SqlFormatterOptions
 ): string {
-  const keywordCase = options?.keywordCase ?? "upper";
-  const functionCase = options?.functionCase ?? "upper";
-  const indentUnit = " ".repeat(Math.max(1, Math.min(8, options?.indentSize ?? 2)));
-  const commaStyle = options?.commaStyle ?? "trailing";
-  const breakLogicalOperators = options?.breakLogicalOperators ?? false;
-
-  const rawTokens = tokenizeSql(sql.trim()).filter(
-    (t) => t.kind !== "whitespace"
-  );
-  if (rawTokens.length === 0) return "";
-
-  const out: string[] = [];
-  let parenDepth = 0;
-  let pendingBetweenAnd = false;
-
-  const pushSpaceIfNeeded = () => {
-    const last = out[out.length - 1];
-    if (
-      !last ||
-      last.endsWith("\n") ||
-      last.endsWith(" ") ||
-      last.endsWith("(") ||
-      last.endsWith(".")
-    ) {
-      return;
-    }
-    out.push(" ");
-  };
-
-  const pushNewline = (indent = 0) => {
-    while (out.length > 0 && out[out.length - 1] === " ") out.pop();
-    if (out.length > 0 && !out[out.length - 1].endsWith("\n")) {
-      out.push("\n");
-    }
-    if (indent > 0) {
-      out.push(indentUnit.repeat(indent));
-    }
-  };
-
-  for (let i = 0; i < rawTokens.length; i++) {
-    const tok = rawTokens[i];
-    const prev = i > 0 ? rawTokens[i - 1] : null;
-    const next = i + 1 < rawTokens.length ? rawTokens[i + 1] : null;
-
-    if (tok.kind === "literal_or_comment") {
-      const isLineComment =
-        tok.text.startsWith("--") || tok.text.startsWith("#");
-      if (isLineComment && prev && prev.text !== ";") {
-        pushSpaceIfNeeded();
-      } else if (isLineComment && out.length > 0) {
-        pushNewline(parenDepth);
-      } else {
-        pushSpaceIfNeeded();
-      }
-      out.push(tok.text);
-      if (isLineComment) {
-        pushNewline(parenDepth);
-      }
-      continue;
-    }
-
-    if (tok.kind === "word") {
-      const prevIsDot = prev?.text === ".";
-      const upper = tok.text.toUpperCase();
-      const isFuncCall = next?.text === "(" && UPPERCASE_FUNCTIONS.has(upper);
-
-      let wordText = tok.text;
-      if (!prevIsDot) {
-        if (isFuncCall) {
-          wordText = applyCase(tok.text, functionCase);
-        } else if (UPPERCASE_KEYWORDS.has(upper)) {
-          wordText = applyCase(tok.text, keywordCase);
-        }
-      }
-
-      if (parenDepth === 0 && !prevIsDot) {
-        const nextTok = i + 1 < rawTokens.length ? rawTokens[i + 1] : null;
-        const next2Tok = i + 2 < rawTokens.length ? rawTokens[i + 2] : null;
-        const nextUpper =
-          nextTok?.kind === "word" ? nextTok.text.toUpperCase() : "";
-        const next2Upper =
-          next2Tok?.kind === "word" ? next2Tok.text.toUpperCase() : "";
-        const twoWord = `${upper} ${nextUpper}`;
-        const threeWord = `${upper} ${nextUpper} ${next2Upper}`;
-
-        if (MULTI_WORD_CLAUSES.has(threeWord) && nextTok && next2Tok) {
-          pendingBetweenAnd = false;
-          if (out.length > 0) pushNewline(0);
-          out.push(
-            [tok.text, nextTok.text, next2Tok.text]
-              .map((part) => applyCase(part, keywordCase))
-              .join(" ")
-          );
-          i += 2;
-          continue;
-        }
-        if (MULTI_WORD_CLAUSES.has(twoWord) && nextTok) {
-          pendingBetweenAnd = false;
-          if (out.length > 0) pushNewline(0);
-          out.push(
-            [tok.text, nextTok.text]
-              .map((part) => applyCase(part, keywordCase))
-              .join(" ")
-          );
-          i += 1;
-          continue;
-        }
-        if (CLAUSE_BREAK_TRIGGERS.has(upper)) {
-          pendingBetweenAnd = false;
-          if (out.length > 0) {
-            pushNewline(0);
-            out.push(wordText);
-            continue;
-          }
-        }
-        if (upper === "JOIN") {
-          pendingBetweenAnd = false;
-          pushNewline(0);
-          out.push(wordText);
-          continue;
-        }
-        if (upper === "BETWEEN") {
-          pendingBetweenAnd = true;
-        } else if (upper === "AND" && pendingBetweenAnd) {
-          pendingBetweenAnd = false;
-        } else if (
-          breakLogicalOperators &&
-          (upper === "AND" || upper === "OR") &&
-          out.length > 0
-        ) {
-          pushNewline(1);
-          out.push(wordText);
-          continue;
-        }
-      }
-
-      pushSpaceIfNeeded();
-      out.push(wordText);
-      continue;
-    }
-
-    // Symbol handling
-    if (tok.text === "(") {
-      if (prev?.kind === "word" && UPPERCASE_KEYWORDS.has(prev.text.toUpperCase())) {
-        pushSpaceIfNeeded();
-      }
-      parenDepth += 1;
-      out.push("(");
-      continue;
-    }
-    if (tok.text === ")") {
-      parenDepth = Math.max(0, parenDepth - 1);
-      while (out.length > 0 && out[out.length - 1] === " ") out.pop();
-      out.push(")");
-      continue;
-    }
-    if (tok.text === ",") {
-      while (out.length > 0 && out[out.length - 1] === " ") out.pop();
-      if (parenDepth === 0) {
-        if (commaStyle === "leading") {
-          pushNewline(1);
-          out.push(", ");
-        } else {
-          out.push(",");
-          pushNewline(1);
-        }
-      } else {
-        out.push(",");
-        out.push(" ");
-      }
-      continue;
-    }
-    if (tok.text === ".") {
-      while (out.length > 0 && out[out.length - 1] === " ") out.pop();
-      out.push(".");
-      continue;
-    }
-    if (tok.text === ";") {
-      pendingBetweenAnd = false;
-      while (out.length > 0 && out[out.length - 1] === " ") out.pop();
-      out.push(";");
-      if (i + 1 < rawTokens.length) {
-        pushNewline(0);
-        out.push("\n");
-      }
-      continue;
-    }
-
-    pushSpaceIfNeeded();
-    out.push(tok.text);
-  }
-
-  return out
-    .join("")
-    .replace(/[ \t]+\n/g, "\n")
-    .trim();
+  return formatBigQuerySqlDetailed(sql, options).formatted;
 }
