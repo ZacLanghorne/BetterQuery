@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 const MAX_BUFFERED_RESULTS: usize = 50;
 const MAX_DISTINCT_TRACKED: usize = 200_000;
+const NULL_VALUE: Value = Value::Null;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -50,7 +51,19 @@ pub struct IndexedRow {
 #[serde(rename_all = "camelCase")]
 pub struct ColumnFilter {
     pub col_idx: usize,
+    #[serde(default)]
+    pub field_path: Vec<String>,
     pub query: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ColumnProjection {
+    pub col_idx: usize,
+    #[serde(default)]
+    pub field_path: Vec<String>,
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +72,7 @@ pub struct ResultWindowQuery {
     pub offset: usize,
     pub limit: usize,
     pub sort_col: Option<usize>,
+    pub sort_field_path: Vec<String>,
     pub sort_dir: Option<SortDirection>,
     pub filters: Vec<ColumnFilter>,
 }
@@ -83,8 +97,12 @@ pub struct SelectionStatsRequest {
     pub min_col: usize,
     pub max_col: usize,
     pub sort_col: Option<usize>,
+    #[serde(default)]
+    pub sort_field_path: Vec<String>,
     pub sort_dir: Option<SortDirection>,
     pub filters: Option<Vec<ColumnFilter>>,
+    #[serde(default)]
+    pub selected_columns: Option<Vec<ColumnProjection>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -365,11 +383,39 @@ fn matches_filter(cell: &Value, parsed: &ParsedFilter) -> bool {
     }
 }
 
-fn compile_filters(schema_len: usize, filters: &[ColumnFilter]) -> Vec<(usize, ParsedFilter)> {
+fn resolve_row_value<'a>(row: &'a [Value], col_idx: usize, field_path: &[String]) -> &'a Value {
+    let mut current = row.get(col_idx).unwrap_or(&NULL_VALUE);
+    for segment in field_path {
+        let Some(obj) = current.as_object() else {
+            return &NULL_VALUE;
+        };
+        current = obj.get(segment).unwrap_or(&NULL_VALUE);
+    }
+    current
+}
+
+fn resolve_schema_field<'a>(
+    schema: &'a [ColumnSchema],
+    col_idx: usize,
+    field_path: &[String],
+) -> Option<&'a ColumnSchema> {
+    let mut current = schema.get(col_idx)?;
+    for segment in field_path {
+        current = current.fields.iter().find(|f| f.name == *segment)?;
+    }
+    Some(current)
+}
+
+fn compile_filters(
+    schema_len: usize,
+    filters: &[ColumnFilter],
+) -> Vec<(usize, &[String], ParsedFilter)> {
     filters
         .iter()
         .filter(|f| f.col_idx < schema_len)
-        .filter_map(|f| parse_filter_query(&f.query).map(|parsed| (f.col_idx, parsed)))
+        .filter_map(|f| {
+            parse_filter_query(&f.query).map(|parsed| (f.col_idx, f.field_path.as_slice(), parsed))
+        })
         .collect()
 }
 
@@ -377,6 +423,7 @@ fn build_filtered_sorted_indices(
     buffered: &BufferedResult,
     filters: &[ColumnFilter],
     sort_col: Option<usize>,
+    sort_field_path: &[String],
     sort_dir: Option<SortDirection>,
 ) -> Vec<usize> {
     let compiled = compile_filters(buffered.schema.len(), filters);
@@ -388,8 +435,8 @@ fn build_filtered_sorted_indices(
             .iter()
             .enumerate()
             .filter_map(|(idx, row)| {
-                let matched = compiled.iter().all(|(col_idx, parsed)| {
-                    let cell = row.get(*col_idx).unwrap_or(&Value::Null);
+                let matched = compiled.iter().all(|(col_idx, field_path, parsed)| {
+                    let cell = resolve_row_value(row, *col_idx, field_path);
                     matches_filter(cell, parsed)
                 });
                 matched.then_some(idx)
@@ -400,8 +447,8 @@ fn build_filtered_sorted_indices(
     if let (Some(col_idx), Some(dir)) = (sort_col, sort_dir) {
         if col_idx < buffered.schema.len() {
             indices.sort_by(|&a, &b| {
-                let va = buffered.rows[a].get(col_idx).unwrap_or(&Value::Null);
-                let vb = buffered.rows[b].get(col_idx).unwrap_or(&Value::Null);
+                let va = resolve_row_value(&buffered.rows[a], col_idx, sort_field_path);
+                let vb = resolve_row_value(&buffered.rows[b], col_idx, sort_field_path);
                 compare_cell_values(va, vb, dir)
             });
         }
@@ -444,6 +491,7 @@ pub fn slice_buffered_result(
         buffered,
         &query.filters,
         query.sort_col,
+        &query.sort_field_path,
         query.sort_dir,
     );
     let filtered_total = indices.len();
@@ -539,6 +587,7 @@ pub fn compute_stats_for_buffered(
             buffered,
             filters,
             req.sort_col,
+            &req.sort_field_path,
             req.sort_dir,
         ))
     };
@@ -546,19 +595,57 @@ pub fn compute_stats_for_buffered(
     let visible_rows = filtered_indices
         .as_ref()
         .map_or(buffered.rows.len(), Vec::len);
-    if visible_rows == 0 || req.min_row > req.max_row || req.min_col > req.max_col {
+    if visible_rows == 0 || req.min_row > req.max_row || req.min_row >= visible_rows {
         return empty_selection_stats();
     }
-    if req.min_row >= visible_rows || req.min_col >= col_count {
+
+    let targets: Vec<(usize, Vec<String>, String, String)> = match req.selected_columns.as_ref() {
+        Some(cols) if !cols.is_empty() => cols
+            .iter()
+            .filter(|c| c.col_idx < col_count)
+            .map(|c| {
+                let root_col = &buffered.schema[c.col_idx];
+                let field_type = resolve_schema_field(&buffered.schema, c.col_idx, &c.field_path)
+                    .map(|f| f.field_type.clone())
+                    .unwrap_or_else(|| "STRING".to_string());
+                let name = c.label.clone().unwrap_or_else(|| {
+                    if c.field_path.is_empty() {
+                        root_col.name.clone()
+                    } else {
+                        format!("{}.{}", root_col.name, c.field_path.join("."))
+                    }
+                });
+                (c.col_idx, c.field_path.clone(), name, field_type)
+            })
+            .collect(),
+        _ => {
+            if req.min_col > req.max_col || req.min_col >= col_count {
+                return empty_selection_stats();
+            }
+            let col_start = req.min_col;
+            let col_end = req.max_col.min(col_count - 1);
+            (col_start..=col_end)
+                .map(|col_idx| {
+                    let schema_col = &buffered.schema[col_idx];
+                    (
+                        col_idx,
+                        vec![],
+                        schema_col.name.clone(),
+                        schema_col.field_type.clone(),
+                    )
+                })
+                .collect()
+        }
+    };
+
+    if targets.is_empty() {
         return empty_selection_stats();
     }
 
     let row_start = req.min_row;
     let row_end = req.max_row.min(visible_rows - 1);
-    let col_start = req.min_col;
-    let col_end = req.max_col.min(col_count - 1);
     let selected_rows = row_end - row_start + 1;
-    let selected_cols = col_end - col_start + 1;
+    let selected_cols = targets.len();
 
     let mut global_non_null = 0usize;
     let mut global_null = 0usize;
@@ -579,8 +666,8 @@ pub fn compute_stats_for_buffered(
     for v_row in row_start..=row_end {
         let orig_idx = filtered_indices.as_ref().map_or(v_row, |v| v[v_row]);
         let row = &buffered.rows[orig_idx];
-        for (offset_c, col_idx) in (col_start..=col_end).enumerate() {
-            let cell = row.get(col_idx).unwrap_or(&Value::Null);
+        for (offset_c, (col_idx, field_path, _, _)) in targets.iter().enumerate() {
+            let cell = resolve_row_value(row, *col_idx, field_path);
             if cell.is_null() {
                 global_null += 1;
                 col_null[offset_c] += 1;
@@ -612,25 +699,23 @@ pub fn compute_stats_for_buffered(
         }
     }
 
-    let per_column = (col_start..=col_end)
+    let per_column = targets
+        .into_iter()
         .enumerate()
-        .map(|(offset_c, col_idx)| {
-            let schema_col = &buffered.schema[col_idx];
-            ColumnSelectionStats {
-                col_idx,
-                column_name: schema_col.name.clone(),
-                field_type: schema_col.field_type.clone(),
-                total_cells: selected_rows,
-                non_null_count: col_non_null[offset_c],
-                null_count: col_null[offset_c],
-                numeric_count: col_nums[offset_c].count,
-                distinct_count: col_distinct[offset_c].len(),
-                distinct_truncated: col_distinct_truncated[offset_c],
-                sum: col_nums[offset_c].sum_opt(),
-                avg: col_nums[offset_c].avg(),
-                min: col_nums[offset_c].min,
-                max: col_nums[offset_c].max,
-            }
+        .map(|(offset_c, (col_idx, _, column_name, field_type))| ColumnSelectionStats {
+            col_idx,
+            column_name,
+            field_type,
+            total_cells: selected_rows,
+            non_null_count: col_non_null[offset_c],
+            null_count: col_null[offset_c],
+            numeric_count: col_nums[offset_c].count,
+            distinct_count: col_distinct[offset_c].len(),
+            distinct_truncated: col_distinct_truncated[offset_c],
+            sum: col_nums[offset_c].sum_opt(),
+            avg: col_nums[offset_c].avg(),
+            min: col_nums[offset_c].min,
+            max: col_nums[offset_c].max,
         })
         .collect();
 
@@ -737,6 +822,7 @@ mod tests {
                 offset: 49_950,
                 limit: 100,
                 sort_col: None,
+                sort_field_path: vec![],
                 sort_dir: None,
                 filters: vec![],
             },
@@ -754,6 +840,7 @@ mod tests {
                 offset: 0,
                 limit: 5,
                 sort_col: Some(0),
+                sort_field_path: vec![],
                 sort_dir: Some(SortDirection::Desc),
                 filters: vec![],
             },
@@ -813,9 +900,11 @@ mod tests {
                 offset: 0,
                 limit: 50,
                 sort_col: None,
+                sort_field_path: vec![],
                 sort_dir: None,
                 filters: vec![ColumnFilter {
                     col_idx: 0,
+                    field_path: vec![],
                     query: "east".into(),
                 }],
             },
@@ -832,9 +921,11 @@ mod tests {
                 offset: 0,
                 limit: 50,
                 sort_col: None,
+                sort_field_path: vec![],
                 sort_dir: None,
                 filters: vec![ColumnFilter {
                     col_idx: 0,
+                    field_path: vec![],
                     query: "null".into(),
                 }],
             },
@@ -850,9 +941,11 @@ mod tests {
                 offset: 0,
                 limit: 50,
                 sort_col: None,
+                sort_field_path: vec![],
                 sort_dir: None,
                 filters: vec![ColumnFilter {
                     col_idx: 1,
+                    field_path: vec![],
                     query: "> 10".into(),
                 }],
             },
@@ -866,18 +959,22 @@ mod tests {
                 offset: 0,
                 limit: 50,
                 sort_col: Some(2),
+                sort_field_path: vec![],
                 sort_dir: Some(SortDirection::Desc),
                 filters: vec![
                     ColumnFilter {
                         col_idx: 0,
+                        field_path: vec![],
                         query: "!=EU-West".into(),
                     },
                     ColumnFilter {
                         col_idx: 2,
+                        field_path: vec![],
                         query: ">=2025-01-01".into(),
                     },
                     ColumnFilter {
                         col_idx: 1,
+                        field_path: vec![],
                         query: "!null".into(),
                     },
                 ],
@@ -901,8 +998,10 @@ mod tests {
                 min_col: 1,
                 max_col: 1,
                 sort_col: None,
+                sort_field_path: vec![],
                 sort_dir: None,
                 filters: None,
+                selected_columns: None,
             },
         );
         assert_eq!(stats.selected_rows, 5);
@@ -929,11 +1028,14 @@ mod tests {
                 min_col: 0,
                 max_col: 1,
                 sort_col: None,
+                sort_field_path: vec![],
                 sort_dir: None,
                 filters: Some(vec![ColumnFilter {
                     col_idx: 0,
+                    field_path: vec![],
                     query: "US-".into(),
                 }]),
+                selected_columns: None,
             },
         );
         assert_eq!(filtered_stats.selected_rows, 3);
@@ -944,6 +1046,132 @@ mod tests {
         assert_eq!(filtered_stats.per_column.len(), 2);
         assert_eq!(filtered_stats.per_column[0].numeric_count, 0);
         assert_eq!(filtered_stats.per_column[1].numeric_count, 2);
+    }
+
+    #[test]
+    fn sorts_filters_and_computes_stats_on_nested_record_fields() {
+        let schema = vec![
+            ColumnSchema {
+                name: "user_id".into(),
+                field_type: "INT64".into(),
+                mode: "REQUIRED".into(),
+                fields: vec![],
+            },
+            ColumnSchema {
+                name: "address".into(),
+                field_type: "RECORD".into(),
+                mode: "NULLABLE".into(),
+                fields: vec![
+                    ColumnSchema {
+                        name: "city".into(),
+                        field_type: "STRING".into(),
+                        mode: "NULLABLE".into(),
+                        fields: vec![],
+                    },
+                    ColumnSchema {
+                        name: "geo".into(),
+                        field_type: "RECORD".into(),
+                        mode: "NULLABLE".into(),
+                        fields: vec![ColumnSchema {
+                            name: "lat".into(),
+                            field_type: "FLOAT64".into(),
+                            mode: "NULLABLE".into(),
+                            fields: vec![],
+                        }],
+                    },
+                ],
+            },
+        ];
+        let rows = vec![
+            vec![json!(1), json!({ "city": "Boston", "geo": { "lat": 42.36 } })],
+            vec![json!(2), Value::Null],
+            vec![json!(3), json!({ "city": "Austin", "geo": { "lat": 30.26 } })],
+            vec![json!(4), json!({ "city": "Seattle", "geo": { "lat": 47.61 } })],
+        ];
+        let res = BufferedResult {
+            result_id: "res_nested".into(),
+            tab_id: "tab_nested".into(),
+            schema,
+            rows,
+            total_rows: 4,
+            truncated: false,
+            remote_continuation: None,
+        };
+
+        // Sort ascending on nested address.geo.lat: NULL parent record sorts last
+        let sorted = slice_buffered_result(
+            &res,
+            &ResultWindowQuery {
+                result_id: res.result_id.clone(),
+                offset: 0,
+                limit: 10,
+                sort_col: Some(1),
+                sort_field_path: vec!["geo".into(), "lat".into()],
+                sort_dir: Some(SortDirection::Asc),
+                filters: vec![],
+            },
+        );
+        assert_eq!(
+            sorted.rows.iter().map(|r| r.row_index).collect::<Vec<_>>(),
+            vec![2, 0, 3, 1]
+        );
+
+        // Filter nested address.geo.lat >= 40
+        let filtered = slice_buffered_result(
+            &res,
+            &ResultWindowQuery {
+                result_id: res.result_id.clone(),
+                offset: 0,
+                limit: 10,
+                sort_col: None,
+                sort_field_path: vec![],
+                sort_dir: None,
+                filters: vec![ColumnFilter {
+                    col_idx: 1,
+                    field_path: vec!["geo".into(), "lat".into()],
+                    query: ">= 40".into(),
+                }],
+            },
+        );
+        assert_eq!(
+            filtered.rows.iter().map(|r| r.row_index).collect::<Vec<_>>(),
+            vec![0, 3]
+        );
+
+        // Selection stats using explicit selected_columns projection across sibling sub-columns
+        let stats = compute_stats_for_buffered(
+            &res,
+            &SelectionStatsRequest {
+                result_id: res.result_id.clone(),
+                min_row: 0,
+                max_row: 3,
+                min_col: 0,
+                max_col: 1,
+                sort_col: None,
+                sort_field_path: vec![],
+                sort_dir: None,
+                filters: None,
+                selected_columns: Some(vec![
+                    ColumnProjection {
+                        col_idx: 1,
+                        field_path: vec!["city".into()],
+                        label: Some("address.city".into()),
+                    },
+                    ColumnProjection {
+                        col_idx: 1,
+                        field_path: vec!["geo".into(), "lat".into()],
+                        label: Some("address.geo.lat".into()),
+                    },
+                ]),
+            },
+        );
+        assert_eq!(stats.selected_cols, 2);
+        assert_eq!(stats.numeric_count, 3);
+        assert!((stats.sum.unwrap() - (42.36 + 30.26 + 47.61)).abs() < 1e-6);
+        assert_eq!(stats.per_column[0].column_name, "address.city");
+        assert_eq!(stats.per_column[0].field_type, "STRING");
+        assert_eq!(stats.per_column[1].column_name, "address.geo.lat");
+        assert_eq!(stats.per_column[1].field_type, "FLOAT64");
     }
 
     #[tokio::test]

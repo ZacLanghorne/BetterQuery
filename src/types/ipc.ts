@@ -40,6 +40,8 @@ export interface ConnectionTestResult {
 
 export type SqlCaseStyle = "upper" | "lower" | "preserve";
 export type FormatterCommaStyle = "trailing" | "leading";
+export type ColumnAutocompleteOrder = "schema" | "alphabetical";
+export type CopilotInlineTriggerMode = "auto" | "manual";
 
 export interface AppSettings {
   costPerTibUsd: number;
@@ -55,6 +57,7 @@ export interface AppSettings {
   editorShowMinimap: boolean;
   editorFontLigatures: boolean;
   editorAutocomplete: boolean;
+  autocompleteColumnOrder: ColumnAutocompleteOrder;
   autoCapitalizeKeywords: boolean;
   // SQL Formatter
   formatterKeywordCase: SqlCaseStyle;
@@ -72,6 +75,16 @@ export interface AppSettings {
   formatOnSave: boolean;
   restoreLastWorkspaceFolder: boolean;
   confirmCloseDirtyTab: boolean;
+  // GitHub Copilot
+  copilotEnabled: boolean;
+  copilotInlineEnabled: boolean;
+  copilotInlineTriggerMode: CopilotInlineTriggerMode;
+  copilotInlineDebounceMs: number;
+  copilotChatModel: string | null;
+  copilotShareSchemaContext: boolean;
+  copilotIncludeViewDefinitions: boolean;
+  copilotEnterpriseUri: string | null;
+  copilotServerPath: string | null;
 }
 
 export interface WorkspaceTab {
@@ -162,7 +175,14 @@ export type SortDirection = "asc" | "desc";
 
 export interface ColumnFilter {
   colIdx: number;
+  fieldPath?: string[];
   query: string;
+}
+
+export interface ColumnProjection {
+  colIdx: number;
+  fieldPath?: string[];
+  label?: string;
 }
 
 export interface IndexedRow {
@@ -221,6 +241,13 @@ export interface CachedProjectSummary {
   resourceCount: number;
 }
 
+export interface DiscoveredProject {
+  projectId: string;
+  friendlyName: string | null;
+  numericId: string | null;
+  discoveredAt: number;
+}
+
 export interface CachedDatasetSummary {
   projectId: string;
   datasetId: string;
@@ -265,6 +292,83 @@ export interface CachedColumnInfo {
 export interface ResourceSchemaDetail {
   resource: CachedResourceSummary;
   columns: CachedColumnInfo[];
+}
+
+export interface StorageBreakdown {
+  activeLogicalBytes: number | null;
+  longTermLogicalBytes: number | null;
+  activePhysicalBytes: number | null;
+  longTermPhysicalBytes: number | null;
+}
+
+export interface UnderlyingTableRef {
+  projectId: string;
+  datasetId: string;
+  resourceName: string;
+}
+
+export interface ObjectInspectorTarget {
+  projectId: string;
+  datasetId: string;
+  resourceName: string;
+  resourceType?: string | null;
+}
+
+export interface InspectedColumn {
+  columnPath: string;
+  name: string;
+  depth: number;
+  dataType: string;
+  formattedType: string;
+  mode: string;
+  description: string | null;
+  defaultValueExpression: string | null;
+  collation: string | null;
+  isPartitionColumn: boolean;
+  partitionKind: string | null;
+  clusterOrder: number | null;
+  isRestricted: boolean;
+  policyTags: string[];
+  isPrimaryKey: boolean;
+  isForeignKey: boolean;
+}
+
+export interface ObjectInspectorDetail {
+  projectId: string;
+  datasetId: string;
+  resourceName: string;
+  resourceType: string;
+  routineType: string | null;
+  friendlyName: string | null;
+  description: string | null;
+  location: string | null;
+  creationTimeMs: number | null;
+  lastModifiedTimeMs: number | null;
+  expirationTimeMs: number | null;
+  numRows: number | null;
+  numBytes: number | null;
+  storage: StorageBreakdown;
+  partitioningInfo: string | null;
+  partitionField: string | null;
+  requirePartitionFilter: boolean;
+  clusteringFields: string[];
+  labels: [string, string][];
+  columns: InspectedColumn[];
+  ddl: string;
+  viewQuery: string | null;
+  viewUseLegacySql: boolean | null;
+  materializedViewEnableRefresh: boolean | null;
+  materializedViewRefreshIntervalMs: number | null;
+  materializedViewLastRefreshTimeMs: number | null;
+  externalSourceFormat: string | null;
+  externalSourceUris: string[];
+  snapshotBaseTable: UnderlyingTableRef | null;
+  snapshotTime: string | null;
+  routineLanguage: string | null;
+  routineReturnType: string | null;
+  routineDeterminism: string | null;
+  underlyingTables: UnderlyingTableRef[];
+  underlyingTablesSource: string | null;
 }
 
 export interface SearchHit {
@@ -321,6 +425,7 @@ export interface FavouriteItem {
   folderId: string | null;
   resourceType: string | null;
   sqlText: string | null;
+  trigger: string | null;
   createdAt: number;
 }
 
@@ -359,4 +464,68 @@ export interface BackendErrorPayload {
   code: string;
   message: string;
   details?: SqlDiagnostic[] | unknown;
+}
+
+export interface CopilotStatusPayload {
+  engineInstalled: boolean;
+  engineSource: string | null;
+  enginePath: string | null;
+  nodeVersion: string | null;
+  running: boolean;
+  authStatus: string;
+  username: string | null;
+  enterpriseUri: string | null;
+  error: string | null;
+}
+
+export interface CopilotSignInInitiateResult {
+  status: string;
+  userCode: string | null;
+  verificationUri: string | null;
+  expiresIn: number | null;
+  username: string | null;
+}
+
+export interface CopilotModelInfo {
+  id: string;
+  name: string;
+  scopes: string[];
+  preview: boolean;
+  isChatDefault?: boolean;
+  isChatFallback?: boolean;
+}
+
+export interface CopilotInlineItem {
+  insertText: string;
+  startLine: number;
+  startCharacter: number;
+  endLine: number;
+  endCharacter: number;
+  commandId: string | null;
+  commandArguments: unknown;
+}
+
+export interface CopilotChatSendResult {
+  conversationId: string;
+  turnId: string;
+  reply: string;
+}
+
+export interface CopilotProgressEvent {
+  conversationId: string;
+  turnId: string;
+  kind: string;
+  delta: string | null;
+  fullText: string;
+  error: string | null;
+}
+
+export interface CopilotInstallStatusEvent {
+  phase: string;
+  message: string;
+}
+
+export interface CopilotServerStatusEvent {
+  status: string;
+  message: string | null;
 }

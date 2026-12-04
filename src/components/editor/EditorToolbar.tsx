@@ -1,12 +1,17 @@
 import {
   AlertCircle,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Copy,
   FileCode2,
   Link2,
   Loader2,
   Lock,
   Play,
   RefreshCw,
+  RotateCw,
   Save,
   SaveAll,
   ShieldAlert,
@@ -14,8 +19,14 @@ import {
   Sparkles,
   Square,
   Star,
+  X,
 } from "lucide-react";
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
+import {
+  collectDryRunErrorText,
+  getUniqueRestrictedColumnNames,
+  parseRestrictedColumnErrors,
+} from "../../lib/bq-error-utils";
 import { openSaveQueryFavouriteModal } from "../explorer/SaveQueryFavouriteModal";
 import {
   getStatementAtOffset,
@@ -27,13 +38,16 @@ import {
   buildGuardSelectorState,
   buildRowLimitSelectorState,
 } from "../../lib/toolbar-options";
+import { useCopilotStore } from "../../store/useCopilotStore";
 import { useFilesStore } from "../../store/useFilesStore";
 import { useSettingsStore } from "../../store/useSettingsStore";
+import { useToastStore } from "../../store/useToastStore";
 import {
   isTabDirty,
   resolveEffectiveMaxBytesBilled,
   useWorkspaceStore,
 } from "../../store/useWorkspaceStore";
+import { RestrictedColumnsCallout } from "./RestrictedColumnsCallout";
 
 const LOCATIONS = [
   "US",
@@ -63,6 +77,15 @@ export function EditorToolbar() {
   } = useWorkspaceStore();
   const { settings } = useSettingsStore();
   const { rootPath, refreshAllOpenDirs } = useFilesStore();
+  const { showToast } = useToastStore();
+  const { status: copilotStatus, askCopilotPreset } = useCopilotStore();
+  const copilotReady =
+    settings.copilotEnabled && copilotStatus?.authStatus === "OK";
+
+  const [errorDetailsOpen, setErrorDetailsOpen] = useState(false);
+  const [restrictedStripDismissed, setRestrictedStripDismissed] =
+    useState(false);
+  const [copiedDryRun, setCopiedDryRun] = useState(false);
 
   const tab = tabs.find((t) => t.id === activeTabId);
 
@@ -72,6 +95,33 @@ export function EditorToolbar() {
     const active = getStatementAtOffset(tab.sql, tab.cursorOffset);
     return { count: stmts.length, active };
   }, [tab]);
+
+  const dryRunErrorText = useMemo(() => {
+    if (!tab || tab.dryRunStatus !== "error") return null;
+    return collectDryRunErrorText(tab.dryRunError, tab.dryRun);
+  }, [tab]);
+
+  const restrictedIssues = useMemo(
+    () => (dryRunErrorText ? parseRestrictedColumnErrors(dryRunErrorText) : []),
+    [dryRunErrorText]
+  );
+
+  const restrictedColCount = useMemo(
+    () => getUniqueRestrictedColumnNames(restrictedIssues).length,
+    [restrictedIssues]
+  );
+
+  useEffect(() => {
+    setErrorDetailsOpen(false);
+    setRestrictedStripDismissed(false);
+    setCopiedDryRun(false);
+  }, [tab?.id, dryRunErrorText]);
+
+  useEffect(() => {
+    if (!copiedDryRun) return;
+    const timer = window.setTimeout(() => setCopiedDryRun(false), 1800);
+    return () => window.clearTimeout(timer);
+  }, [copiedDryRun]);
 
   if (!tab) return null;
 
@@ -388,20 +438,41 @@ export function EditorToolbar() {
           ) : tab.dryRunStatus === "error" ? (
             <button
               type="button"
-              onClick={() => void triggerDryRun(tab.id)}
+              onClick={() => {
+                if (restrictedIssues.length > 0 && restrictedStripDismissed) {
+                  setRestrictedStripDismissed(false);
+                } else {
+                  setErrorDetailsOpen((v) => !v);
+                }
+              }}
               title={`${
-                tab.dryRunError ??
-                tab.dryRun?.diagnostics.map((d) => d.message).join("\n") ??
-                "Dry run failed"
-              }\n\nClick or press Ctrl+Shift+D to re-validate`}
-              className="flex h-7 max-w-md items-center gap-1.5 truncate rounded-full border border-rose-500/30 bg-rose-500/10 px-2.5 text-rose-300 transition hover:bg-rose-500/20"
+                dryRunErrorText ?? "Dry run failed"
+              }\n\nClick to expand or collapse error details`}
+              className={`flex h-7 max-w-md items-center gap-1.5 rounded-full border px-2.5 transition ${
+                restrictedIssues.length > 0
+                  ? "border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                  : "border-rose-500/35 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20"
+              }`}
             >
-              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+              {restrictedIssues.length > 0 ? (
+                <Lock className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+              ) : (
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+              )}
               <span className="truncate">
-                {tab.dryRunError ??
-                  tab.dryRun?.diagnostics[0]?.message ??
-                  "Syntax / validation error"}
+                {restrictedIssues.length > 0
+                  ? `${restrictedColCount} restricted column${restrictedColCount === 1 ? "" : "s"}`
+                  : dryRunErrorText ?? "Syntax / validation error"}
               </span>
+              {(
+                restrictedIssues.length > 0
+                  ? !restrictedStripDismissed
+                  : errorDetailsOpen
+              ) ? (
+                <ChevronUp className="h-3 w-3 shrink-0 opacity-75" />
+              ) : (
+                <ChevronDown className="h-3 w-3 shrink-0 opacity-75" />
+              )}
             </button>
           ) : (
             <button
@@ -416,6 +487,200 @@ export function EditorToolbar() {
           )}
         </div>
       </div>
+
+      {tab.dryRunStatus === "error" &&
+        dryRunErrorText &&
+        (errorDetailsOpen ||
+          (restrictedIssues.length > 0 && !restrictedStripDismissed)) && (
+          <div className="border-t border-rose-500/25 bg-rose-950/20 px-3 py-2 text-xs">
+            {restrictedIssues.length > 0 ? (
+              <div className="space-y-2">
+                <div className="flex items-start gap-2">
+                  <div className="min-w-0 flex-1">
+                    <RestrictedColumnsCallout
+                      issues={restrictedIssues}
+                      compact
+                      onJumpToColumn={(columnName, policyTag) =>
+                        window.dispatchEvent(
+                          new CustomEvent("betterquery:reveal-column", {
+                            detail: { columnName, policyTag },
+                          })
+                        )
+                      }
+                      onCopyFullError={async () => {
+                        await navigator.clipboard.writeText(dryRunErrorText);
+                        setCopiedDryRun(true);
+                        showToast("Copied dry-run error", "success");
+                      }}
+                      fullErrorCopied={copiedDryRun}
+                    />
+                  </div>
+                  <div className="flex shrink-0 flex-col items-end gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRestrictedStripDismissed(true);
+                        setErrorDetailsOpen(false);
+                      }}
+                      title="Collapse restricted columns panel"
+                      className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                    {copilotReady && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void askCopilotPreset(
+                            tab.id,
+                            "Rewrite this BigQuery query to avoid accessing the restricted policy-tag columns (using EXCEPT(...) or explicit non-restricted columns from the table schema).",
+                            {
+                              overrideError: dryRunErrorText,
+                              forceIncludeError: true,
+                            }
+                          )
+                        }
+                        title="Ask GitHub Copilot to rewrite around restricted columns"
+                        className="flex items-center gap-1 rounded border border-sky-500/35 bg-sky-500/15 px-1.5 py-0.5 text-[11px] text-sky-200 hover:bg-sky-500/25"
+                      >
+                        <Sparkles className="h-3 w-3 text-sky-400" />
+                        <span>Ask Copilot</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void triggerDryRun(tab.id)}
+                      title="Re-run dry-run validation (Ctrl+Shift+D)"
+                      className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[11px] text-zinc-200 hover:bg-zinc-800"
+                    >
+                      <RotateCw className="h-3 w-3" />
+                      <span>Re-validate</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setErrorDetailsOpen((v) => !v)}
+                      className="rounded px-1.5 py-0.5 text-[11px] text-rose-300/80 hover:bg-rose-500/15 hover:text-rose-200"
+                    >
+                      {errorDetailsOpen ? "Hide raw" : "Show raw"}
+                    </button>
+                  </div>
+                </div>
+
+                {errorDetailsOpen && (
+                  <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap rounded border border-rose-500/20 bg-zinc-950/70 p-2 font-mono-code text-[11px] leading-relaxed text-rose-200 select-text">
+                    {dryRunErrorText}
+                  </pre>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-medium text-rose-300">
+                    <AlertCircle className="h-3.5 w-3.5 text-rose-400" />
+                    <span>Dry Run Error</span>
+                    {tab.dryRun && tab.dryRun.diagnostics.length > 1 && (
+                      <span className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-normal text-rose-200">
+                        {tab.dryRun.diagnostics.length} issues
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {copilotReady && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void askCopilotPreset(
+                            tab.id,
+                            "Diagnose and fix the BigQuery dry-run error in this query.",
+                            {
+                              overrideError: dryRunErrorText,
+                              forceIncludeError: true,
+                            }
+                          )
+                        }
+                        title="Ask GitHub Copilot to fix this error"
+                        className="flex items-center gap-1 rounded border border-sky-500/35 bg-sky-500/15 px-2 py-0.5 text-[11px] text-sky-200 hover:bg-sky-500/25"
+                      >
+                        <Sparkles className="h-3 w-3 text-sky-400" />
+                        <span>Ask Copilot</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await navigator.clipboard.writeText(dryRunErrorText);
+                        setCopiedDryRun(true);
+                        showToast("Copied dry-run error", "success");
+                      }}
+                      className="flex items-center gap-1 rounded border border-rose-500/30 bg-zinc-950/60 px-2 py-0.5 text-[11px] text-rose-200 hover:bg-rose-500/20"
+                    >
+                      {copiedDryRun ? (
+                        <Check className="h-3 w-3 text-emerald-400" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                      <span>{copiedDryRun ? "Copied" : "Copy Error"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void triggerDryRun(tab.id)}
+                      className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-200 hover:bg-zinc-800"
+                    >
+                      <RotateCw className="h-3 w-3" />
+                      <span>Re-validate</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setErrorDetailsOpen(false)}
+                      title="Close error details"
+                      className="rounded p-0.5 text-rose-300/70 hover:bg-rose-500/20 hover:text-rose-100"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                {tab.dryRun && tab.dryRun.diagnostics.length > 0 ? (
+                  <div className="max-h-40 space-y-1 overflow-y-auto rounded border border-rose-500/20 bg-zinc-950/70 p-2">
+                    {tab.dryRun.diagnostics.map((diag, idx) => (
+                      <div
+                        key={`${idx}-${diag.line ?? 0}-${diag.column ?? 0}`}
+                        className="flex items-start gap-2 font-mono-code text-[11px] leading-relaxed text-rose-200 select-text"
+                      >
+                        {diag.line !== null && diag.column !== null && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              window.dispatchEvent(
+                                new CustomEvent("betterquery:reveal-position", {
+                                  detail: {
+                                    line: diag.line,
+                                    column: diag.column,
+                                  },
+                                })
+                              )
+                            }
+                            title={`Jump to line ${diag.line}, column ${diag.column}`}
+                            className="mt-0.5 shrink-0 rounded border border-rose-500/35 bg-rose-500/15 px-1.5 py-0 text-[10px] text-rose-200 hover:bg-rose-500/30"
+                          >
+                            {diag.line}:{diag.column}
+                          </button>
+                        )}
+                        <span className="min-w-0 whitespace-pre-wrap">
+                          {diag.message}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap rounded border border-rose-500/20 bg-zinc-950/70 p-2 font-mono-code text-[11px] leading-relaxed text-rose-200 select-text">
+                    {dryRunErrorText}
+                  </pre>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
       {tab.filePath && (
         <div className="flex items-center gap-1.5 border-t border-zinc-800/70 bg-zinc-950/60 px-3 py-1 font-mono-code text-[11px] text-zinc-400">

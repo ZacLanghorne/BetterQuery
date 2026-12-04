@@ -1,6 +1,20 @@
 import * as monaco from "monaco-editor";
-import { detectCompletionContext, extractReferencedTables } from "./bq-sql-context";
+import { useAuthStore } from "../store/useAuthStore";
+import { useExplorerStore } from "../store/useExplorerStore";
+import { useSettingsStore } from "../store/useSettingsStore";
+import {
+  buildColumnSortText,
+  type ColumnOrderMode,
+  detectCompletionContext,
+  extractReferencedTables,
+} from "./bq-sql-context";
 import { BIGQUERY_LANGUAGE_ID } from "./bq-sql-language";
+import { resolveFavouriteDisplay } from "./favourites-tree";
+import { prepareSnippetForInsertion } from "./sql-snippets";
+import {
+  ensureTableSchemaCached,
+  prefetchSchemasForSql,
+} from "./table-schema-prefetch";
 import { tauriApi } from "./tauri-api";
 
 const SQL_KEYWORDS = [
@@ -20,7 +34,7 @@ export function registerBigQueryCompletionProvider(): void {
 
   monaco.languages.registerCompletionItemProvider(BIGQUERY_LANGUAGE_ID, {
     triggerCharacters: [".", "`", " "],
-    provideCompletionItems: async (model, position) => {
+    provideCompletionItems: async (model, position, context) => {
       const linePrefix = model.getValueInRange({
         startLineNumber: position.lineNumber,
         startColumn: 1,
@@ -36,6 +50,11 @@ export function registerBigQueryCompletionProvider(): void {
         startColumn: word.startColumn,
         endColumn: word.endColumn,
       };
+      const columnOrder: ColumnOrderMode =
+        useSettingsStore.getState().settings.autocompleteColumnOrder === "alphabetical"
+          ? "alphabetical"
+          : "schema";
+      const defaultProjectId = useAuthStore.getState().profile?.billingProjectId;
 
       const suggestions: monaco.languages.CompletionItem[] = [];
 
@@ -112,7 +131,8 @@ export function registerBigQueryCompletionProvider(): void {
         return { suggestions };
       }
 
-      const refs = extractReferencedTables(model.getValue());
+      const fullText = model.getValue();
+      const refs = extractReferencedTables(fullText, defaultProjectId);
       if (refs.length > 0) {
         try {
           const tuples: [string, string, string][] = refs.map((r) => [
@@ -120,7 +140,7 @@ export function registerBigQueryCompletionProvider(): void {
             r.datasetId,
             r.tableName,
           ]);
-          const colMap = await tauriApi.explorerGetColumnsBatch(tuples);
+          let colMap = await tauriApi.explorerGetColumnsBatch(tuples);
 
           if (ctx.kind === "alias_columns") {
             const targetRef = refs.find(
@@ -129,46 +149,117 @@ export function registerBigQueryCompletionProvider(): void {
                 r.tableName.toLowerCase() === ctx.alias.toLowerCase()
             );
             if (targetRef) {
-              const cols =
-                colMap[
-                  `${targetRef.projectId}.${targetRef.datasetId}.${targetRef.tableName}`
-                ] ?? [];
-              for (const col of cols) {
+              const targetKey = `${targetRef.projectId}.${targetRef.datasetId}.${targetRef.tableName}`;
+              let cols = colMap[targetKey] ?? [];
+              if (cols.length === 0 && !targetRef.tableName.includes("*")) {
+                const loaded = await ensureTableSchemaCached(
+                  targetRef.projectId,
+                  targetRef.datasetId,
+                  targetRef.tableName,
+                  { skipCacheCheck: true }
+                );
+                if (loaded) {
+                  const refreshed = await tauriApi.explorerGetColumnsBatch([
+                    [targetRef.projectId, targetRef.datasetId, targetRef.tableName],
+                  ]);
+                  cols = refreshed[targetKey] ?? [];
+                }
+              }
+              cols.forEach((col, colIndex) => {
                 suggestions.push({
                   label: col.columnPath,
                   kind: monaco.languages.CompletionItemKind.Field,
                   insertText: col.columnPath,
                   detail: `${col.dataType} (${col.mode})`,
+                  documentation: col.description ?? undefined,
+                  sortText: buildColumnSortText(
+                    columnOrder,
+                    0,
+                    col.ordinalPos,
+                    col.columnPath,
+                    colIndex
+                  ),
                   range,
                 });
-              }
+              });
               return { suggestions };
             }
           }
 
+          const hasMissingRef = refs.some((r) => {
+            if (r.tableName.includes("*")) return false;
+            const key = `${r.projectId}.${r.datasetId}.${r.tableName}`;
+            return (colMap[key]?.length ?? 0) === 0;
+          });
+          if (hasMissingRef) {
+            const prefetchPromise = prefetchSchemasForSql(fullText, defaultProjectId);
+            if (
+              context.triggerKind === monaco.languages.CompletionTriggerKind.Invoke
+            ) {
+              await Promise.race([
+                prefetchPromise,
+                new Promise<void>((resolve) => setTimeout(resolve, 1200)),
+              ]);
+              colMap = await tauriApi.explorerGetColumnsBatch(tuples);
+            } else {
+              void prefetchPromise;
+            }
+          }
+
           const seenCols = new Set<string>();
-          for (const ref of refs) {
+          refs.forEach((ref, tableIndex) => {
             const key = `${ref.projectId}.${ref.datasetId}.${ref.tableName}`;
             const cols = colMap[key] ?? [];
-            for (const col of cols) {
-              if (seenCols.has(col.columnPath)) continue;
+            cols.forEach((col, colIndex) => {
+              if (seenCols.has(col.columnPath)) return;
               seenCols.add(col.columnPath);
               suggestions.push({
                 label: col.columnPath,
                 kind: monaco.languages.CompletionItemKind.Field,
                 insertText: col.columnPath,
                 detail: `${col.dataType} · ${ref.tableName}`,
-                sortText: `0_${col.columnPath}`,
+                documentation: col.description ?? undefined,
+                sortText: buildColumnSortText(
+                  columnOrder,
+                  tableIndex,
+                  col.ordinalPos,
+                  col.columnPath,
+                  colIndex
+                ),
                 range,
               });
-            }
-          }
+            });
+          });
         } catch {
           // ignore
         }
       }
 
       if (ctx.kind === "general") {
+        const favourites = useExplorerStore.getState().favourites;
+        for (const fav of favourites) {
+          if (fav.kind !== "query" || !fav.sqlText?.trim()) continue;
+          const trig = fav.trigger?.trim();
+          if (!trig) continue;
+          const display = resolveFavouriteDisplay(fav);
+          const prepared = prepareSnippetForInsertion(fav.sqlText);
+          suggestions.push({
+            label: trig,
+            kind: monaco.languages.CompletionItemKind.Snippet,
+            insertText: prepared.text,
+            insertTextRules: prepared.isSnippet
+              ? monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet
+              : undefined,
+            detail: `Favourite · ${display.primaryName}`,
+            documentation: {
+              value: `\`\`\`sql\n${fav.sqlText}\n\`\`\``,
+            },
+            filterText: `${trig} ${display.primaryName}`,
+            sortText: `0_0_${trig.toLowerCase()}`,
+            range,
+          });
+        }
+
         for (const kw of SQL_KEYWORDS) {
           suggestions.push({
             label: kw,

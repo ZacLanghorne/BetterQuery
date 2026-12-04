@@ -17,6 +17,7 @@ pub struct FavouriteItem {
     pub folder_id: Option<String>,
     pub resource_type: Option<String>,
     pub sql_text: Option<String>,
+    pub trigger: Option<String>,
     pub created_at: i64,
 }
 
@@ -49,6 +50,37 @@ pub struct CreateQueryFavouriteInput {
     pub sql_text: String,
     #[serde(default)]
     pub folder_id: Option<String>,
+    #[serde(default)]
+    pub trigger: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateQueryFavouriteInput {
+    pub id: String,
+    pub label: String,
+    pub sql_text: String,
+    #[serde(default)]
+    pub folder_id: Option<String>,
+    #[serde(default)]
+    pub trigger: Option<String>,
+}
+
+fn normalize_trigger(raw: Option<&str>) -> Result<Option<String>, AppError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(AppError::Config(
+            "Snippet trigger cannot contain spaces.".to_string(),
+        ));
+    }
+    if trimmed.chars().count() > 40 {
+        return Err(AppError::Config(
+            "Snippet trigger must be 40 characters or fewer.".to_string(),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 fn map_favourite_row(r: &Row<'_>) -> rusqlite::Result<FavouriteItem> {
@@ -63,12 +95,13 @@ fn map_favourite_row(r: &Row<'_>) -> rusqlite::Result<FavouriteItem> {
         resource_type: r.get(7)?,
         sql_text: r.get(8)?,
         created_at: r.get(9)?,
+        trigger: r.get(10)?,
     })
 }
 
 fn get_favourite_by_id(conn: &rusqlite::Connection, id: &str) -> Result<FavouriteItem, AppError> {
     conn.query_row(
-        "SELECT f.id, f.kind, f.project_id, f.dataset_id, f.resource_name, f.label, f.folder_id, cr.resource_type, f.sql_text, f.created_at
+        "SELECT f.id, f.kind, f.project_id, f.dataset_id, f.resource_name, f.label, f.folder_id, cr.resource_type, f.sql_text, f.created_at, f.trigger
          FROM favourites f
          LEFT JOIN cached_resources cr
            ON cr.project_id = f.project_id
@@ -104,7 +137,7 @@ fn verify_folder_exists(
 pub fn list_favourites(db: &Database) -> Result<Vec<FavouriteItem>, AppError> {
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
-            "SELECT f.id, f.kind, f.project_id, f.dataset_id, f.resource_name, f.label, f.folder_id, cr.resource_type, f.sql_text, f.created_at
+            "SELECT f.id, f.kind, f.project_id, f.dataset_id, f.resource_name, f.label, f.folder_id, cr.resource_type, f.sql_text, f.created_at, f.trigger
              FROM favourites f
              LEFT JOIN cached_resources cr
                ON cr.project_id = f.project_id
@@ -207,6 +240,7 @@ pub fn create_query_favourite(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    let clean_trigger = normalize_trigger(input.trigger.as_deref())?;
 
     db.with_conn(|conn| {
         verify_folder_exists(conn, clean_folder.as_ref())?;
@@ -214,11 +248,47 @@ pub fn create_query_favourite(
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().timestamp();
         conn.execute(
-            "INSERT INTO favourites (id, kind, project_id, dataset_id, resource_name, label, folder_id, sql_text, created_at)
-             VALUES (?1, 'query', '', NULL, NULL, ?2, ?3, ?4, ?5)",
-            params![id, trimmed_label, clean_folder, input.sql_text, now],
+            "INSERT INTO favourites (id, kind, project_id, dataset_id, resource_name, label, folder_id, sql_text, trigger, created_at)
+             VALUES (?1, 'query', '', NULL, NULL, ?2, ?3, ?4, ?5, ?6)",
+            params![id, trimmed_label, clean_folder, input.sql_text, clean_trigger, now],
         )?;
         get_favourite_by_id(conn, &id)
+    })
+}
+
+pub fn update_query_favourite(
+    db: &Database,
+    input: UpdateQueryFavouriteInput,
+) -> Result<FavouriteItem, AppError> {
+    let trimmed_label = input.label.trim();
+    if trimmed_label.is_empty() {
+        return Err(AppError::Config("Query favourite name cannot be empty".to_string()));
+    }
+    if input.sql_text.trim().is_empty() {
+        return Err(AppError::Config("SQL query cannot be empty".to_string()));
+    }
+
+    let clean_folder = input
+        .folder_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let clean_trigger = normalize_trigger(input.trigger.as_deref())?;
+
+    db.with_conn(|conn| {
+        verify_folder_exists(conn, clean_folder.as_ref())?;
+
+        let updated = conn.execute(
+            "UPDATE favourites
+             SET label = ?1, sql_text = ?2, folder_id = ?3, trigger = ?4
+             WHERE id = ?5 AND kind = 'query'",
+            params![trimmed_label, input.sql_text, clean_folder, clean_trigger, input.id],
+        )?;
+        if updated == 0 {
+            return Err(AppError::Config(format!("Query favourite not found: {}", input.id)));
+        }
+        get_favourite_by_id(conn, &input.id)
     })
 }
 
@@ -614,13 +684,14 @@ mod tests {
         let db = Database::open_in_memory().expect("db");
         let folder = create_favourite_folder(&db, "Snippets", None).expect("create folder");
 
-        // Reject empty name or SQL
+        // Reject empty name, empty SQL, or trigger with spaces
         assert!(create_query_favourite(
             &db,
             CreateQueryFavouriteInput {
                 label: "   ".into(),
                 sql_text: "SELECT 1".into(),
                 folder_id: None,
+                trigger: None,
             }
         )
         .is_err());
@@ -630,6 +701,17 @@ mod tests {
                 label: "Valid".into(),
                 sql_text: "  ".into(),
                 folder_id: None,
+                trigger: None,
+            }
+        )
+        .is_err());
+        assert!(create_query_favourite(
+            &db,
+            CreateQueryFavouriteInput {
+                label: "Bad Trigger".into(),
+                sql_text: "SELECT 1".into(),
+                folder_id: None,
+                trigger: Some("ct table".into()),
             }
         )
         .is_err());
@@ -640,6 +722,7 @@ mod tests {
                 label: "Daily Active Users".into(),
                 sql_text: "SELECT COUNT(DISTINCT user_id) FROM `p.d.events`;".into(),
                 folder_id: Some(folder.id.clone()),
+                trigger: Some("  dau  ".into()),
             },
         )
         .expect("create q1");
@@ -649,14 +732,33 @@ mod tests {
                 label: "Latest Orders".into(),
                 sql_text: "SELECT * FROM `p.d.orders` ORDER BY created_at DESC LIMIT 50;".into(),
                 folder_id: None,
+                trigger: None,
             },
         )
         .expect("create q2");
 
         assert_eq!(q1.kind, "query");
         assert_eq!(q1.folder_id.as_deref(), Some(folder.id.as_str()));
+        assert_eq!(q1.trigger.as_deref(), Some("dau"));
         assert_eq!(q2.kind, "query");
+        assert_eq!(q2.trigger, None);
         assert_eq!(list_favourites(&db).unwrap().len(), 2);
+
+        // Update query favourite + trigger
+        let q1_updated = update_query_favourite(
+            &db,
+            UpdateQueryFavouriteInput {
+                id: q1.id.clone(),
+                label: "DAU Template".into(),
+                sql_text: "SELECT COUNT(DISTINCT user_id) FROM `${1:p.d.events}`;".into(),
+                folder_id: Some(folder.id.clone()),
+                trigger: Some("ct_dau".into()),
+            },
+        )
+        .expect("update q1");
+        assert_eq!(q1_updated.label.as_deref(), Some("DAU Template"));
+        assert_eq!(q1_updated.trigger.as_deref(), Some("ct_dau"));
+        assert!(q1_updated.sql_text.as_deref().unwrap().contains("${1:p.d.events}"));
 
         // Deleting folder preserves q1 and resets folder_id to NULL after migration 006
         delete_favourite_folder(&db, &folder.id).expect("delete folder");
@@ -693,6 +795,7 @@ mod tests {
                 label: "Q".into(),
                 sql_text: "SELECT 1".into(),
                 folder_id: Some(mid_f.id.clone()),
+                trigger: None,
             },
         )
         .expect("query in mid folder");

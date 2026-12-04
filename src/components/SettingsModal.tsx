@@ -1,16 +1,28 @@
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
+  Check,
   Code2,
+  Copy,
+  Download,
+  ExternalLink,
   FolderOpen,
+  LogIn,
+  LogOut,
   Palette,
+  RefreshCw,
   RotateCcw,
   Search,
   ShieldCheck,
+  Sparkles,
   Wand2,
   X,
 } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { formatBigQuerySql } from "../lib/bq-sql-formatter";
+import { buildChatModelPickerState } from "../lib/copilot-chat-parser";
+import { useCopilotStore } from "../store/useCopilotStore";
 import {
+  type CopilotInlineTriggerMode,
   DEFAULT_APP_SETTINGS,
   formatterOptionsFromSettings,
   type ThemePreference,
@@ -18,7 +30,12 @@ import {
 } from "../store/useSettingsStore";
 import { useToastStore } from "../store/useToastStore";
 import { useWorkspaceStore } from "../store/useWorkspaceStore";
-import type { AppSettings, FormatterCommaStyle, SqlCaseStyle } from "../types/ipc";
+import type {
+  AppSettings,
+  ColumnAutocompleteOrder,
+  FormatterCommaStyle,
+  SqlCaseStyle,
+} from "../types/ipc";
 
 const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
@@ -46,12 +63,13 @@ const ROW_LIMIT_PRESETS: { label: string; value: string }[] = [
 
 const SAMPLE_FORMAT_SQL = `select user_id, count(*) as orders, sum(total_usd) as revenue from \`my-proj.analytics.orders\` where status = 'paid' and created_at >= '2026-01-01' or is_vip = true group by user_id order by revenue desc limit 100;`;
 
-type SettingsCategoryId =
+export type SettingsCategoryId =
   | "appearance"
   | "editor"
   | "formatter"
   | "execution"
-  | "files";
+  | "files"
+  | "copilot";
 
 interface CategoryDef {
   id: SettingsCategoryId;
@@ -84,6 +102,11 @@ const CATEGORIES: CategoryDef[] = [
     id: "files",
     label: "Files & Workspace",
     icon: <FolderOpen className="h-3.5 w-3.5 text-rose-400" />,
+  },
+  {
+    id: "copilot",
+    label: "GitHub Copilot",
+    icon: <Sparkles className="h-3.5 w-3.5 text-sky-400" />,
   },
 ];
 
@@ -181,17 +204,39 @@ function SegmentedOption<T extends string | number>({
 interface SettingsModalProps {
   openModal: boolean;
   onClose: () => void;
+  initialCategory?: SettingsCategoryId;
 }
 
-export function SettingsModal({ openModal, onClose }: SettingsModalProps) {
+export function SettingsModal({
+  openModal,
+  onClose,
+  initialCategory = "appearance",
+}: SettingsModalProps) {
   const { settings, updateSettings } = useSettingsStore();
   const { activeTabId, triggerDryRun } = useWorkspaceStore();
   const { showToast } = useToastStore();
+  const {
+    status: copilotStatus,
+    installing: copilotInstalling,
+    installMessage: copilotInstallMsg,
+    pendingDeviceAuth,
+    confirmingSignIn,
+    authError: copilotAuthError,
+    models: copilotModels,
+    refreshStatus: refreshCopilotStatus,
+    installEngine: installCopilotEngine,
+    initiateSignIn: initiateCopilotSignIn,
+    confirmSignIn: confirmCopilotSignIn,
+    signOut: signOutCopilot,
+    loadModels: loadCopilotModels,
+    stopEngine: stopCopilotEngine,
+  } = useCopilotStore();
 
   const [activeCategory, setActiveCategory] =
-    useState<SettingsCategoryId>("appearance");
+    useState<SettingsCategoryId>(initialCategory);
   const [searchQuery, setSearchQuery] = useState("");
   const [draft, setDraft] = useState<AppSettings>({ ...DEFAULT_APP_SETTINGS });
+  const [copiedCode, setCopiedCode] = useState(false);
 
   // Specialized preset/custom input mirrors for nullable numeric guards/limits
   const [costPerTibInput, setCostPerTibInput] = useState("6.25");
@@ -245,8 +290,14 @@ export function SettingsModal({ openModal, onClose }: SettingsModalProps) {
   useEffect(() => {
     if (!openModal) return;
     setSearchQuery("");
+    setActiveCategory(initialCategory);
     hydrateDraft(settings);
-  }, [openModal, settings]);
+    void refreshCopilotStatus().then((st) => {
+      if (st?.authStatus === "OK") {
+        void loadCopilotModels();
+      }
+    });
+  }, [openModal, initialCategory, settings, refreshCopilotStatus, loadCopilotModels]);
 
   useEffect(() => {
     if (!openModal) return;
@@ -327,11 +378,26 @@ export function SettingsModal({ openModal, onClose }: SettingsModalProps) {
         5,
         Math.min(50, Math.round(draft.maxResultTabs || 20))
       ),
+      copilotInlineDebounceMs: Math.max(
+        150,
+        Math.min(2000, Math.round(draft.copilotInlineDebounceMs || 400))
+      ),
+      copilotChatModel: draft.copilotChatModel?.trim() || null,
+      copilotEnterpriseUri: draft.copilotEnterpriseUri?.trim() || null,
+      copilotServerPath: draft.copilotServerPath?.trim() || null,
     };
 
     setSaving(true);
     try {
       await updateSettings(nextSettings);
+      if (!nextSettings.copilotEnabled) {
+        await stopCopilotEngine();
+      } else {
+        const st = await refreshCopilotStatus();
+        if (st?.authStatus === "OK") {
+          void loadCopilotModels();
+        }
+      }
       showToast("Settings saved", "success");
       onClose();
       if (activeTabId && nextSettings.autoDryRun) {
@@ -467,6 +533,25 @@ export function SettingsModal({ openModal, onClose }: SettingsModalProps) {
           checked={draft.editorAutocomplete}
           onChange={(v) => setField("editorAutocomplete", v)}
           label="Auto-Complete Suggestions"
+        />
+      ),
+    },
+    {
+      id: "autocomplete-column-order",
+      category: "editor",
+      title: "Column Autocomplete Order",
+      description:
+        "Order column suggestions in the SQL editor by their table schema position or alphabetically.",
+      keywords:
+        "autocomplete column order sort schema alphabetical intellisense suggestions",
+      render: () => (
+        <SegmentedOption<ColumnAutocompleteOrder>
+          value={(draft.autocompleteColumnOrder as ColumnAutocompleteOrder) || "schema"}
+          options={[
+            { value: "schema", label: "Schema order" },
+            { value: "alphabetical", label: "Alphabetical" },
+          ]}
+          onChange={(v) => setField("autocompleteColumnOrder", v)}
         />
       ),
     },
@@ -815,6 +900,184 @@ export function SettingsModal({ openModal, onClose }: SettingsModalProps) {
         />
       ),
     },
+
+    // GitHub Copilot
+    {
+      id: "copilot-enabled",
+      category: "copilot",
+      title: "Enable GitHub Copilot",
+      description:
+        "Turn on the local @github/copilot-language-server bridge for inline suggestions and chat. Disabled uses zero background resources.",
+      keywords: "copilot ai github enable lsp",
+      render: () => (
+        <ToggleSwitch
+          checked={draft.copilotEnabled}
+          onChange={(v) => setField("copilotEnabled", v)}
+          label="Enable GitHub Copilot"
+        />
+      ),
+    },
+    {
+      id: "copilot-inline-enabled",
+      category: "copilot",
+      title: "Inline Ghost-Text Suggestions",
+      description:
+        "Show multi-line BigQuery SQL completions as subtle ghost text while editing scripts.",
+      keywords: "copilot inline ghost text autocomplete tab",
+      render: () => (
+        <ToggleSwitch
+          checked={draft.copilotInlineEnabled}
+          onChange={(v) => setField("copilotInlineEnabled", v)}
+          label="Inline Ghost-Text Suggestions"
+        />
+      ),
+    },
+    {
+      id: "copilot-trigger-mode",
+      category: "copilot",
+      title: "Inline Suggestion Trigger Mode",
+      description:
+        "Automatically suggest after a brief typing pause, or wait until you press Alt+\\.",
+      keywords: "copilot inline trigger auto manual alt backslash",
+      render: () => (
+        <SegmentedOption<CopilotInlineTriggerMode>
+          value={draft.copilotInlineTriggerMode}
+          onChange={(v) => setField("copilotInlineTriggerMode", v)}
+          options={[
+            { value: "auto", label: "Automatic" },
+            { value: "manual", label: "Manual (Alt+\\)" },
+          ]}
+        />
+      ),
+    },
+    {
+      id: "copilot-debounce",
+      category: "copilot",
+      title: "Inline Suggestion Delay (ms)",
+      description:
+        "Pause after typing stops before requesting an automatic inline suggestion (150–2000 ms).",
+      keywords: "copilot debounce delay ms inline timing",
+      render: () => (
+        <div className="flex items-center gap-1.5">
+          <input
+            type="number"
+            min={150}
+            max={2000}
+            step={50}
+            value={draft.copilotInlineDebounceMs}
+            onChange={(e) =>
+              setField(
+                "copilotInlineDebounceMs",
+                Number.parseInt(e.target.value, 10) || 400
+              )
+            }
+            className="w-20 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-right font-mono-code text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+          />
+          <span className="text-[11px] text-zinc-500">ms</span>
+        </div>
+      ),
+    },
+    {
+      id: "copilot-chat-model",
+      category: "copilot",
+      title: "Default Chat Model",
+      description:
+        "Model used by the Copilot Chat panel (populated once signed in).",
+      keywords: "copilot model chat claude gpt gemini",
+      render: () => {
+        const picker = buildChatModelPickerState(copilotModels);
+        const selectVal =
+          draft.copilotChatModel &&
+          picker.explicitModels.some((m) => m.id === draft.copilotChatModel)
+            ? draft.copilotChatModel
+            : "";
+        return (
+          <select
+            value={selectVal}
+            onChange={(e) =>
+              setField("copilotChatModel", e.target.value || null)
+            }
+            className="max-w-[210px] rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+          >
+            <option value="">{picker.autoLabel}</option>
+            {picker.explicitModels.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name}
+                {m.preview ? " (Preview)" : ""}
+              </option>
+            ))}
+          </select>
+        );
+      },
+    },
+    {
+      id: "copilot-share-schema",
+      category: "copilot",
+      title: "Share BigQuery Schema Metadata",
+      description:
+        "Automatically provide table/view column names, types, descriptions, partitioning, and clustering from SQLite cache. Table row data is never shared.",
+      keywords: "copilot schema metadata privacy columns table",
+      render: () => (
+        <ToggleSwitch
+          checked={draft.copilotShareSchemaContext}
+          onChange={(v) => setField("copilotShareSchemaContext", v)}
+          label="Share BigQuery Schema Metadata"
+        />
+      ),
+    },
+    {
+      id: "copilot-include-views",
+      category: "copilot",
+      title: "Include View SQL Definitions",
+      description:
+        "Also include cached BigQuery VIEW / MATERIALIZED VIEW SQL definitions alongside column schemas when referenced.",
+      keywords: "copilot view sql definition metadata ddl",
+      render: () => (
+        <ToggleSwitch
+          checked={draft.copilotIncludeViewDefinitions}
+          onChange={(v) => setField("copilotIncludeViewDefinitions", v)}
+          label="Include View SQL Definitions"
+        />
+      ),
+    },
+    {
+      id: "copilot-server-path",
+      category: "copilot",
+      title: "Custom Language Server Path",
+      description:
+        "Optional override path to a local copilot-language-server executable or language-server.js script.",
+      keywords: "copilot path executable node binary custom",
+      render: () => (
+        <input
+          type="text"
+          value={draft.copilotServerPath ?? ""}
+          onChange={(e) =>
+            setField("copilotServerPath", e.target.value || null)
+          }
+          placeholder="Auto-detect"
+          className="w-52 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 font-mono-code text-[11px] text-zinc-100 placeholder:text-zinc-600 focus:border-sky-500 focus:outline-none"
+        />
+      ),
+    },
+    {
+      id: "copilot-enterprise-uri",
+      category: "copilot",
+      title: "GitHub Enterprise Server URL",
+      description:
+        "Optional URL for GitHub Enterprise Server accounts (e.g. https://github.company.com).",
+      keywords: "copilot github enterprise ghe uri url",
+      render: () => (
+        <input
+          type="text"
+          value={draft.copilotEnterpriseUri ?? ""}
+          onChange={(e) =>
+            setField("copilotEnterpriseUri", e.target.value || null)
+          }
+          placeholder="github.com (default)"
+          className="w-52 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-sky-500 focus:outline-none"
+        />
+      ),
+    },
   ];
 
   const normalizedSearch = searchQuery.trim().toLowerCase();
@@ -961,6 +1224,170 @@ export function SettingsModal({ openModal, onClose }: SettingsModalProps) {
                     {item.render()}
                   </SettingRow>
                 ))}
+
+                {activeCategory === "copilot" && (
+                  <div className="mt-4 space-y-3 rounded-lg border border-zinc-800 bg-zinc-900/50 p-3.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="font-medium text-zinc-100">
+                          Engine &amp; GitHub Account
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-zinc-400">
+                          {copilotStatus?.engineInstalled ? (
+                            <>
+                              Engine ready ({copilotStatus.engineSource ?? "detected"})
+                              {copilotStatus.nodeVersion
+                                ? ` · Node ${copilotStatus.nodeVersion}`
+                                : ""}
+                            </>
+                          ) : copilotStatus?.nodeVersion ? (
+                            <>
+                              Node {copilotStatus.nodeVersion} detected · Language server not installed yet
+                            </>
+                          ) : (
+                            "Requires Node.js >= 20.8 on PATH or a custom binary path above."
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void refreshCopilotStatus()}
+                          title="Refresh Copilot status"
+                          className="rounded border border-zinc-700 bg-zinc-900 p-1.5 text-zinc-300 hover:bg-zinc-800"
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" />
+                        </button>
+                        {!copilotStatus?.engineInstalled && (
+                          <button
+                            type="button"
+                            disabled={copilotInstalling}
+                            onClick={() => void installCopilotEngine()}
+                            className="flex items-center gap-1.5 rounded bg-sky-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            <span>
+                              {copilotInstalling
+                                ? "Installing..."
+                                : "Install Copilot Engine"}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {copilotInstallMsg && (
+                      <div className="rounded border border-zinc-800 bg-zinc-950/70 px-2.5 py-1.5 text-[11px] text-zinc-300">
+                        {copilotInstallMsg}
+                      </div>
+                    )}
+
+                    {copilotStatus?.engineInstalled && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-3">
+                        {copilotStatus.authStatus === "OK" ? (
+                          <>
+                            <div className="flex items-center gap-2 text-emerald-300">
+                              <span className="h-2 w-2 rounded-full bg-emerald-400" />
+                              <span>
+                                Signed in
+                                {copilotStatus.username
+                                  ? ` as ${copilotStatus.username}`
+                                  : ""}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => void signOutCopilot()}
+                              className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800"
+                            >
+                              <LogOut className="h-3 w-3" />
+                              <span>Sign Out</span>
+                            </button>
+                          </>
+                        ) : pendingDeviceAuth?.userCode ? (
+                          <div className="w-full space-y-2 rounded border border-sky-500/30 bg-sky-500/10 p-2.5">
+                            <div className="text-[11px] text-sky-200">
+                              Enter this one-time code on GitHub, then click{" "}
+                              <strong>Confirm Sign-In</strong>:
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <code className="rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1 font-mono-code text-sm font-semibold tracking-wider text-zinc-100">
+                                {pendingDeviceAuth.userCode}
+                              </code>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await navigator.clipboard.writeText(
+                                    pendingDeviceAuth.userCode ?? ""
+                                  );
+                                  setCopiedCode(true);
+                                  window.setTimeout(() => setCopiedCode(false), 1800);
+                                  const uri =
+                                    pendingDeviceAuth.verificationUri ??
+                                    "https://github.com/login/device";
+                                  try {
+                                    await openUrl(uri);
+                                  } catch {
+                                    window.open(uri, "_blank", "noopener,noreferrer");
+                                  }
+                                }}
+                                className="flex items-center gap-1 rounded border border-sky-500/40 bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-sky-500"
+                              >
+                                {copiedCode ? (
+                                  <Check className="h-3 w-3" />
+                                ) : (
+                                  <Copy className="h-3 w-3" />
+                                )}
+                                <span>Copy Code &amp; Open GitHub</span>
+                                <ExternalLink className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={confirmingSignIn}
+                                onClick={() => void confirmCopilotSignIn()}
+                                className="rounded border border-emerald-500/40 bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                              >
+                                {confirmingSignIn
+                                  ? "Confirming..."
+                                  : "Confirm Sign-In"}
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <>
+                            <span className="text-[11px] text-zinc-400">
+                              Not signed in to GitHub Copilot
+                            </span>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                if (!draft.copilotEnabled) {
+                                  setField("copilotEnabled", true);
+                                  await updateSettings({
+                                    ...draft,
+                                    copilotEnabled: true,
+                                  });
+                                }
+                                await initiateCopilotSignIn();
+                              }}
+                              className="flex items-center gap-1.5 rounded bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-sky-500"
+                            >
+                              <LogIn className="h-3 w-3" />
+                              <span>Sign in with GitHub</span>
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )}
+
+                    {copilotAuthError && (
+                      <div className="rounded border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-200">
+                        {copilotAuthError}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 

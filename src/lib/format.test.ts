@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { estimateCostUsd, formatBytes, formatCostUsd, formatDurationMs } from "./format";
+import {
+  buildBigQueryConsoleJobUrl,
+  estimateCostUsd,
+  formatBytes,
+  formatCostUsd,
+  formatDurationMs,
+} from "./format";
 
 describe("format utilities", () => {
   it("formats IEC byte sizes cleanly", () => {
@@ -22,5 +28,14 @@ describe("format utilities", () => {
     expect(formatDurationMs(420)).toBe("420 ms");
     expect(formatDurationMs(2340)).toBe("2.34 s");
     expect(formatDurationMs(65400)).toBe("1m 5.4s");
+  });
+
+  it("builds BigQuery Cloud Console job URLs", () => {
+    expect(buildBigQueryConsoleJobUrl("my-proj", "EU", "bquxjob_123")).toBe(
+      "https://console.cloud.google.com/bigquery?project=my-proj&j=bq:EU:bquxjob_123&page=queryresults"
+    );
+    expect(buildBigQueryConsoleJobUrl("my proj", null, "job:1")).toBe(
+      "https://console.cloud.google.com/bigquery?project=my%20proj&j=bq:US:job%3A1&page=queryresults"
+    );
   });
 });

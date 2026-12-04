@@ -100,12 +100,14 @@ async fn export_buffered_and_remote(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn results_fetch_window(
     state: State<'_, AppState>,
     result_id: String,
     offset: usize,
     limit: usize,
     sort_col: Option<usize>,
+    sort_field_path: Option<Vec<String>>,
     sort_dir: Option<SortDirection>,
     filters: Option<Vec<ColumnFilter>>,
 ) -> Result<ResultWindowResponse, AppError> {
@@ -115,6 +117,7 @@ pub async fn results_fetch_window(
         offset,
         limit: clamped_limit,
         sort_col,
+        sort_field_path: sort_field_path.unwrap_or_default(),
         sort_dir,
         filters: filters.unwrap_or_default(),
     };

@@ -8,9 +8,11 @@ import {
   PanelLeft,
   Search,
   Settings,
+  Sparkles,
   Sun,
 } from "lucide-react";
 import { useAuthStore } from "../store/useAuthStore";
+import { useCopilotStore } from "../store/useCopilotStore";
 import { useExplorerStore } from "../store/useExplorerStore";
 import { useSettingsStore } from "../store/useSettingsStore";
 
@@ -32,6 +34,19 @@ export function HeaderBar({
   const { profile, adcStatus } = useAuthStore();
   const { settings, cycleTheme } = useSettingsStore();
   const { setQuickSearchOpen } = useExplorerStore();
+  const {
+    status: copilotStatus,
+    chatOpen,
+    toggleChat,
+    inlinePaused,
+    threadsByTabId,
+  } = useCopilotStore();
+
+  const anyCopilotStreaming = Object.values(threadsByTabId).some(
+    (t) => t.sending
+  );
+  const copilotSignedIn =
+    settings.copilotEnabled && copilotStatus?.authStatus === "OK";
 
   const billingProject = profile?.billingProjectId?.trim();
   const authLabel =
@@ -132,6 +147,38 @@ export function HeaderBar({
           <kbd className="rounded bg-zinc-950 px-1.5 py-0.2 text-[10px] text-zinc-500 ring-1 ring-zinc-800">
             Ctrl+K
           </kbd>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => toggleChat()}
+          title={
+            anyCopilotStreaming
+              ? "GitHub Copilot (generating...) · Ctrl+Shift+I"
+              : copilotSignedIn
+                ? inlinePaused
+                  ? "GitHub Copilot (inline paused) · Ctrl+Shift+I"
+                  : `GitHub Copilot Ready${copilotStatus?.username ? ` (${copilotStatus.username})` : ""} · Ctrl+Shift+I`
+                : "GitHub Copilot · Ctrl+Shift+I"
+          }
+          className={`relative rounded-md border p-1.5 transition ${
+            chatOpen
+              ? "border-sky-500/40 bg-sky-500/15 text-sky-300"
+              : "border-zinc-800 bg-zinc-900/60 text-zinc-300 hover:border-zinc-700 hover:bg-zinc-900 hover:text-zinc-100"
+          }`}
+        >
+          <Sparkles className="h-3.5 w-3.5" />
+          <span
+            className={`absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full ring-1 ring-zinc-950 ${
+              anyCopilotStreaming
+                ? "animate-pulse bg-sky-400"
+                : copilotSignedIn
+                  ? inlinePaused
+                    ? "bg-amber-400"
+                    : "bg-emerald-400"
+                  : "bg-zinc-600"
+            }`}
+          />
         </button>
 
         <button

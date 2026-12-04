@@ -2,6 +2,8 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Download,
   ExternalLink,
@@ -9,22 +11,28 @@ import {
   FilePlus2,
   FileSpreadsheet,
   History,
+  Lock,
   RotateCcw,
+  Sparkles,
   Star,
   Table2,
   X,
   XCircle,
   Zap,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { parseRestrictedColumnErrors } from "../../lib/bq-error-utils";
 import { formatBytes, formatCostUsd, formatDurationMs } from "../../lib/format";
 import { exportLoadedResult, type ExportFormat } from "../../lib/result-export";
 import { normalizeIpcError } from "../../lib/tauri-api";
+import { useCopilotStore } from "../../store/useCopilotStore";
+import { useSettingsStore } from "../../store/useSettingsStore";
 import { useToastStore } from "../../store/useToastStore";
 import {
   type ResultTabEntry,
   useWorkspaceStore,
 } from "../../store/useWorkspaceStore";
+import { RestrictedColumnsCallout } from "../editor/RestrictedColumnsCallout";
 import { ContextMenu, type ContextMenuState } from "../ui/ContextMenu";
 import { openSaveQueryFavouriteModal } from "../explorer/SaveQueryFavouriteModal";
 import { ExportMenu } from "./ExportMenu";
@@ -49,8 +57,14 @@ export function ResultsPanel() {
     executeQuery,
   } = useWorkspaceStore();
   const { showToast } = useToastStore();
+  const { settings } = useSettingsStore();
+  const { status: copilotStatus, askCopilotPreset } = useCopilotStore();
+  const copilotReady =
+    settings.copilotEnabled && copilotStatus?.authStatus === "OK";
 
   const [copiedJobId, setCopiedJobId] = useState(false);
+  const [copiedRunError, setCopiedRunError] = useState(false);
+  const [showRawRunError, setShowRawRunError] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [gridStatus, setGridStatus] = useState<GridStatusInfo | null>(null);
 
@@ -61,9 +75,25 @@ export function ResultsPanel() {
   const runError = editorTab?.runError ?? null;
   const running = editorTab?.running ?? false;
 
+  const runRestrictedIssues = useMemo(
+    () => parseRestrictedColumnErrors(runError),
+    [runError]
+  );
+
   useEffect(() => {
     setGridStatus(null);
   }, [result?.resultId]);
+
+  useEffect(() => {
+    setCopiedRunError(false);
+    setShowRawRunError(false);
+  }, [runError]);
+
+  useEffect(() => {
+    if (!copiedRunError) return;
+    const timer = window.setTimeout(() => setCopiedRunError(false), 1800);
+    return () => window.clearTimeout(timer);
+  }, [copiedRunError]);
 
   const handleCopyJobId = async (jobId: string) => {
     await navigator.clipboard.writeText(jobId);
@@ -319,33 +349,126 @@ export function ResultsPanel() {
         ) : (
           <>
             {runError && editorTab && (
-              <div className="mx-3 mt-2.5 flex items-start justify-between gap-2.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
-                <div className="flex min-w-0 items-start gap-2">
-                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
-                  <div className="space-y-2">
-                    <div className="whitespace-pre-wrap font-mono-code leading-relaxed">
-                      {runError}
-                    </div>
-                    {editorTab.sessionExpired && (
+              <div className="mx-3 mt-2.5 flex flex-col gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-medium text-rose-200">
+                    {runRestrictedIssues.length > 0 ? (
+                      <Lock className="h-4 w-4 shrink-0 text-amber-400" />
+                    ) : (
+                      <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
+                    )}
+                    <span>
+                      {runRestrictedIssues.length > 0
+                        ? "Access Denied — Restricted Columns"
+                        : "Query Error"}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-1">
+                    {copilotReady && (
                       <button
                         type="button"
-                        onClick={() => resetExpiredSession(editorTab.id)}
-                        className="flex items-center gap-1.5 rounded-md border border-violet-500/40 bg-violet-500/15 px-2.5 py-1 text-xs font-medium text-violet-200 hover:bg-violet-500/25"
+                        onClick={() =>
+                          void askCopilotPreset(
+                            editorTab.id,
+                            runRestrictedIssues.length > 0
+                              ? "Rewrite this BigQuery query to avoid accessing the restricted policy-tag columns (using EXCEPT(...) or explicit non-restricted columns)."
+                              : "Diagnose and fix this BigQuery query error.",
+                            {
+                              overrideError: runError,
+                              forceIncludeError: true,
+                            }
+                          )
+                        }
+                        title="Ask GitHub Copilot to fix this error"
+                        className="flex items-center gap-1 rounded border border-sky-500/35 bg-sky-500/15 px-2 py-0.5 text-[11px] text-sky-200 transition hover:bg-sky-500/25"
                       >
-                        <RotateCcw className="h-3 w-3" />
-                        <span>Reset Expired Session &amp; Unlock Location</span>
+                        <Sparkles className="h-3 w-3 text-sky-400" />
+                        <span>Ask Copilot</span>
                       </button>
                     )}
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await navigator.clipboard.writeText(runError);
+                        setCopiedRunError(true);
+                        showToast("Copied error to clipboard", "success");
+                      }}
+                      title="Copy full error message"
+                      className="flex items-center gap-1 rounded border border-rose-500/35 bg-zinc-950/60 px-2 py-0.5 text-[11px] text-rose-200 transition hover:bg-rose-500/20"
+                    >
+                      {copiedRunError ? (
+                        <Check className="h-3 w-3 text-emerald-400" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                      <span>{copiedRunError ? "Copied" : "Copy error"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTabRunError(editorTab.id, null)}
+                      title="Dismiss error"
+                      className="rounded p-0.5 text-rose-300/70 hover:bg-rose-500/20 hover:text-rose-100"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setTabRunError(editorTab.id, null)}
-                  title="Dismiss error"
-                  className="rounded p-0.5 text-rose-300/70 hover:bg-rose-500/20 hover:text-rose-100"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
+
+                {runRestrictedIssues.length > 0 ? (
+                  <div className="space-y-2">
+                    <RestrictedColumnsCallout
+                      issues={runRestrictedIssues}
+                      onJumpToColumn={(columnName, policyTag) =>
+                        window.dispatchEvent(
+                          new CustomEvent("betterquery:reveal-column", {
+                            detail: { columnName, policyTag },
+                          })
+                        )
+                      }
+                    />
+                    <div>
+                      <button
+                        type="button"
+                        onClick={() => setShowRawRunError((v) => !v)}
+                        className="flex items-center gap-1 text-[11px] text-rose-300/80 hover:text-rose-100"
+                      >
+                        {showRawRunError ? (
+                          <ChevronDown className="h-3 w-3" />
+                        ) : (
+                          <ChevronRight className="h-3 w-3" />
+                        )}
+                        <span>
+                          {showRawRunError
+                            ? "Hide full error message"
+                            : "Show full error message"}
+                        </span>
+                      </button>
+                      {showRawRunError && (
+                        <div className="mt-1.5 max-h-40 overflow-y-auto whitespace-pre-wrap rounded border border-rose-500/20 bg-zinc-950/70 p-2 font-mono-code leading-relaxed select-text">
+                          {runError}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="max-h-48 overflow-y-auto whitespace-pre-wrap font-mono-code leading-relaxed select-text">
+                    {runError}
+                  </div>
+                )}
+
+                {editorTab.sessionExpired && (
+                  <div>
+                    <button
+                      type="button"
+                      onClick={() => resetExpiredSession(editorTab.id)}
+                      className="flex items-center gap-1.5 rounded-md border border-violet-500/40 bg-violet-500/15 px-2.5 py-1 text-xs font-medium text-violet-200 hover:bg-violet-500/25"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      <span>Reset Expired Session &amp; Unlock Location</span>
+                    </button>
+                  </div>
+                )}
               </div>
             )}
 

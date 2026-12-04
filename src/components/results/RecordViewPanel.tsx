@@ -245,6 +245,7 @@ export function RecordViewPanel({
                         columnName: col.name,
                         fieldType: col.fieldType,
                         mode: col.mode,
+                        fields: col.fields,
                         value: val,
                       });
                     return (

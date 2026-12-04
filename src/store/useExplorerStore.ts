@@ -9,13 +9,17 @@ import type {
   CachedDatasetSummary,
   CachedProjectSummary,
   CachedResourceSummary,
+  DiscoveredProject,
   FavouriteFolder,
   FavouriteItem,
   FavouriteKind,
+  ObjectInspectorDetail,
+  ObjectInspectorTarget,
   ResourceSchemaDetail,
   SearchHit,
   SyncProgressEvent,
 } from "../types/ipc";
+import { useAuthStore } from "./useAuthStore";
 import { useWorkspaceStore } from "./useWorkspaceStore";
 
 export interface SelectedResourceTarget {
@@ -58,6 +62,10 @@ export function mapResourceTypeToFavKind(resourceType: string): FavouriteKind {
 
 interface ExplorerState {
   projects: CachedProjectSummary[];
+  discoveredProjects: DiscoveredProject[];
+  discoveringProjects: boolean;
+  discoverProjectsError: string | null;
+  projectPickerOpen: boolean;
   expandedProjects: Record<string, boolean>;
   expandedDatasets: Record<string, boolean>;
   expandedResources: Record<string, boolean>;
@@ -71,11 +79,22 @@ interface ExplorerState {
   syncProgress: SyncProgressEvent | null;
   isSyncing: boolean;
   sidebarFilter: string;
+  favouritesFilter: string;
   sidebarSearchHits: SearchHit[];
   quickSearchOpen: boolean;
+  templatePicker: {
+    open: boolean;
+    initialQuery: string;
+    replaceWord: string | null;
+  };
 
   initExplorer: () => Promise<() => void>;
   loadProjects: () => Promise<void>;
+  loadDiscoveredProjects: () => Promise<void>;
+  discoverProjects: () => Promise<void>;
+  setProjectPickerOpen: (open: boolean) => void;
+  addProjects: (projectIds: string[], syncNow?: boolean) => Promise<void>;
+  removeProject: (projectId: string) => Promise<void>;
   loadFavourites: () => Promise<void>;
   toggleProject: (projectId: string) => Promise<void>;
   loadDatasets: (projectId: string, append?: boolean) => Promise<void>;
@@ -113,6 +132,14 @@ interface ExplorerState {
     label: string;
     sqlText: string;
     folderId?: string | null;
+    trigger?: string | null;
+  }) => Promise<FavouriteItem>;
+  updateQueryFavourite: (input: {
+    id: string;
+    label: string;
+    sqlText: string;
+    folderId?: string | null;
+    trigger?: string | null;
   }) => Promise<FavouriteItem>;
   deleteFavourite: (id: string) => Promise<void>;
   createFavouriteFolder: (
@@ -123,7 +150,24 @@ interface ExplorerState {
   moveFavouriteFolder: (id: string, parentId: string | null) => Promise<void>;
   deleteFavouriteFolder: (id: string) => Promise<void>;
   setSidebarFilter: (q: string) => Promise<void>;
+  setFavouritesFilter: (q: string) => void;
   setQuickSearchOpen: (open: boolean) => void;
+  openTemplatePicker: (opts?: {
+    initialQuery?: string;
+    replaceWord?: string | null;
+  }) => void;
+  closeTemplatePicker: () => void;
+  inspectorStack: ObjectInspectorTarget[];
+  inspectorDetail: ObjectInspectorDetail | null;
+  inspectorLoading: boolean;
+  inspectorError: string | null;
+  openObjectInspector: (
+    target: ObjectInspectorTarget,
+    push?: boolean
+  ) => Promise<void>;
+  refreshObjectInspector: () => Promise<void>;
+  popObjectInspector: () => Promise<void>;
+  closeObjectInspector: () => void;
   previewResource: (target: {
     projectId: string;
     datasetId: string;
@@ -133,9 +177,14 @@ interface ExplorerState {
 }
 
 let listenerBound = false;
+let inspectorRequestSeq = 0;
 
 export const useExplorerStore = create<ExplorerState>((set, get) => ({
   projects: [],
+  discoveredProjects: [],
+  discoveringProjects: false,
+  discoverProjectsError: null,
+  projectPickerOpen: false,
   expandedProjects: {},
   expandedDatasets: {},
   expandedResources: {},
@@ -149,11 +198,25 @@ export const useExplorerStore = create<ExplorerState>((set, get) => ({
   syncProgress: null,
   isSyncing: false,
   sidebarFilter: "",
+  favouritesFilter: "",
   sidebarSearchHits: [],
   quickSearchOpen: false,
+  templatePicker: {
+    open: false,
+    initialQuery: "",
+    replaceWord: null,
+  },
+  inspectorStack: [],
+  inspectorDetail: null,
+  inspectorLoading: false,
+  inspectorError: null,
 
   initExplorer: async () => {
-    await Promise.all([get().loadProjects(), get().loadFavourites()]);
+    await Promise.all([
+      get().loadProjects(),
+      get().loadDiscoveredProjects(),
+      get().loadFavourites(),
+    ]);
 
     if (listenerBound) {
       return () => {};
@@ -209,6 +272,62 @@ export const useExplorerStore = create<ExplorerState>((set, get) => ({
     }
   },
 
+  loadDiscoveredProjects: async () => {
+    try {
+      const discoveredProjects =
+        await tauriApi.explorerListDiscoveredProjects(undefined, 2000);
+      set({ discoveredProjects });
+    } catch {
+      // ignore if profile not ready
+    }
+  },
+
+  discoverProjects: async () => {
+    set({ discoveringProjects: true, discoverProjectsError: null });
+    try {
+      const discoveredProjects = await tauriApi.explorerDiscoverProjects();
+      set({ discoveredProjects, discoveringProjects: false });
+      await get().loadProjects();
+    } catch (err) {
+      set({
+        discoveringProjects: false,
+        discoverProjectsError: normalizeIpcError(err).message,
+      });
+    }
+  },
+
+  setProjectPickerOpen: (open) => {
+    set({ projectPickerOpen: open });
+  },
+
+  addProjects: async (projectIds, syncNow = true) => {
+    const clean = Array.from(
+      new Set(projectIds.map((id) => id.trim()).filter(Boolean))
+    );
+    if (clean.length === 0) return;
+
+    const updatedProfile = await tauriApi.explorerAddProjects(clean, syncNow);
+    useAuthStore.setState({ profile: updatedProfile });
+    await get().loadProjects();
+
+    if (clean.length === 1) {
+      const addedId = clean[0];
+      set((prev) => ({
+        expandedProjects: { ...prev.expandedProjects, [addedId]: true },
+      }));
+      void get().loadDatasets(addedId, false);
+    }
+  },
+
+  removeProject: async (projectId) => {
+    const updatedProfile = await tauriApi.explorerRemoveProject(projectId);
+    useAuthStore.setState({ profile: updatedProfile });
+    set((prev) => ({
+      expandedProjects: { ...prev.expandedProjects, [projectId]: false },
+    }));
+    await get().loadProjects();
+  },
+
   loadFavourites: async () => {
     try {
       const [favourites, favouriteFolders] = await Promise.all([
@@ -226,8 +345,21 @@ export const useExplorerStore = create<ExplorerState>((set, get) => ({
     set((prev) => ({
       expandedProjects: { ...prev.expandedProjects, [projectId]: next },
     }));
-    if (next && !get().datasetsByProject[projectId]) {
+    if (!next) return;
+
+    if (!get().datasetsByProject[projectId]) {
       await get().loadDatasets(projectId, false);
+    }
+
+    const summary = get().projects.find((p) => p.projectId === projectId);
+    if (
+      summary &&
+      summary.lastSyncedAt === null &&
+      summary.datasetCount === 0 &&
+      summary.syncStatus !== "syncing" &&
+      !get().isSyncing
+    ) {
+      void get().refreshProject(projectId);
     }
   },
 
@@ -592,6 +724,14 @@ export const useExplorerStore = create<ExplorerState>((set, get) => ({
     return created;
   },
 
+  updateQueryFavourite: async (input) => {
+    const updated = await tauriApi.favouritesUpdateQuery(input);
+    set((prev) => ({
+      favourites: prev.favourites.map((f) => (f.id === updated.id ? updated : f)),
+    }));
+    return updated;
+  },
+
   deleteFavourite: async (id) => {
     await tauriApi.favouritesDelete(id);
     set((prev) => ({
@@ -640,7 +780,134 @@ export const useExplorerStore = create<ExplorerState>((set, get) => ({
     }
   },
 
+  setFavouritesFilter: (q) => set({ favouritesFilter: q }),
+
   setQuickSearchOpen: (open) => set({ quickSearchOpen: open }),
+
+  openTemplatePicker: (opts) =>
+    set({
+      templatePicker: {
+        open: true,
+        initialQuery: opts?.initialQuery ?? "",
+        replaceWord: opts?.replaceWord ?? null,
+      },
+    }),
+
+  closeTemplatePicker: () =>
+    set({
+      templatePicker: {
+        open: false,
+        initialQuery: "",
+        replaceWord: null,
+      },
+    }),
+
+  openObjectInspector: async (target, push = false) => {
+    const cleanTarget: ObjectInspectorTarget = {
+      projectId: target.projectId.trim(),
+      datasetId: target.datasetId.trim(),
+      resourceName: target.resourceName.trim(),
+      resourceType: target.resourceType ?? null,
+    };
+    const reqId = ++inspectorRequestSeq;
+
+    set((prev) => {
+      const top = prev.inspectorStack[prev.inspectorStack.length - 1];
+      const sameAsTop =
+        top &&
+        top.projectId === cleanTarget.projectId &&
+        top.datasetId === cleanTarget.datasetId &&
+        top.resourceName === cleanTarget.resourceName;
+
+      const nextStack = push
+        ? sameAsTop
+          ? prev.inspectorStack
+          : [...prev.inspectorStack, cleanTarget]
+        : [cleanTarget];
+
+      return {
+        inspectorStack: nextStack,
+        inspectorDetail: sameAsTop ? prev.inspectorDetail : null,
+        inspectorLoading: true,
+        inspectorError: null,
+      };
+    });
+
+    try {
+      const detail = await tauriApi.explorerInspectObject({
+        projectId: cleanTarget.projectId,
+        datasetId: cleanTarget.datasetId,
+        resourceName: cleanTarget.resourceName,
+        resourceType: cleanTarget.resourceType,
+      });
+      if (inspectorRequestSeq !== reqId) return;
+      set({
+        inspectorDetail: detail,
+        inspectorLoading: false,
+        inspectorError: null,
+      });
+    } catch (err) {
+      if (inspectorRequestSeq !== reqId) return;
+      set({
+        inspectorLoading: false,
+        inspectorError: normalizeIpcError(err).message,
+      });
+    }
+  },
+
+  refreshObjectInspector: async () => {
+    const stack = get().inspectorStack;
+    const top = stack[stack.length - 1];
+    if (!top) return;
+    await get().openObjectInspector(top, false);
+  },
+
+  popObjectInspector: async () => {
+    const stack = get().inspectorStack;
+    if (stack.length <= 1) {
+      get().closeObjectInspector();
+      return;
+    }
+    const nextStack = stack.slice(0, -1);
+    const nextTop = nextStack[nextStack.length - 1];
+    const reqId = ++inspectorRequestSeq;
+    set({
+      inspectorStack: nextStack,
+      inspectorDetail: null,
+      inspectorLoading: true,
+      inspectorError: null,
+    });
+    try {
+      const detail = await tauriApi.explorerInspectObject({
+        projectId: nextTop.projectId,
+        datasetId: nextTop.datasetId,
+        resourceName: nextTop.resourceName,
+        resourceType: nextTop.resourceType,
+      });
+      if (inspectorRequestSeq !== reqId) return;
+      set({
+        inspectorDetail: detail,
+        inspectorLoading: false,
+        inspectorError: null,
+      });
+    } catch (err) {
+      if (inspectorRequestSeq !== reqId) return;
+      set({
+        inspectorLoading: false,
+        inspectorError: normalizeIpcError(err).message,
+      });
+    }
+  },
+
+  closeObjectInspector: () => {
+    inspectorRequestSeq += 1;
+    set({
+      inspectorStack: [],
+      inspectorDetail: null,
+      inspectorLoading: false,
+      inspectorError: null,
+    });
+  },
 
   previewResource: async (target) => {
     const workspace = useWorkspaceStore.getState();

@@ -1,5 +1,6 @@
 use crate::auth::AuthManager;
 use crate::bigquery::BigQueryClient;
+use crate::copilot::CopilotManager;
 use crate::db::Database;
 use crate::indexer::MetadataIndexer;
 use crate::results::ResultStore;
@@ -52,6 +53,7 @@ pub struct AppState {
     pub db: Database,
     pub auth: Arc<AuthManager>,
     pub bq: Arc<BigQueryClient>,
+    pub copilot: Arc<CopilotManager>,
     pub jobs: JobRegistry,
     pub results: ResultStore,
     pub indexer: MetadataIndexer,

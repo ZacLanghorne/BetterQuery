@@ -15,7 +15,8 @@ A fast, modern **Windows 10/11 (x64)** desktop IDE for **Google BigQuery**, buil
 ### SQL Editor, Dry Runs & Cost Safety
 - **Multi-Tab Monaco Editor:** Independent Monaco models per tab preserving cursor position, scroll state, and undo history, with BigQuery Standard SQL syntax highlighting and `Ctrl+Shift+F` SQL formatting.
 - **Smart Execution (`Ctrl+Enter`):** Runs the highlighted selection if present, or automatically isolates and executes the single statement under your cursor (respecting strings, backticks, comments, `CASE ... END`, and `BEGIN ... END;` scripting blocks). Use `Ctrl+Shift+Enter` to run an entire multi-statement script, and cancel running jobs at any time.
-- **Live Dry-Run Cost & Inline Diagnostics:** Automatic debounced dry runs (`dryRun: true`, `useQueryCache: false`) plus manual trigger (`Ctrl+Shift+D`) display formatted bytes processed and estimated on-demand USD cost (configurable `$/TiB`, defaulting to `$6.25/TiB`), while surfacing BigQuery `[line:col]` errors as inline Monaco red squiggles.
+- **Live Dry-Run Cost & Inline Diagnostics:** Automatic debounced dry runs (`dryRun: true`, `useQueryCache: false`) plus manual trigger (`Ctrl+Shift+D`) display formatted bytes processed and estimated on-demand USD cost (configurable `$/TiB`, defaulting to `$6.25/TiB`), surface BigQuery `[line:col]` errors as inline Monaco red squiggles, and offer 1-click error copying across dry runs, query results, and history.
+- **Restricted Column / Policy-Tag Alerts:** Automatically parses BigQuery fine-grained access control errors into a scannable per-policy-tag breakdown with 1-click **Copy `EXCEPT(...)`** snippets and inline highlighting of restricted columns in the SQL editor.
 - **`maximumBytesBilled` Safety Guard:** Configurable global default and per-tab override (including explicit `Unlimited` bypass) with dry-run warning indicators and a pre-flight confirmation dialog before scanning past your cap.
 - **Default Row Limit Safety Net:** Configurable global and per-tab default row cap (defaulting to `200` rows) automatically appended to `SELECT` queries that lack an outer `LIMIT`, shown as an interactive `Auto LIMIT` badge in the toolbar with one-click **Run Unlimited** bypass.
 - **Execution Telemetry & History:** Displays elapsed time, bytes processed, bytes billed, cache hit indicator, and a clickable Job ID linking directly to Google Cloud Console, backed by a searchable **History** tab.
@@ -27,22 +28,26 @@ A fast, modern **Windows 10/11 (x64)** desktop IDE for **Google BigQuery**, buil
 
 ### Virtualized Results Grid & Export
 - **50,000+ Row Virtual Grid:** Powered by `@tanstack/react-table` v8 and `@tanstack/react-virtual` backed by windowed reads and server-side sorting from Rust's `ResultStore`.
-- **Nested Data Inspector:** Distinct chips for `STRUCT`, `ARRAY`, `JSON`, and `NULL` values, with a slide-over drawer offering collapsible Tree and Raw JSON views.
-- **Clipboard & Streaming Export:** Cell/range selection (`Ctrl+C` TSV copy or Copy JSON) plus native Save dialogs streaming CSV, JSON array, and NDJSON directly from Rust to disk.
+- **Expandable `RECORD` / `STRUCT` Columns & Compact Type Headers:** Nested `STRUCT` columns appear initially as compact `RECORD` cells that expand inline into grouped multi-row headers, backed by path-aware sorting/filtering/stats, compact 2-line column type headers, and a slide-over drawer (`Tree`, `Table`, and `Raw JSON` views for `ARRAY` / `RECORD` / `JSON` values).
+- **Clipboard & Streaming Export:** Cell/range selection (`Ctrl+C` TSV copy including column headers, or Copy JSON) plus native Save dialogs streaming CSV, JSON array, and NDJSON directly from Rust to disk.
 
-### Scale-First Multi-Project Explorer, `Ctrl+K` Search & Favourites
-- **Built for Large Environments:** Two-phase bounded-concurrency background metadata indexer (`datasets.list` followed by `12`-worker `tables.list` + `routines.list` batched into SQLite transactions) with live progress and cancellation, designed for thousands of datasets and tens of thousands of objects. Column schemas are strictly lazy-loaded on demand.
-- **Instant Cross-Project Search & Hierarchical Filter:** External-content SQLite FTS5 (`search_catalog` + `resource_search_fts`) powers `<25ms` search across all indexed projects via both the `Ctrl+K` Quick Switcher modal and the Explorer sidebar filter (which preserves the `Project -> Dataset -> Resource` tree hierarchy).
-- **Schema-Aware Autocomplete:** Suggests cached projects, datasets, tables/views/routines, and columns (including nested `STRUCT` fields and table aliases).
-- **Persistent Favourites:** Pin projects, datasets, tables, views, or routines in SQLite with quick actions to copy the backticked ID, inspect schema, or preview the top 100 rows (using zero-cost `tabledata.list` for native tables).
+### Scale-First Multi-Project Explorer, `Ctrl+K` Search, Object Inspector & Favourites
+- **Built for Large Environments:** Two-phase bounded-concurrency background metadata indexer (`datasets.list` followed by `12`-worker `tables.list` + `routines.list` batched into SQLite transactions) with live progress and cancellation, designed for thousands of datasets and tens of thousands of objects.
+- **Object Inspector (`Ctrl+Click`):** Inspect any table, view, materialized view, external table, snapshot, or routine from the Explorer context menu or by `Ctrl+Click`ing its name in the SQL editor—showing full columns, data types, descriptions, partition/cluster/primary-key/policy-tag indicators, formatted DDL, and underlying tables for views.
+- **Instant Cross-Project Search & Automatic Schema Prefetching:** External-content SQLite FTS5 (`search_catalog` + `resource_search_fts`) powers `<25ms` search across all indexed projects via both `Ctrl+K` Quick Search and Explorer filter. Referenced table schemas prefetch automatically when added to the SQL editor, with configurable schema vs. alphabetical column autocomplete order.
+- **Dedicated Favourites & SQL Templates (`Ctrl+Alt+Space`):** Dedicated **Favourites** sidebar panel with search, folders/subfolders, and reusable SQL template snippets supporting trigger prefixes and Monaco `${1:...}` tabstops.
+
+### Optional GitHub Copilot Integration
+- **Unobtrusive, Metadata-Only AI Assistant:** Disabled by default with zero background overhead until enabled in **Settings → GitHub Copilot**, powered by the official `@github/copilot-language-server`.
+- **Inline Ghost Text & Collapsible Chat (`Ctrl+Shift+I`):** Schema-aware inline SQL suggestions (`Tab` to accept, `Ctrl+Right` word-by-word, `Alt+\` manual trigger) plus a collapsible right-hand Chat drawer showing transparent context pills, side-by-side Monaco Diff Preview, pre-accept BigQuery Dry-Run byte/cost comparison, and 1-click **Ask Copilot** error fixes. **Table row data is never shared**—only SQL text and schema metadata.
 
 ### Local Files & Workspace Folders
-- **VS Code–Style Files Explorer (`Ctrl+Shift+E`):** Switch between the **BigQuery** and **Files** sidebars, open any local folder (`Ctrl+Shift+O`) with remembered recent folders and automatic workspace restore on launch, and filter files recursively inside the folder.
+- **VS Code–Style Files Explorer (`Ctrl+Shift+E`):** Separate **Explorer**, **Favourites**, and **Files** sidebar views with folder expand/collapse indicators, local folder open (`Ctrl+Shift+O`), remembered recent folders, and recursive file filtering.
 - **File & Folder Operations:** Create new `.sql` scripts, arbitrary files, and folders inline; rename (`F2`) and delete entries with confirmation; copy full/relative paths; and reveal items directly in Windows Explorer.
 - **Direct Disk Save & Dirty Tracking:** Click `.sql` and text files to open them in deduplicated editor tabs with dynamic Monaco language highlighting and a relative path breadcrumb, save directly to disk (`Ctrl+S` / `Ctrl+Shift+S`), reload external changes, and guard unsaved changes (`●`) before closing dirty tabs.
 
 ### Themes & Ergonomics
-- **Dark, Light, and System Themes:** Synchronized Tailwind CSS v4 UI tokens and Monaco Editor themes (`betterquery-dark` / `betterquery-light`).
+- **Dark, Dark Modern, Light, and System Themes:** Synchronized Tailwind CSS v4 UI tokens and Monaco Editor themes.
 
 ---
 
@@ -190,6 +195,10 @@ See [PRIVACY.md](PRIVACY.md) for details on local-only storage (`%APPDATA%` / Wi
 | `Ctrl + Shift + Enter` | Run entire script in active tab |
 | `Ctrl + Shift + D` | Trigger BigQuery dry-run estimate & validation |
 | `Ctrl + Shift + F` | Format BigQuery Standard SQL |
+| `Ctrl + Alt + Space` | Insert favourite SQL template / snippet at cursor |
+| `Ctrl + Click` | Inspect table, view, or routine under cursor |
+| `Ctrl + Shift + I` | Toggle GitHub Copilot Chat drawer |
+| `Alt + \` | Trigger Copilot inline suggestion manually |
 | `Ctrl + K` | Open cross-project fuzzy Quick Search |
 | `Ctrl + B` | Toggle sidebar |
 | `Ctrl + Shift + E` | Open / focus Local Files sidebar |

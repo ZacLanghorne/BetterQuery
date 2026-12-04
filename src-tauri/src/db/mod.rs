@@ -14,7 +14,9 @@ const MIGRATION_004: &str = include_str!("migrations/004_tab_file_path.sql");
 const MIGRATION_005: &str = include_str!("migrations/005_favourite_folders.sql");
 const MIGRATION_006: &str = include_str!("migrations/006_favourite_queries.sql");
 const MIGRATION_007: &str = include_str!("migrations/007_favourite_subfolders.sql");
-const CURRENT_SCHEMA_VERSION: i64 = 7;
+const MIGRATION_008: &str = include_str!("migrations/008_discovered_projects.sql");
+const MIGRATION_009: &str = include_str!("migrations/009_favourite_trigger.sql");
+const CURRENT_SCHEMA_VERSION: i64 = 9;
 
 #[derive(Clone)]
 pub struct Database {
@@ -75,6 +77,14 @@ impl Database {
         }
         if version < 7 {
             conn.execute_batch(MIGRATION_007)?;
+            conn.pragma_update(None, "user_version", 7_i64)?;
+        }
+        if version < 8 {
+            conn.execute_batch(MIGRATION_008)?;
+            conn.pragma_update(None, "user_version", 8_i64)?;
+        }
+        if version < 9 {
+            conn.execute_batch(MIGRATION_009)?;
             conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
         }
 
@@ -111,28 +121,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn initializes_schema_v7_and_external_fts5() {
+    fn initializes_schema_v9_and_external_fts5() {
         let db = Database::open_in_memory().expect("open in-memory db");
         db.with_conn(|conn| {
             let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            assert_eq!(version, 7);
+            assert_eq!(version, 9);
 
             let fk_enabled: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
             assert_eq!(fk_enabled, 1);
 
             let table_count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('profiles', 'settings', 'tabs', 'query_history', 'favourites', 'favourite_folders', 'search_catalog', 'resource_search_fts')",
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('profiles', 'settings', 'tabs', 'query_history', 'favourites', 'favourite_folders', 'discovered_projects', 'search_catalog', 'resource_search_fts')",
                 [],
                 |r| r.get(0),
             )?;
-            assert_eq!(table_count, 8);
+            assert_eq!(table_count, 9);
             Ok(())
         })
         .expect("query schema");
     }
 
     #[test]
-    fn upgrades_v1_database_to_v7_preserving_profiles_and_favourites() {
+    fn upgrades_v1_database_to_v9_preserving_profiles_and_favourites() {
         let conn = Connection::open_in_memory().expect("mem");
         conn.execute_batch(MIGRATION_001).expect("apply v1");
         conn.pragma_update(None, "user_version", 1_i64).expect("set v1");
@@ -149,24 +159,27 @@ mod tests {
         )
         .expect("seed v1 favourite");
 
-        let db = Database::configure_and_migrate(conn).expect("upgrade to v7");
+        let db = Database::configure_and_migrate(conn).expect("upgrade to v9");
         db.with_conn(|c| {
             let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            assert_eq!(version, 7);
+            assert_eq!(version, 9);
             let fk_enabled: i64 = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
             assert_eq!(fk_enabled, 1);
             let folder_table_count: i64 = c.query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'favourite_folders'",
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('favourite_folders', 'discovered_projects')",
                 [],
                 |r| r.get(0),
             )?;
-            assert_eq!(folder_table_count, 1);
+            assert_eq!(folder_table_count, 2);
             let proj: String =
                 c.query_row("SELECT billing_project_id FROM profiles WHERE id = 'p1'", [], |r| r.get(0))?;
             assert_eq!(proj, "my-billing");
-            let preserved_fav: String =
-                c.query_row("SELECT project_id FROM favourites WHERE id = 'fav-old'", [], |r| r.get(0))?;
+            let (preserved_fav, preserved_trigger): (String, Option<String>) =
+                c.query_row("SELECT project_id, trigger FROM favourites WHERE id = 'fav-old'", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
             assert_eq!(preserved_fav, "my-billing");
+            assert_eq!(preserved_trigger, None);
             Ok(())
         })
         .expect("verify upgraded db");

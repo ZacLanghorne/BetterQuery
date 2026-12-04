@@ -82,6 +82,18 @@ fn default_max_result_tabs() -> u32 {
     20
 }
 
+fn default_autocomplete_column_order() -> String {
+    "schema".to_string()
+}
+
+fn default_copilot_trigger_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_copilot_debounce_ms() -> u32 {
+    400
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -107,6 +119,8 @@ pub struct AppSettings {
     pub editor_font_ligatures: bool,
     #[serde(default = "default_true")]
     pub editor_autocomplete: bool,
+    #[serde(default = "default_autocomplete_column_order")]
+    pub autocomplete_column_order: String,
     #[serde(default)]
     pub auto_capitalize_keywords: bool,
     // SQL Formatter
@@ -138,6 +152,25 @@ pub struct AppSettings {
     pub restore_last_workspace_folder: bool,
     #[serde(default = "default_true")]
     pub confirm_close_dirty_tab: bool,
+    // GitHub Copilot
+    #[serde(default)]
+    pub copilot_enabled: bool,
+    #[serde(default = "default_true")]
+    pub copilot_inline_enabled: bool,
+    #[serde(default = "default_copilot_trigger_mode")]
+    pub copilot_inline_trigger_mode: String,
+    #[serde(default = "default_copilot_debounce_ms")]
+    pub copilot_inline_debounce_ms: u32,
+    #[serde(default)]
+    pub copilot_chat_model: Option<String>,
+    #[serde(default = "default_true")]
+    pub copilot_share_schema_context: bool,
+    #[serde(default = "default_true")]
+    pub copilot_include_view_definitions: bool,
+    #[serde(default)]
+    pub copilot_enterprise_uri: Option<String>,
+    #[serde(default)]
+    pub copilot_server_path: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -155,6 +188,7 @@ impl Default for AppSettings {
             editor_show_minimap: false,
             editor_font_ligatures: true,
             editor_autocomplete: true,
+            autocomplete_column_order: "schema".to_string(),
             auto_capitalize_keywords: false,
             formatter_keyword_case: "upper".to_string(),
             formatter_function_case: "upper".to_string(),
@@ -169,6 +203,15 @@ impl Default for AppSettings {
             format_on_save: false,
             restore_last_workspace_folder: true,
             confirm_close_dirty_tab: true,
+            copilot_enabled: false,
+            copilot_inline_enabled: true,
+            copilot_inline_trigger_mode: "auto".to_string(),
+            copilot_inline_debounce_ms: 400,
+            copilot_chat_model: None,
+            copilot_share_schema_context: true,
+            copilot_include_view_definitions: true,
+            copilot_enterprise_uri: None,
+            copilot_server_path: None,
         }
     }
 }
@@ -612,6 +655,7 @@ mod tests {
         assert_eq!(legacy.max_result_tabs, 20);
         assert!(legacy.restore_last_workspace_folder);
         assert!(!legacy.auto_capitalize_keywords);
+        assert_eq!(legacy.autocomplete_column_order, "schema");
 
         // Explicit null means Unlimited
         let unlimited: AppSettings = serde_json::from_str(
@@ -629,6 +673,7 @@ mod tests {
                 theme: "light".to_string(),
                 last_workspace_folder: Some(r"C:\sql\analytics".to_string()),
                 recent_folders: vec![r"C:\sql\analytics".to_string()],
+                autocomplete_column_order: "alphabetical".to_string(),
                 auto_capitalize_keywords: true,
                 auto_save_on_run: true,
                 formatter_comma_style: "leading".to_string(),
@@ -638,6 +683,7 @@ mod tests {
         .expect("save settings");
         assert_eq!(updated.default_max_bytes_billed, Some(1_073_741_824));
         assert_eq!(updated.default_row_limit, Some(500));
+        assert_eq!(updated.autocomplete_column_order, "alphabetical");
         assert!(updated.auto_capitalize_keywords);
         assert!(updated.auto_save_on_run);
         assert_eq!(updated.formatter_comma_style, "leading");
@@ -649,6 +695,7 @@ mod tests {
             loaded.last_workspace_folder.as_deref(),
             Some(r"C:\sql\analytics")
         );
+        assert_eq!(loaded.autocomplete_column_order, "alphabetical");
         assert!(loaded.auto_capitalize_keywords);
         assert!(loaded.auto_save_on_run);
         assert_eq!(loaded.formatter_comma_style, "leading");

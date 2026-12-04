@@ -112,3 +112,21 @@ html.dark-modern ::-webkit-scrollbar-thumb:hover {
   margin-left: -1px;
   pointer-events: none;
 }
+
+.bq-ctrl-link {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  color: var(--color-sky-300, #7dd3fc) !important;
+  cursor: pointer !important;
+}
+
+.bq-restricted-col {
+  background-color: rgba(244, 63, 94, 0.18);
+  border-bottom: 1.5px wavy rgba(244, 63, 94, 0.85);
+  border-radius: 2px;
+}
+
+html.light .bq-restricted-col {
+  background-color: rgba(225, 29, 72, 0.14);
+  border-bottom-color: rgba(225, 29, 72, 0.9);
+}

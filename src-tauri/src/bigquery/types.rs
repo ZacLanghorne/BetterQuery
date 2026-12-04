@@ -197,13 +197,34 @@ pub struct BqTableSchema {
     pub fields: Vec<BqTableFieldSchema>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BqPolicyTags {
+    #[serde(default)]
+    pub names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BqTableFieldSchema {
     pub name: String,
     #[serde(rename = "type")]
     pub field_type: String,
     pub mode: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub policy_tags: Option<BqPolicyTags>,
+    #[serde(default)]
+    pub max_length: Option<String>,
+    #[serde(default)]
+    pub precision: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub collation: Option<String>,
+    #[serde(default)]
+    pub default_value_expression: Option<String>,
     #[serde(default)]
     pub fields: Vec<BqTableFieldSchema>,
 }

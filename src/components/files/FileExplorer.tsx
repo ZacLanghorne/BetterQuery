@@ -1,4 +1,6 @@
 import {
+  ChevronDown,
+  ChevronRight,
   ChevronsDownUp,
   Copy,
   ExternalLink,
@@ -294,9 +296,10 @@ export function FileExplorer() {
     if (!inlineDraft || inlineDraft.kind === "rename") return null;
     return (
       <div
-        style={{ paddingLeft: depth * 14 + 10 }}
+        style={{ paddingLeft: depth * 14 + 8 }}
         className="flex items-center gap-1.5 bg-zinc-900/70 py-1 pr-2"
       >
+        <span className="h-3 w-3 shrink-0" aria-hidden="true" />
         {inlineDraft.kind === "new_folder" ? (
           <Folder className="h-3.5 w-3.5 shrink-0 text-amber-400" />
         ) : (
@@ -440,13 +443,23 @@ export function FileExplorer() {
               >
                 <div className="flex min-w-0 flex-1 items-center gap-1.5">
                   {entry.isDir ? (
-                    isOpen ? (
-                      <FolderOpen className="h-3.5 w-3.5 shrink-0 text-amber-400" />
-                    ) : (
-                      <Folder className="h-3.5 w-3.5 shrink-0 text-amber-400" />
-                    )
+                    <>
+                      {isOpen ? (
+                        <ChevronDown className="h-3 w-3 shrink-0 text-zinc-500" />
+                      ) : (
+                        <ChevronRight className="h-3 w-3 shrink-0 text-zinc-500" />
+                      )}
+                      {isOpen ? (
+                        <FolderOpen className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                      ) : (
+                        <Folder className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                      )}
+                    </>
                   ) : (
-                    <FileIcon entry={entry} />
+                    <>
+                      <span className="h-3 w-3 shrink-0" aria-hidden="true" />
+                      <FileIcon entry={entry} />
+                    </>
                   )}
 
                   {isRenaming ? (

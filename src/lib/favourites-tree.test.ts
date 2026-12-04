@@ -2,11 +2,13 @@ import { describe, expect, it } from "vitest";
 import type { FavouriteFolder, FavouriteItem } from "../types/ipc";
 import {
   buildFavouriteFolderTree,
+  filterFavouriteFolderTree,
   flattenFoldersWithDepth,
   groupFavouritesByFolder,
   isDescendantFolder,
   resolveFavouriteDisplay,
   resolveFavouriteResourceType,
+  searchFavouritesFlat,
 } from "./favourites-tree";
 
 function makeFav(overrides: Partial<FavouriteItem> = {}): FavouriteItem {
@@ -20,6 +22,7 @@ function makeFav(overrides: Partial<FavouriteItem> = {}): FavouriteItem {
     folderId: null,
     resourceType: null,
     sqlText: null,
+    trigger: null,
     createdAt: 100,
     ...overrides,
   };
@@ -137,5 +140,98 @@ describe("favourites-tree", () => {
     expect(isDescendantFolder(folders, "f1", "f3")).toBe(true);
     expect(isDescendantFolder(folders, "f2", "f1")).toBe(false);
     expect(isDescendantFolder(folders, "f1", "f4")).toBe(false);
+  });
+
+  it("filters favourite trees and ranks flat search results across labels, paths, folders, and SQL", () => {
+    const folders: FavouriteFolder[] = [
+      { id: "f1", name: "Analytics", parentId: null, sortOrder: 0, createdAt: 1 },
+      { id: "f2", name: "Finance", parentId: "f1", sortOrder: 1, createdAt: 2 },
+      { id: "f3", name: "Marketing", parentId: null, sortOrder: 2, createdAt: 3 },
+    ];
+    const items: FavouriteItem[] = [
+      makeFav({
+        id: "fav-orders",
+        folderId: "f2",
+        label: "Revenue Orders",
+        projectId: "acme-prod",
+        datasetId: "billing",
+        resourceName: "orders",
+      }),
+      makeFav({
+        id: "fav-users",
+        folderId: "f3",
+        projectId: "acme-prod",
+        datasetId: "growth",
+        resourceName: "users",
+      }),
+      makeFav({
+        id: "fav-query",
+        kind: "query",
+        folderId: null,
+        projectId: "",
+        datasetId: null,
+        resourceName: null,
+        label: "Weekly Active Users",
+        sqlText: "SELECT COUNT(DISTINCT user_id) FROM `acme-prod.analytics.events`",
+      }),
+    ];
+
+    const tree = buildFavouriteFolderTree(folders, items);
+
+    // Unfiltered
+    const all = filterFavouriteFolderTree(tree.rootFolders, tree.unfiled, "   ");
+    expect(all.isFiltered).toBe(false);
+    expect(all.matchCount).toBe(3);
+
+    // Multi-token match across project + resource name keeps ancestor folder & updates totalItemCount
+    const byTokens = filterFavouriteFolderTree(
+      tree.rootFolders,
+      tree.unfiled,
+      "prod orders"
+    );
+    expect(byTokens.isFiltered).toBe(true);
+    expect(byTokens.matchCount).toBe(1);
+    expect(byTokens.rootFolders).toHaveLength(1);
+    expect(byTokens.rootFolders[0].folder.id).toBe("f1");
+    expect(byTokens.rootFolders[0].totalItemCount).toBe(1);
+    expect(byTokens.rootFolders[0].children[0].items.map((i) => i.id)).toEqual([
+      "fav-orders",
+    ]);
+    expect(byTokens.unfiled).toEqual([]);
+
+    // Folder name match reveals everything inside that folder
+    const byFolder = filterFavouriteFolderTree(
+      tree.rootFolders,
+      tree.unfiled,
+      "finance"
+    );
+    expect(byFolder.matchCount).toBe(1);
+    expect(byFolder.rootFolders[0].children[0].items[0].id).toBe("fav-orders");
+
+    // SQL text search matches saved query in unfiled
+    const bySql = filterFavouriteFolderTree(
+      tree.rootFolders,
+      tree.unfiled,
+      "distinct user_id"
+    );
+    expect(bySql.matchCount).toBe(1);
+    expect(bySql.rootFolders).toEqual([]);
+    expect(bySql.unfiled.map((i) => i.id)).toEqual(["fav-query"]);
+
+    // Non-matching query
+    const none = filterFavouriteFolderTree(
+      tree.rootFolders,
+      tree.unfiled,
+      "nonexistent_table_xyz"
+    );
+    expect(none.matchCount).toBe(0);
+    expect(none.rootFolders).toEqual([]);
+    expect(none.unfiled).toEqual([]);
+
+    // Flat search ranks primaryName matches and includes folderPath
+    const flat = searchFavouritesFlat(folders, items, "revenue");
+    expect(flat).toHaveLength(1);
+    expect(flat[0].fav.id).toBe("fav-orders");
+    expect(flat[0].folderPath).toBe("Analytics / Finance");
   });
 });

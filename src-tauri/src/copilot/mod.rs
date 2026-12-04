@@ -1,0 +1,1674 @@
+pub mod lsp_transport;
+pub mod schema_context;
+
+use crate::bigquery::{metadata, BigQueryClient};
+use crate::db::metadata_repo::{get_resource_schema, ResourceSchemaDetail};
+use crate::db::workspace_repo::get_or_create_active_profile;
+use crate::db::Database;
+use crate::error::AppError;
+use lsp_transport::{LspClient, NotificationHandler};
+use schema_context::{format_schema_context_ddl, schema_key, MAX_SCHEMA_CONTEXT_CHARS};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter};
+use tokio::process::Command;
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const VIRTUAL_SCHEMA_URI: &str = "inmemory://betterquery/schema-context.sql";
+const VIEW_QUERY_CACHE_TTL: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopilotStatusPayload {
+    pub engine_installed: bool,
+    pub engine_source: Option<String>,
+    pub engine_path: Option<String>,
+    pub node_version: Option<String>,
+    pub running: bool,
+    pub auth_status: String,
+    pub username: Option<String>,
+    pub enterprise_uri: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopilotSignInInitiateResult {
+    pub status: String,
+    pub user_code: Option<String>,
+    pub verification_uri: Option<String>,
+    pub expires_in: Option<u64>,
+    pub username: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopilotModelInfo {
+    pub id: String,
+    pub name: String,
+    pub scopes: Vec<String>,
+    pub preview: bool,
+    pub is_chat_default: bool,
+    pub is_chat_fallback: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopilotInlineItem {
+    pub insert_text: String,
+    pub start_line: u32,
+    pub start_character: u32,
+    pub end_line: u32,
+    pub end_character: u32,
+    pub command_id: Option<String>,
+    pub command_arguments: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopilotChatSendResult {
+    pub conversation_id: String,
+    pub turn_id: String,
+    pub reply: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CopilotProgressEvent {
+    conversation_id: String,
+    turn_id: String,
+    kind: String,
+    delta: Option<String>,
+    full_text: String,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CopilotInstallStatusEvent {
+    phase: String,
+    message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CopilotServerStatusEvent {
+    status: String,
+    message: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum EngineCommand {
+    DirectBinary(PathBuf),
+    NodeScript { node_bin: String, script: PathBuf },
+}
+
+#[derive(Debug, Clone)]
+struct EngineResolution {
+    source: String,
+    display_path: PathBuf,
+    command: EngineCommand,
+}
+
+struct ActiveTurnTracker {
+    conversation_id: String,
+    turn_id: String,
+    accumulated: String,
+    tab_id: String,
+}
+
+#[derive(Default)]
+struct CopilotRuntime {
+    client: Option<Arc<LspClient>>,
+    enterprise_uri: Option<String>,
+    engine_path: Option<String>,
+    doc_versions: HashMap<String, i64>,
+    last_schema_hash: String,
+    opened_uris: HashSet<String>,
+    auth_status: String,
+    username: Option<String>,
+    last_error: Option<String>,
+    cached_models: Vec<CopilotModelInfo>,
+}
+
+pub struct CopilotManager {
+    data_dir: PathBuf,
+    runtime: Arc<Mutex<CopilotRuntime>>,
+    turns: Arc<StdMutex<HashMap<String, ActiveTurnTracker>>>,
+    view_query_cache: Mutex<HashMap<String, (Option<String>, Instant)>>,
+}
+
+impl CopilotManager {
+    pub fn new(app_data_dir: PathBuf) -> Self {
+        Self {
+            data_dir: app_data_dir.join("copilot"),
+            runtime: Arc::new(Mutex::new(CopilotRuntime {
+                auth_status: "Unknown".to_string(),
+                ..Default::default()
+            })),
+            turns: Arc::new(StdMutex::new(HashMap::new())),
+            view_query_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn managed_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    fn detect_node_version() -> Option<String> {
+        let mut cmd = std::process::Command::new("node");
+        cmd.arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let out = cmd.output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if ver.is_empty() {
+            None
+        } else {
+            Some(ver)
+        }
+    }
+
+    fn find_on_path(bin_name: &str) -> Option<PathBuf> {
+        #[cfg(windows)]
+        let mut cmd = {
+            use std::os::windows::process::CommandExt;
+            let mut c = std::process::Command::new("where.exe");
+            c.arg(bin_name);
+            c.creation_flags(CREATE_NO_WINDOW);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = std::process::Command::new("which");
+            c.arg(bin_name);
+            c
+        };
+
+        let out = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        stdout
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(PathBuf::from)
+    }
+
+    fn resolve_engine(&self, custom_path: Option<&str>) -> Option<EngineResolution> {
+        // 1. User-configured custom binary or script path
+        if let Some(raw) = custom_path.map(str::trim).filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(raw);
+            if p.exists() {
+                let is_js = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("js") || e.eq_ignore_ascii_case("cjs") || e.eq_ignore_ascii_case("mjs"));
+                let command = if is_js {
+                    EngineCommand::NodeScript {
+                        node_bin: "node".to_string(),
+                        script: p.clone(),
+                    }
+                } else {
+                    EngineCommand::DirectBinary(p.clone())
+                };
+                return Some(EngineResolution {
+                    source: "custom".to_string(),
+                    display_path: p,
+                    command,
+                });
+            }
+        }
+
+        // 2. Managed BetterQuery AppData installation
+        let managed_pkg_dir = self
+            .data_dir
+            .join("node_modules")
+            .join("@github")
+            .join("copilot-language-server");
+
+        let managed_script = managed_pkg_dir.join("dist").join("language-server.js");
+        if managed_script.exists() {
+            return Some(EngineResolution {
+                source: "managed".to_string(),
+                display_path: managed_script.clone(),
+                command: EngineCommand::NodeScript {
+                    node_bin: "node".to_string(),
+                    script: managed_script,
+                },
+            });
+        }
+
+        let managed_native = managed_pkg_dir
+            .join("native")
+            .join("win32-x64")
+            .join("copilot-language-server.exe");
+        if managed_native.exists() {
+            return Some(EngineResolution {
+                source: "managed".to_string(),
+                display_path: managed_native.clone(),
+                command: EngineCommand::DirectBinary(managed_native),
+            });
+        }
+
+        // 3. Global binary on PATH
+        if let Some(global_bin) = Self::find_on_path("copilot-language-server") {
+            return Some(EngineResolution {
+                source: "path".to_string(),
+                display_path: global_bin.clone(),
+                command: EngineCommand::DirectBinary(global_bin),
+            });
+        }
+
+        None
+    }
+
+    pub async fn status(
+        &self,
+        enterprise_uri: Option<String>,
+        custom_path: Option<String>,
+    ) -> CopilotStatusPayload {
+        let node_version = tokio::task::spawn_blocking(Self::detect_node_version)
+            .await
+            .ok()
+            .flatten();
+        let resolved = self.resolve_engine(custom_path.as_deref());
+
+        let (running, auth_status, username, last_error, client_opt) = {
+            let guard = self.runtime.lock().await;
+            (
+                guard.client.is_some(),
+                guard.auth_status.clone(),
+                guard.username.clone(),
+                guard.last_error.clone(),
+                guard.client.clone(),
+            )
+        };
+
+        let mut payload = CopilotStatusPayload {
+            engine_installed: resolved.is_some(),
+            engine_source: resolved.as_ref().map(|r| r.source.clone()),
+            engine_path: resolved
+                .as_ref()
+                .map(|r| r.display_path.to_string_lossy().to_string()),
+            node_version,
+            running,
+            auth_status,
+            username,
+            enterprise_uri,
+            error: last_error,
+        };
+
+        if let Some(client) = client_opt {
+            if let Ok(res) = client
+                .send_request("checkStatus", json!({ "options": {} }), Duration::from_secs(5))
+                .await
+            {
+                let status_str = res
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Unknown")
+                    .to_string();
+                let user_opt = res
+                    .get("user")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+
+                let mut guard = self.runtime.lock().await;
+                guard.auth_status = status_str.clone();
+                if user_opt.is_some() {
+                    guard.username = user_opt.clone();
+                }
+                payload.auth_status = status_str;
+                payload.username = guard.username.clone();
+            }
+        }
+
+        payload
+    }
+
+    pub async fn install_engine(&self, app: &AppHandle) -> Result<CopilotStatusPayload, AppError> {
+        let node_ver = tokio::task::spawn_blocking(Self::detect_node_version)
+            .await
+            .map_err(|e| AppError::Internal(format!("Node check failed: {e}")))?;
+
+        let Some(ver) = node_ver else {
+            return Err(AppError::Config(
+                "Node.js (>= 20.8) was not found on PATH. Install Node.js LTS or set a custom copilot-language-server path in Settings."
+                    .to_string(),
+            ));
+        };
+
+        let _ = app.emit(
+            "copilot://install-status",
+            CopilotInstallStatusEvent {
+                phase: "installing".to_string(),
+                message: format!("Installing @github/copilot-language-server using Node {ver}..."),
+            },
+        );
+
+        std::fs::create_dir_all(&self.data_dir).map_err(|e| {
+            AppError::Internal(format!(
+                "Failed creating Copilot directory {}: {e}",
+                self.data_dir.display()
+            ))
+        })?;
+
+        #[cfg(windows)]
+        let npm_bin = "npm.cmd";
+        #[cfg(not(windows))]
+        let npm_bin = "npm";
+
+        let mut cmd = Command::new(npm_bin);
+        cmd.arg("install")
+            .arg("--prefix")
+            .arg(&self.data_dir)
+            .arg("--no-audit")
+            .arg("--no-fund")
+            .arg("@github/copilot-language-server")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let output = cmd.output().await.map_err(|e| {
+            let msg = format!("Failed executing {npm_bin}: {e}");
+            let _ = app.emit(
+                "copilot://install-status",
+                CopilotInstallStatusEvent {
+                    phase: "error".to_string(),
+                    message: msg.clone(),
+                },
+            );
+            AppError::Internal(msg)
+        })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            let msg = format!("npm install failed: {detail}");
+            let _ = app.emit(
+                "copilot://install-status",
+                CopilotInstallStatusEvent {
+                    phase: "error".to_string(),
+                    message: msg.clone(),
+                },
+            );
+            return Err(AppError::Internal(msg));
+        }
+
+        let _ = app.emit(
+            "copilot://install-status",
+            CopilotInstallStatusEvent {
+                phase: "done".to_string(),
+                message: "GitHub Copilot language server installed successfully.".to_string(),
+            },
+        );
+
+        Ok(self.status(None, None).await)
+    }
+
+    pub async fn ensure_started(
+        &self,
+        app: &AppHandle,
+        enterprise_uri: Option<String>,
+        custom_path: Option<String>,
+    ) -> Result<Arc<LspClient>, AppError> {
+        let clean_ent = enterprise_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let clean_custom = custom_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        {
+            let guard = self.runtime.lock().await;
+            if let Some(client) = &guard.client {
+                if guard.enterprise_uri == clean_ent && guard.engine_path == clean_custom {
+                    return Ok(Arc::clone(client));
+                }
+            }
+        }
+
+        // Restart cleanly if enterprise URI or custom engine path changed
+        self.stop().await;
+
+        let resolved = self
+            .resolve_engine(clean_custom.as_deref())
+            .ok_or_else(|| {
+                AppError::Config(
+                    "GitHub Copilot language server is not installed. Click 'Install Copilot Engine' in Settings -> GitHub Copilot or set a custom path."
+                        .to_string(),
+                )
+            })?;
+
+        let mut cmd = match &resolved.command {
+            EngineCommand::DirectBinary(bin) => {
+                let mut c = Command::new(bin);
+                c.arg("--stdio");
+                c
+            }
+            EngineCommand::NodeScript { node_bin, script } => {
+                let mut c = Command::new(node_bin);
+                c.arg(script).arg("--stdio");
+                c
+            }
+        };
+
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let child = cmd.spawn().map_err(|e| {
+            AppError::Internal(format!(
+                "Failed spawning Copilot language server ({}): {e}",
+                resolved.display_path.display()
+            ))
+        })?;
+
+        let app_for_notif = app.clone();
+        let turns_for_notif = Arc::clone(&self.turns);
+        let runtime_for_notif = Arc::clone(&self.runtime);
+
+        let on_notification: NotificationHandler = Arc::new(move |method, params| {
+            match method.as_str() {
+                "$/progress" => {
+                    // Must stay synchronous inside the LSP stdout reader loop so token chunks
+                    // accumulate strictly in FIFO wire order and complete before final RPC reply.
+                    Self::handle_progress_notification(&app_for_notif, &turns_for_notif, &params);
+                }
+                "$/copilot/status" | "statusNotification" => {
+                    let status = params
+                        .get("status")
+                        .or_else(|| params.get("kind"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Normal")
+                        .to_string();
+                    let message = params
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let _ = app_for_notif.emit(
+                        "copilot://status",
+                        CopilotServerStatusEvent {
+                            status: status.clone(),
+                            message: message.clone(),
+                        },
+                    );
+                    if status.eq_ignore_ascii_case("Error") {
+                        let runtime_clone = Arc::clone(&runtime_for_notif);
+                        tokio::spawn(async move {
+                            let mut guard = runtime_clone.lock().await;
+                            guard.last_error = message;
+                        });
+                    }
+                }
+                _ => {}
+            }
+        });
+
+        let runtime_for_exit = Arc::clone(&self.runtime);
+        let app_for_exit = app.clone();
+        let on_exit = Arc::new(move |reason: Option<String>| {
+            let rt = Arc::clone(&runtime_for_exit);
+            let app_c = app_for_exit.clone();
+            tokio::spawn(async move {
+                let mut guard = rt.lock().await;
+                guard.client = None;
+                guard.opened_uris.clear();
+                guard.doc_versions.clear();
+                guard.last_schema_hash.clear();
+                guard.cached_models.clear();
+                guard.last_error = reason.clone();
+                let _ = app_c.emit(
+                    "copilot://status",
+                    CopilotServerStatusEvent {
+                        status: "Stopped".to_string(),
+                        message: reason,
+                    },
+                );
+            });
+        });
+
+        let client = Arc::new(
+            LspClient::from_child(child, on_notification, on_exit)
+                .map_err(AppError::Internal)?,
+        );
+
+        let mut init_options = serde_json::Map::new();
+        init_options.insert(
+            "editorInfo".to_string(),
+            json!({ "name": "BetterQuery", "version": env!("CARGO_PKG_VERSION") }),
+        );
+        init_options.insert(
+            "editorPluginInfo".to_string(),
+            json!({ "name": "betterquery-copilot", "version": env!("CARGO_PKG_VERSION") }),
+        );
+        if let Some(ent) = &clean_ent {
+            init_options.insert("github-enterprise".to_string(), json!({ "uri": ent }));
+        }
+
+        let init_params = json!({
+            "processId": std::process::id(),
+            "clientInfo": { "name": "BetterQuery", "version": env!("CARGO_PKG_VERSION") },
+            "rootUri": Value::Null,
+            "workspaceFolders": [],
+            "capabilities": {
+                "workspace": {
+                    "configuration": true,
+                    "workspaceFolders": false
+                },
+                "window": {
+                    "workDoneProgress": true
+                },
+                "textDocument": {
+                    "synchronization": {
+                        "dynamicRegistration": false,
+                        "didSave": false
+                    },
+                    "inlineCompletion": {
+                        "dynamicRegistration": false
+                    }
+                }
+            },
+            "initializationOptions": Value::Object(init_options),
+        });
+
+        client
+            .send_request("initialize", init_params, Duration::from_secs(15))
+            .await
+            .map_err(|e| AppError::Internal(format!("Copilot LSP initialize failed: {e}")))?;
+
+        client
+            .send_notification("initialized", json!({}))
+            .await
+            .map_err(AppError::Internal)?;
+
+        if let Some(ent) = &clean_ent {
+            let _ = client
+                .send_notification(
+                    "workspace/didChangeConfiguration",
+                    json!({ "settings": { "github-enterprise": { "uri": ent } } }),
+                )
+                .await;
+        }
+
+        // Check initial auth status
+        let mut auth_status = "NotSignedIn".to_string();
+        let mut username = None;
+        if let Ok(res) = client
+            .send_request("checkStatus", json!({ "options": {} }), Duration::from_secs(5))
+            .await
+        {
+            auth_status = res
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("NotSignedIn")
+                .to_string();
+            username = res
+                .get("user")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+        }
+
+        {
+            let mut guard = self.runtime.lock().await;
+            guard.client = Some(Arc::clone(&client));
+            guard.enterprise_uri = clean_ent;
+            guard.engine_path = clean_custom;
+            guard.auth_status = auth_status;
+            guard.username = username;
+            guard.last_error = None;
+            guard.opened_uris.clear();
+            guard.doc_versions.clear();
+            guard.last_schema_hash.clear();
+        }
+
+        Ok(client)
+    }
+
+    fn apply_progress_payload(
+        turns: &mut HashMap<String, ActiveTurnTracker>,
+        params: &Value,
+    ) -> Option<CopilotProgressEvent> {
+        let token = params.get("token").and_then(|t| t.as_str())?;
+        let value = params.get("value")?;
+
+        let kind = value
+            .get("kind")
+            .and_then(|k| k.as_str())
+            .unwrap_or("report")
+            .to_string();
+
+        let mut delta_text = value
+            .get("reply")
+            .or_else(|| value.get("delta"))
+            .or_else(|| value.get("message"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
+        if delta_text.is_none() {
+            if let Some(rounds) = value.get("editAgentRounds").and_then(|v| v.as_array()) {
+                let mut combined = String::new();
+                for r in rounds {
+                    if let Some(part) = r.get("reply").and_then(|v| v.as_str()) {
+                        combined.push_str(part);
+                    }
+                }
+                if !combined.is_empty() {
+                    delta_text = Some(combined);
+                }
+            }
+        }
+
+        let err_msg = value
+            .get("error")
+            .and_then(|e| e.get("message").or(Some(e)))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
+        let conv_id_hint = value
+            .get("conversationId")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let turn_id_hint = value
+            .get("turnId")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
+        let tracker = turns.get_mut(token)?;
+        if let Some(cid) = conv_id_hint {
+            if !cid.is_empty() {
+                tracker.conversation_id = cid;
+            }
+        }
+        if let Some(tid) = turn_id_hint {
+            if !tid.is_empty() {
+                tracker.turn_id = tid;
+            }
+        }
+        if let Some(d) = &delta_text {
+            tracker.accumulated.push_str(d);
+        }
+        let _ = &tracker.tab_id;
+
+        Some(CopilotProgressEvent {
+            conversation_id: tracker.conversation_id.clone(),
+            turn_id: tracker.turn_id.clone(),
+            kind,
+            delta: delta_text,
+            full_text: tracker.accumulated.clone(),
+            error: err_msg,
+        })
+    }
+
+    fn handle_progress_notification(
+        app: &AppHandle,
+        turns: &Arc<StdMutex<HashMap<String, ActiveTurnTracker>>>,
+        params: &Value,
+    ) {
+        let event_payload = {
+            let mut guard = turns.lock().unwrap_or_else(|e| e.into_inner());
+            Self::apply_progress_payload(&mut guard, params)
+        };
+        if let Some(payload) = event_payload {
+            let _ = app.emit("copilot://chat-progress", payload);
+        }
+    }
+
+    pub async fn stop(&self) {
+        let client = {
+            let mut guard = self.runtime.lock().await;
+            guard.opened_uris.clear();
+            guard.doc_versions.clear();
+            guard.last_schema_hash.clear();
+            guard.cached_models.clear();
+            guard.client.take()
+        };
+        if let Some(c) = client {
+            c.shutdown().await;
+        }
+    }
+
+    pub async fn sign_in_initiate(
+        &self,
+        app: &AppHandle,
+        enterprise_uri: Option<String>,
+        custom_path: Option<String>,
+    ) -> Result<CopilotSignInInitiateResult, AppError> {
+        let client = self
+            .ensure_started(app, enterprise_uri, custom_path)
+            .await?;
+
+        let res = client
+            .send_request("signInInitiate", json!({}), Duration::from_secs(15))
+            .await
+            .map_err(|e| AppError::Auth(format!("Copilot sign-in initiation failed: {e}")))?;
+
+        let status = res
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("PromptUser")
+            .to_string();
+        let user_code = res
+            .get("userCode")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let verification_uri = res
+            .get("verificationUri")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let expires_in = res.get("expiresIn").and_then(|v| v.as_u64());
+        let username = res
+            .get("user")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
+        if status.eq_ignore_ascii_case("AlreadySignedIn") || status.eq_ignore_ascii_case("OK") {
+            let mut guard = self.runtime.lock().await;
+            guard.auth_status = "OK".to_string();
+            if username.is_some() {
+                guard.username = username.clone();
+            }
+        }
+
+        Ok(CopilotSignInInitiateResult {
+            status,
+            user_code,
+            verification_uri,
+            expires_in,
+            username,
+        })
+    }
+
+    pub async fn sign_in_confirm(
+        &self,
+        app: &AppHandle,
+        user_code: &str,
+        enterprise_uri: Option<String>,
+        custom_path: Option<String>,
+    ) -> Result<CopilotStatusPayload, AppError> {
+        let client = self
+            .ensure_started(app, enterprise_uri.clone(), custom_path.clone())
+            .await?;
+
+        let res = client
+            .send_request(
+                "signInConfirm",
+                json!({ "userCode": user_code }),
+                Duration::from_secs(120),
+            )
+            .await
+            .map_err(|e| AppError::Auth(format!("Copilot sign-in confirmation failed: {e}")))?;
+
+        let status = res
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("NotAuthorized")
+            .to_string();
+        let username = res
+            .get("user")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
+        {
+            let mut guard = self.runtime.lock().await;
+            guard.auth_status = status;
+            if username.is_some() {
+                guard.username = username;
+            }
+        }
+
+        Ok(self.status(enterprise_uri, custom_path).await)
+    }
+
+    pub async fn sign_out(
+        &self,
+        enterprise_uri: Option<String>,
+        custom_path: Option<String>,
+    ) -> Result<CopilotStatusPayload, AppError> {
+        let client_opt = self.runtime.lock().await.client.clone();
+        if let Some(client) = client_opt {
+            let _ = client
+                .send_request("signOut", json!({}), Duration::from_secs(10))
+                .await;
+        }
+        {
+            let mut guard = self.runtime.lock().await;
+            guard.auth_status = "NotSignedIn".to_string();
+            guard.username = None;
+            guard.cached_models.clear();
+        }
+        Ok(self.status(enterprise_uri, custom_path).await)
+    }
+
+    async fn fetch_models_with_client(&self, client: &LspClient) -> Result<Vec<CopilotModelInfo>, AppError> {
+        let res = client
+            .send_request("copilot/models", json!({}), Duration::from_secs(15))
+            .await
+            .map_err(|e| AppError::Internal(format!("Failed fetching Copilot models: {e}")))?;
+
+        let arr = if let Some(a) = res.as_array() {
+            a.clone()
+        } else if let Some(a) = res.get("models").and_then(|m| m.as_array()) {
+            a.clone()
+        } else {
+            Vec::new()
+        };
+
+        let mut models = Vec::new();
+        for item in arr {
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if id.is_empty() {
+                continue;
+            }
+            let name = item
+                .get("modelName")
+                .or_else(|| item.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(&id)
+                .to_string();
+            let scopes = item
+                .get("scopes")
+                .and_then(|v| v.as_array())
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|s| s.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let preview = item
+                .get("preview")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let is_chat_default = item
+                .get("isChatDefault")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let is_chat_fallback = item
+                .get("isChatFallback")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            models.push(CopilotModelInfo {
+                id,
+                name,
+                scopes,
+                preview,
+                is_chat_default,
+                is_chat_fallback,
+            });
+        }
+
+        if !models.is_empty() {
+            let mut guard = self.runtime.lock().await;
+            guard.cached_models = models.clone();
+        }
+
+        Ok(models)
+    }
+
+    pub async fn list_models(
+        &self,
+        app: &AppHandle,
+        enterprise_uri: Option<String>,
+        custom_path: Option<String>,
+    ) -> Result<Vec<CopilotModelInfo>, AppError> {
+        let client = self
+            .ensure_started(app, enterprise_uri, custom_path)
+            .await?;
+        self.fetch_models_with_client(&client).await
+    }
+
+    pub async fn build_schema_context(
+        &self,
+        db: &Database,
+        bq: &Arc<BigQueryClient>,
+        tables: &[(String, String, String)],
+        include_view_definitions: bool,
+    ) -> Result<String, AppError> {
+        if tables.is_empty() {
+            return Ok(String::new());
+        }
+
+        let db_clone = db.clone();
+        let tables_vec = tables.to_vec();
+        let details: Vec<ResourceSchemaDetail> = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            for (p, d, r) in &tables_vec {
+                if let Ok(Some(detail)) = get_resource_schema(&db_clone, p, d, r) {
+                    out.push(detail);
+                }
+            }
+            out
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("Schema metadata lookup failed: {e}")))?;
+
+        if details.is_empty() {
+            return Ok(String::new());
+        }
+
+        let mut view_queries = HashMap::new();
+        if include_view_definitions {
+            let now = Instant::now();
+            let mut missing_views = Vec::new();
+
+            {
+                let cache = self.view_query_cache.lock().await;
+                for detail in &details {
+                    let r = &detail.resource;
+                    let is_view = r.resource_type.eq_ignore_ascii_case("VIEW")
+                        || r.resource_type.eq_ignore_ascii_case("MATERIALIZED_VIEW");
+                    if !is_view {
+                        continue;
+                    }
+                    let key = schema_key(&r.project_id, &r.dataset_id, &r.resource_name);
+                    if let Some((cached_sql, ts)) = cache.get(&key) {
+                        if now.duration_since(*ts) < VIEW_QUERY_CACHE_TTL {
+                            if let Some(sql) = cached_sql {
+                                view_queries.insert(key, sql.clone());
+                            }
+                            continue;
+                        }
+                    }
+                    missing_views.push((
+                        r.project_id.clone(),
+                        r.dataset_id.clone(),
+                        r.resource_name.clone(),
+                        r.resource_type.clone(),
+                    ));
+                }
+            }
+
+            if !missing_views.is_empty() {
+                if let Ok(profile) = get_or_create_active_profile(db) {
+                    for (proj, ds, res, rtype) in missing_views.into_iter().take(4) {
+                        let key = schema_key(&proj, &ds, &res);
+                        let fetched = tokio::time::timeout(
+                            Duration::from_secs(3),
+                            metadata::inspect_object_detail(
+                                bq,
+                                &profile,
+                                &proj,
+                                &ds,
+                                &res,
+                                Some(rtype.as_str()),
+                            ),
+                        )
+                        .await;
+
+                        let view_sql = match fetched {
+                            Ok(Ok((inspector, _))) => inspector.view_query,
+                            _ => None,
+                        };
+                        if let Some(sql) = &view_sql {
+                            view_queries.insert(key.clone(), sql.clone());
+                        }
+                        self.view_query_cache
+                            .lock()
+                            .await
+                            .insert(key, (view_sql, Instant::now()));
+                    }
+                }
+            }
+        }
+
+        Ok(format_schema_context_ddl(
+            &details,
+            &view_queries,
+            include_view_definitions,
+            MAX_SCHEMA_CONTEXT_CHARS,
+        ))
+    }
+
+    async fn sync_uri_text(
+        &self,
+        client: &LspClient,
+        uri: &str,
+        language_id: &str,
+        version: i64,
+        text: &str,
+    ) -> Result<(), AppError> {
+        let already_open = {
+            let mut guard = self.runtime.lock().await;
+            let prev = guard.doc_versions.get(uri).copied().unwrap_or(0);
+            let next_ver = version.max(prev + 1);
+            guard.doc_versions.insert(uri.to_string(), next_ver);
+            !guard.opened_uris.insert(uri.to_string())
+        };
+
+        let effective_ver = {
+            let guard = self.runtime.lock().await;
+            guard.doc_versions.get(uri).copied().unwrap_or(1)
+        };
+
+        if !already_open {
+            client
+                .send_notification(
+                    "textDocument/didOpen",
+                    json!({
+                        "textDocument": {
+                            "uri": uri,
+                            "languageId": language_id,
+                            "version": effective_ver,
+                            "text": text,
+                        }
+                    }),
+                )
+                .await
+                .map_err(AppError::Internal)?;
+        } else {
+            client
+                .send_notification(
+                    "textDocument/didChange",
+                    json!({
+                        "textDocument": {
+                            "uri": uri,
+                            "version": effective_ver,
+                        },
+                        "contentChanges": [{ "text": text }]
+                    }),
+                )
+                .await
+                .map_err(AppError::Internal)?;
+        }
+
+        Ok(())
+    }
+
+    pub async fn sync_document_and_schema(
+        &self,
+        app: &AppHandle,
+        db: &Database,
+        bq: &Arc<BigQueryClient>,
+        params: SyncDocParams,
+    ) -> Result<(), AppError> {
+        let client = self
+            .ensure_started(app, params.enterprise_uri, params.custom_path)
+            .await?;
+
+        self.sync_uri_text(
+            &client,
+            &params.uri,
+            &params.language_id,
+            params.version,
+            &params.text,
+        )
+        .await?;
+
+        if params.share_schema_context {
+            let ddl = self
+                .build_schema_context(
+                    db,
+                    bq,
+                    &params.schema_tables,
+                    params.include_view_definitions,
+                )
+                .await
+                .unwrap_or_default();
+
+            let needs_sync = {
+                let mut guard = self.runtime.lock().await;
+                if guard.last_schema_hash != ddl {
+                    guard.last_schema_hash = ddl.clone();
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if needs_sync {
+                self.sync_uri_text(&client, VIRTUAL_SCHEMA_URI, "sql", 0, &ddl)
+                    .await?;
+            }
+        }
+
+        Ok(())
+    }
+
+    pub async fn inline_complete(
+        &self,
+        app: &AppHandle,
+        params: InlineCompleteParams,
+    ) -> Result<Vec<CopilotInlineItem>, AppError> {
+        let client = self
+            .ensure_started(app, params.enterprise_uri, params.custom_path)
+            .await?;
+
+        let version = {
+            let guard = self.runtime.lock().await;
+            guard
+                .doc_versions
+                .get(&params.uri)
+                .copied()
+                .unwrap_or(params.version)
+        };
+
+        let lsp_params = json!({
+            "textDocument": {
+                "uri": params.uri,
+                "version": version,
+            },
+            "position": {
+                "line": params.line,
+                "character": params.character,
+            },
+            "context": {
+                "triggerKind": params.trigger_kind,
+            },
+            "formattingOptions": {
+                "tabSize": params.tab_size.max(1),
+                "insertSpaces": params.insert_spaces,
+            }
+        });
+
+        let res = client
+            .send_request_cancellable(
+                Some(&params.tab_id),
+                "textDocument/inlineCompletion",
+                lsp_params,
+                Duration::from_secs(12),
+            )
+            .await
+            .map_err(|e| AppError::Internal(format!("Copilot completion failed: {e}")))?;
+
+        Ok(parse_inline_completion_items(
+            &res,
+            params.line,
+            params.character,
+        ))
+    }
+
+    pub async fn notify_accepted(
+        &self,
+        command_id: Option<String>,
+        command_arguments: Option<Value>,
+        uri: Option<String>,
+        accepted_length: Option<u32>,
+    ) -> Result<(), AppError> {
+        let client_opt = self.runtime.lock().await.client.clone();
+        let Some(client) = client_opt else {
+            return Ok(());
+        };
+
+        if let Some(cmd) = command_id {
+            let _ = client
+                .send_request(
+                    "workspace/executeCommand",
+                    json!({
+                        "command": cmd,
+                        "arguments": command_arguments.unwrap_or_else(|| json!([])),
+                    }),
+                    Duration::from_secs(5),
+                )
+                .await;
+        } else if let (Some(doc_uri), Some(len)) = (uri, accepted_length) {
+            let _ = client
+                .send_notification(
+                    "textDocument/didPartiallyAcceptCompletion",
+                    json!({
+                        "textDocument": { "uri": doc_uri },
+                        "acceptedLength": len,
+                    }),
+                )
+                .await;
+        }
+        Ok(())
+    }
+
+    pub async fn chat_send(
+        &self,
+        app: &AppHandle,
+        params: ChatSendParams,
+    ) -> Result<CopilotChatSendResult, AppError> {
+        let client = self
+            .ensure_started(app, params.enterprise_uri, params.custom_path)
+            .await?;
+
+        let work_done_token = Uuid::new_v4().to_string();
+        let initial_conv_id = params
+            .conversation_id
+            .clone()
+            .unwrap_or_else(|| format!("pending-{}", work_done_token));
+        let turn_id = Uuid::new_v4().to_string();
+
+        {
+            let mut guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(
+                work_done_token.clone(),
+                ActiveTurnTracker {
+                    conversation_id: initial_conv_id.clone(),
+                    turn_id: turn_id.clone(),
+                    accumulated: String::new(),
+                    tab_id: params.tab_id.clone(),
+                },
+            );
+        }
+
+        let mut payload = serde_json::Map::new();
+        payload.insert("workDoneToken".to_string(), json!(work_done_token));
+        payload.insert("source".to_string(), json!("panel"));
+        payload.insert("userLanguage".to_string(), json!("en"));
+
+        let mut resolved_model_id = params
+            .model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        if resolved_model_id.is_none() {
+            let cached = {
+                let guard = self.runtime.lock().await;
+                guard.cached_models.clone()
+            };
+            resolved_model_id = pick_default_chat_model(&cached);
+
+            if resolved_model_id.is_none() {
+                if let Ok(fetched) = self.fetch_models_with_client(&client).await {
+                    resolved_model_id = pick_default_chat_model(&fetched);
+                }
+            }
+        }
+
+        let effective_model_id = resolved_model_id.unwrap_or_else(|| "gpt-4.1".to_string());
+        payload.insert("model".to_string(), json!(effective_model_id));
+        payload.insert("modelInfo".to_string(), json!({ "id": effective_model_id }));
+
+        let rpc_result = if let Some(existing_conv) = &params.conversation_id {
+            payload.insert("conversationId".to_string(), json!(existing_conv));
+            payload.insert("message".to_string(), json!(params.prompt));
+            payload.insert("references".to_string(), json!([]));
+            client
+                .send_request_cancellable(
+                    Some(&format!("chat:{}", params.tab_id)),
+                    "conversation/turn",
+                    Value::Object(payload),
+                    Duration::from_secs(120),
+                )
+                .await
+        } else {
+            payload.insert("turns".to_string(), json!([{ "request": params.prompt }]));
+            payload.insert("computeSuggestions".to_string(), json!(false));
+            payload.insert(
+                "capabilities".to_string(),
+                json!({ "allSkills": false, "skills": [] }),
+            );
+            payload.insert("workspaceFolders".to_string(), json!([]));
+            payload.insert("references".to_string(), json!([]));
+            payload.insert("ignoredSkills".to_string(), json!([]));
+            client
+                .send_request_cancellable(
+                    Some(&format!("chat:{}", params.tab_id)),
+                    "conversation/create",
+                    Value::Object(payload),
+                    Duration::from_secs(120),
+                )
+                .await
+        };
+
+        let tracker = {
+            let mut guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&work_done_token)
+        };
+
+        let res = rpc_result.map_err(|e| AppError::Internal(format!("Copilot chat failed: {e}")))?;
+
+        let final_conv_id = res
+            .get("conversationId")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| tracker.as_ref().map(|t| t.conversation_id.clone()))
+            .unwrap_or(initial_conv_id);
+
+        let final_turn_id = res
+            .get("turnId")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| tracker.as_ref().map(|t| t.turn_id.clone()))
+            .unwrap_or(turn_id);
+
+        let direct_reply = res
+            .get("reply")
+            .or_else(|| res.get("message"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
+        let streamed = tracker.map(|t| t.accumulated).unwrap_or_default();
+        let reply = match direct_reply {
+            Some(r) if !r.trim().is_empty() && r.len() >= streamed.len() => r,
+            _ if !streamed.is_empty() => streamed,
+            Some(r) => r,
+            None => String::new(),
+        };
+
+        Ok(CopilotChatSendResult {
+            conversation_id: final_conv_id,
+            turn_id: final_turn_id,
+            reply,
+        })
+    }
+
+    pub async fn chat_cancel(&self, tab_id: &str) {
+        let client_opt = self.runtime.lock().await.client.clone();
+        if let Some(client) = client_opt {
+            let key = format!("chat:{tab_id}");
+            // Send dummy cancel lookup via transport cancel_key
+            let _ = client
+                .send_request_cancellable(Some(&key), "checkStatus", json!({ "options": {} }), Duration::from_secs(2))
+                .await;
+        }
+    }
+
+    pub async fn chat_destroy(&self, conversation_id: &str) {
+        let client_opt = self.runtime.lock().await.client.clone();
+        if let Some(client) = client_opt {
+            let _ = client
+                .send_request(
+                    "conversation/destroy",
+                    json!({ "conversationId": conversation_id }),
+                    Duration::from_secs(5),
+                )
+                .await;
+        }
+    }
+}
+
+pub struct SyncDocParams {
+    pub uri: String,
+    pub language_id: String,
+    pub version: i64,
+    pub text: String,
+    pub schema_tables: Vec<(String, String, String)>,
+    pub share_schema_context: bool,
+    pub include_view_definitions: bool,
+    pub enterprise_uri: Option<String>,
+    pub custom_path: Option<String>,
+}
+
+pub struct InlineCompleteParams {
+    pub tab_id: String,
+    pub uri: String,
+    pub version: i64,
+    pub line: u32,
+    pub character: u32,
+    pub trigger_kind: u32,
+    pub tab_size: u32,
+    pub insert_spaces: bool,
+    pub enterprise_uri: Option<String>,
+    pub custom_path: Option<String>,
+}
+
+pub struct ChatSendParams {
+    pub tab_id: String,
+    pub conversation_id: Option<String>,
+    pub prompt: String,
+    pub model_id: Option<String>,
+    pub enterprise_uri: Option<String>,
+    pub custom_path: Option<String>,
+}
+
+fn parse_inline_completion_items(
+    res: &Value,
+    default_line: u32,
+    default_char: u32,
+) -> Vec<CopilotInlineItem> {
+    let arr = if let Some(items) = res.get("items").and_then(|v| v.as_array()) {
+        items.as_slice()
+    } else if let Some(items) = res.get("completions").and_then(|v| v.as_array()) {
+        items.as_slice()
+    } else if let Some(items) = res.as_array() {
+        items.as_slice()
+    } else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for item in arr {
+        let insert_text = item
+            .get("insertText")
+            .or_else(|| item.get("displayText"))
+            .or_else(|| item.get("text"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if insert_text.is_empty() {
+            continue;
+        }
+
+        let range = item.get("range");
+        let start_line = range
+            .and_then(|r| r.get("start"))
+            .and_then(|p| p.get("line"))
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32)
+            .unwrap_or(default_line);
+        let start_character = range
+            .and_then(|r| r.get("start"))
+            .and_then(|p| p.get("character"))
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32)
+            .unwrap_or(default_char);
+        let end_line = range
+            .and_then(|r| r.get("end"))
+            .and_then(|p| p.get("line"))
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32)
+            .unwrap_or(default_line);
+        let end_character = range
+            .and_then(|r| r.get("end"))
+            .and_then(|p| p.get("character"))
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32)
+            .unwrap_or(default_char);
+
+        let command_id = item
+            .get("command")
+            .and_then(|c| c.get("command"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let command_arguments = item
+            .get("command")
+            .and_then(|c| c.get("arguments"))
+            .cloned();
+
+        out.push(CopilotInlineItem {
+            insert_text,
+            start_line,
+            start_character,
+            end_line,
+            end_character,
+            command_id,
+            command_arguments,
+        });
+    }
+    out
+}
+
+pub fn pick_default_chat_model(models: &[CopilotModelInfo]) -> Option<String> {
+    if models.is_empty() {
+        return None;
+    }
+
+    if let Some(m) = models.iter().find(|m| m.is_chat_default) {
+        return Some(m.id.clone());
+    }
+    if let Some(m) = models.iter().find(|m| m.is_chat_fallback) {
+        return Some(m.id.clone());
+    }
+    if let Some(m) = models
+        .iter()
+        .find(|m| m.scopes.iter().any(|s| s == "chat-panel"))
+    {
+        return Some(m.id.clone());
+    }
+    if let Some(m) = models
+        .iter()
+        .find(|m| m.scopes.iter().any(|s| s.contains("chat")))
+    {
+        return Some(m.id.clone());
+    }
+    if let Some(m) = models
+        .iter()
+        .find(|m| !m.scopes.is_empty() && !m.scopes.iter().all(|s| s == "completion"))
+    {
+        return Some(m.id.clone());
+    }
+
+    models.first().map(|m| m.id.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accumulates_fragmented_progress_chunks_in_fifo_order() {
+        let mut turns = HashMap::new();
+        turns.insert(
+            "tok-1".to_string(),
+            ActiveTurnTracker {
+                conversation_id: "pending".to_string(),
+                turn_id: "turn-1".to_string(),
+                accumulated: String::new(),
+                tab_id: "tab-1".to_string(),
+            },
+        );
+
+        let chunks = [
+            "```sql\n",
+            "-- betterquery-edit: full\n",
+            "SELECT\n",
+            "  row_label,\n",
+            "  SUM(col_int64) AS total\n",
+            "FROM `myproj.ide_test.all_data_types`\n",
+            "GROUP BY row_label;\n",
+            "```",
+        ];
+
+        for chunk in chunks {
+            let evt = CopilotManager::apply_progress_payload(
+                &mut turns,
+                &json!({
+                    "token": "tok-1",
+                    "value": {
+                        "kind": "report",
+                        "conversationId": "conv-123",
+                        "reply": chunk
+                    }
+                }),
+            )
+            .expect("progress event");
+            assert_eq!(evt.conversation_id, "conv-123");
+        }
+
+        assert_eq!(turns["tok-1"].accumulated, chunks.concat());
+    }
+
+    #[test]
+    fn picks_default_chat_model_by_priority() {
+        let completion_only = CopilotModelInfo {
+            id: "gpt-41-copilot".to_string(),
+            name: "GPT-4.1 Copilot".to_string(),
+            scopes: vec!["completion".to_string()],
+            preview: false,
+            is_chat_default: false,
+            is_chat_fallback: false,
+        };
+        let chat_panel = CopilotModelInfo {
+            id: "claude-3.7-sonnet".to_string(),
+            name: "Claude 3.7 Sonnet".to_string(),
+            scopes: vec!["chat-panel".to_string()],
+            preview: false,
+            is_chat_default: false,
+            is_chat_fallback: false,
+        };
+        let chat_default = CopilotModelInfo {
+            id: "gpt-4.1".to_string(),
+            name: "GPT-4.1".to_string(),
+            scopes: vec!["chat-panel".to_string()],
+            preview: false,
+            is_chat_default: true,
+            is_chat_fallback: false,
+        };
+
+        assert_eq!(
+            pick_default_chat_model(&[
+                completion_only.clone(),
+                chat_panel.clone(),
+                chat_default.clone()
+            ]),
+            Some("gpt-4.1".to_string())
+        );
+
+        assert_eq!(
+            pick_default_chat_model(&[completion_only, chat_panel]),
+            Some("claude-3.7-sonnet".to_string())
+        );
+    }
+
+    #[test]
+    fn parses_lsp_inline_completion_list() {
+        let raw = json!({
+            "items": [
+                {
+                    "insertText": "SELECT id, name FROM `proj.ds.users` LIMIT 100;",
+                    "range": {
+                        "start": { "line": 0, "character": 0 },
+                        "end": { "line": 0, "character": 6 }
+                    },
+                    "command": {
+                        "command": "github.copilot.didAccept",
+                        "arguments": ["uuid-1"]
+                    }
+                }
+            ]
+        });
+
+        let parsed = parse_inline_completion_items(&raw, 0, 0);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].end_character, 6);
+        assert_eq!(
+            parsed[0].command_id.as_deref(),
+            Some("github.copilot.didAccept")
+        );
+    }
+}

@@ -2,8 +2,13 @@ import { create } from "zustand";
 import type { SqlFormatterOptions } from "../lib/bq-sql-formatter";
 import { pathsEqual } from "../lib/path-utils";
 import { tauriApi } from "../lib/tauri-api";
-import type { AppSettings } from "../types/ipc";
+import type {
+  AppSettings,
+  ColumnAutocompleteOrder,
+  CopilotInlineTriggerMode,
+} from "../types/ipc";
 
+export type { ColumnAutocompleteOrder, CopilotInlineTriggerMode };
 export type ThemePreference = "dark" | "dark-modern" | "light" | "system";
 export type EffectiveTheme = "dark" | "dark-modern" | "light";
 
@@ -20,6 +25,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   editorShowMinimap: false,
   editorFontLigatures: true,
   editorAutocomplete: true,
+  autocompleteColumnOrder: "schema",
   autoCapitalizeKeywords: false,
   formatterKeywordCase: "upper",
   formatterFunctionCase: "upper",
@@ -34,6 +40,15 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   formatOnSave: false,
   restoreLastWorkspaceFolder: true,
   confirmCloseDirtyTab: true,
+  copilotEnabled: false,
+  copilotInlineEnabled: true,
+  copilotInlineTriggerMode: "auto",
+  copilotInlineDebounceMs: 400,
+  copilotChatModel: null,
+  copilotShareSchemaContext: true,
+  copilotIncludeViewDefinitions: true,
+  copilotEnterpriseUri: null,
+  copilotServerPath: null,
 };
 
 export function formatterOptionsFromSettings(

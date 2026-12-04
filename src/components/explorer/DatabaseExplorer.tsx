@@ -1,6 +1,5 @@
-import { Loader2, RefreshCw, Search, X } from "lucide-react";
+import { FolderPlus, Loader2, RefreshCw, Search, X } from "lucide-react";
 import { useExplorerStore } from "../../store/useExplorerStore";
-import { FavouritesSection } from "./FavouritesSection";
 import { ResourceTree } from "./ResourceTree";
 
 export function DatabaseExplorer() {
@@ -12,6 +11,7 @@ export function DatabaseExplorer() {
     cancelSync,
     setSidebarFilter,
     setQuickSearchOpen,
+    setProjectPickerOpen,
   } = useExplorerStore();
 
   const pct =
@@ -25,13 +25,21 @@ export function DatabaseExplorer() {
       : 0;
 
   return (
-    <aside className="flex h-full flex-col border-r border-zinc-800 bg-zinc-950">
+    <aside className="flex h-full flex-col bg-zinc-950">
       {/* Header */}
       <div className="flex h-9 shrink-0 items-center justify-between border-b border-zinc-800 px-3">
         <span className="text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
-          Explorer
+          Data Explorer
         </span>
         <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setProjectPickerOpen(true)}
+            title="Add / Manage GCP Projects"
+            className="rounded p-1 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100"
+          >
+            <FolderPlus className="h-3.5 w-3.5" />
+          </button>
           <button
             type="button"
             onClick={() => setQuickSearchOpen(true)}
@@ -101,7 +109,7 @@ export function DatabaseExplorer() {
             type="text"
             value={sidebarFilter}
             onChange={(e) => void setSidebarFilter(e.target.value)}
-            placeholder="Instant search tables & datasets..."
+            placeholder="Search projects, datasets & tables..."
             className="w-full rounded-md border border-zinc-800 bg-zinc-900 py-1.5 pr-7 pl-8 text-xs text-zinc-200 placeholder:text-zinc-600 focus:border-sky-500 focus:outline-none"
           />
           {sidebarFilter && (
@@ -115,8 +123,6 @@ export function DatabaseExplorer() {
           )}
         </div>
       </div>
-
-      <FavouritesSection />
 
       <ResourceTree />
     </aside>

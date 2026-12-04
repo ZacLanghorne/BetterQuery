@@ -3,6 +3,8 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Code2,
   Columns3,
   Copy,
@@ -16,10 +18,12 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
+  Search,
   Star,
   TerminalSquare,
   Trash2,
   Type,
+  X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { buildColumnSelectQuery } from "../../lib/context-menu-utils";
@@ -39,6 +43,7 @@ import {
 import {
   buildFavouriteFolderTree,
   type FavouriteFolderNode,
+  filterFavouriteFolderTree,
   flattenFoldersWithDepth,
   isDescendantFolder,
   resolveFavouriteDisplay,
@@ -57,11 +62,17 @@ import {
   type ExplorerContextTarget,
 } from "./explorer-context-menu";
 import { ResourceTypeIcon } from "./ResourceTree";
+import {
+  openEditQueryFavouriteModal,
+  openNewQueryFavouriteModal,
+} from "./SaveQueryFavouriteModal";
 
 export function FavouritesSection() {
   const {
     favourites,
     favouriteFolders,
+    favouritesFilter,
+    setFavouritesFilter,
     datasetsByProject,
     resourcesByDataset,
     schemasByResource,
@@ -78,13 +89,13 @@ export function FavouritesSection() {
     loadResourceSchema,
     selectResource,
     previewResource,
+    openObjectInspector,
     refreshProject,
     refreshDataset,
   } = useExplorerStore();
   const { createTab } = useWorkspaceStore();
   const { showToast } = useToastStore();
 
-  const [collapsed, setCollapsed] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
   // Scoped expansion state independent from ResourceTree below
@@ -158,6 +169,32 @@ export function FavouritesSection() {
     [favouriteFolders, favourites]
   );
 
+  const {
+    rootFolders: filteredRootFolders,
+    unfiled: filteredUnfiled,
+    matchCount,
+    isFiltered,
+  } = useMemo(
+    () => filterFavouriteFolderTree(rootFolders, unfiled, favouritesFilter),
+    [rootFolders, unfiled, favouritesFilter]
+  );
+
+  const allFoldersCollapsed =
+    favouriteFolders.length > 0 &&
+    favouriteFolders.every((f) => Boolean(collapsedFolders[f.id]));
+
+  const toggleAllFolders = () => {
+    if (allFoldersCollapsed) {
+      setCollapsedFolders({});
+    } else {
+      const next: Record<string, boolean> = {};
+      for (const f of favouriteFolders) {
+        next[f.id] = true;
+      }
+      setCollapsedFolders(next);
+    }
+  };
+
   const flatFolderOptions = useMemo(
     () => flattenFoldersWithDepth(rootFolders),
     [rootFolders]
@@ -170,6 +207,9 @@ export function FavouritesSection() {
       createTab,
       refreshProject,
       refreshDataset,
+      inspectObject: (objTarget: Parameters<typeof openObjectInspector>[0]) => {
+        void openObjectInspector(objTarget);
+      },
       toggleFavourite,
       copyText: async (text: string, label: string) => {
         await navigator.clipboard.writeText(text);
@@ -183,6 +223,7 @@ export function FavouritesSection() {
     }),
     [
       createTab,
+      openObjectInspector,
       previewResource,
       refreshDataset,
       refreshProject,
@@ -246,7 +287,6 @@ export function FavouritesSection() {
 
   const startNewFolder = (parentId: string | null, moveFavId: string | null = null) => {
     cancelEditRef.current = false;
-    setCollapsed(false);
     if (parentId) {
       setCollapsedFolders((prev) => ({ ...prev, [parentId]: false }));
     }
@@ -270,7 +310,6 @@ export function FavouritesSection() {
 
     try {
       const folder = await createFavouriteFolder(name, parentId);
-      setCollapsed(false);
       setCollapsedFolders((prev) => ({ ...prev, [folder.id]: false }));
       if (parentId) {
         setCollapsedFolders((prev) => ({ ...prev, [parentId]: false }));
@@ -663,16 +702,29 @@ export function FavouritesSection() {
           {
             kind: "action",
             id: "qfav-insert",
-            label: "Insert Query at Cursor",
+            label: "Insert at Cursor",
             icon: <TerminalSquare className="h-3.5 w-3.5 text-zinc-400" />,
-            onSelect: () => explorerDeps.insertSql(sql),
+            onSelect: () => {
+              window.dispatchEvent(
+                new CustomEvent("betterquery:insert-snippet", {
+                  detail: { sql, replaceWord: null },
+                })
+              );
+            },
           },
           {
             kind: "action",
             id: "qfav-copy",
-            label: "Copy Query",
+            label: "Copy Query / Template",
             icon: <Copy className="h-3.5 w-3.5 text-zinc-400" />,
             onSelect: () => explorerDeps.copyText(sql, "Copied query"),
+          },
+          {
+            kind: "action",
+            id: "qfav-edit",
+            label: "Edit SQL & Trigger...",
+            icon: <Pencil className="h-3.5 w-3.5 text-emerald-400" />,
+            onSelect: () => openEditQueryFavouriteModal(fav),
           },
           { kind: "separator", id: "sep-qfav-del" },
           {
@@ -1273,10 +1325,15 @@ export function FavouritesSection() {
                 />
               ) : (
                 <>
-                  <div className="flex items-center gap-1">
+                  <div className="flex items-center gap-1.5">
                     <span className="truncate font-medium text-zinc-200">
                       {info.primaryName}
                     </span>
+                    {isQuery && fav.trigger && (
+                      <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.2 font-mono-code text-[10px] font-normal text-emerald-300">
+                        {fav.trigger}
+                      </span>
+                    )}
                   </div>
                   <div className="truncate font-mono-code text-[10px] text-zinc-500">
                     {info.subtitle}
@@ -1305,12 +1362,27 @@ export function FavouritesSection() {
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      explorerDeps.insertSql(fav.sqlText!);
+                      window.dispatchEvent(
+                        new CustomEvent("betterquery:insert-snippet", {
+                          detail: { sql: fav.sqlText!, replaceWord: null },
+                        })
+                      );
                     }}
-                    title="Insert query at cursor"
+                    title="Insert query / template at cursor"
                     className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
                   >
                     <TerminalSquare className="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openEditQueryFavouriteModal(fav);
+                    }}
+                    title="Edit query & trigger"
+                    className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-emerald-300"
+                  >
+                    <Code2 className="h-3 w-3" />
                   </button>
                 </>
               )}
@@ -1482,7 +1554,9 @@ export function FavouritesSection() {
 
   const renderFolderNode = (node: FavouriteFolderNode, depth: number) => {
     const { folder, children, items, totalItemCount } = node;
-    const isFolderCollapsed = Boolean(collapsedFolders[folder.id]);
+    const isFolderCollapsed = isFiltered
+      ? false
+      : Boolean(collapsedFolders[folder.id]);
     const isFolderEditing = editingFolderId === folder.id;
     const isDropTarget = dragOverTarget === folder.id;
     const paddingLeft = depth * 12 + 8;
@@ -1653,98 +1727,157 @@ export function FavouritesSection() {
   };
 
   return (
-    <div className="flex max-h-[50%] shrink-0 flex-col border-b border-zinc-800">
+    <aside className="flex h-full flex-col bg-zinc-950">
       {/* Header */}
-      <div className="flex shrink-0 items-center justify-between px-2.5 py-1.5 hover:bg-zinc-900/40">
-        <button
-          type="button"
-          onClick={() => setCollapsed((c) => !c)}
-          className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[11px] font-semibold tracking-wider text-zinc-400 uppercase"
-        >
-          {collapsed ? (
-            <ChevronRight className="h-3.5 w-3.5 shrink-0" />
-          ) : (
-            <ChevronDown className="h-3.5 w-3.5 shrink-0" />
-          )}
-          <Star className="h-3 w-3 shrink-0 fill-amber-400 text-amber-400" />
+      <div className="flex h-9 shrink-0 items-center justify-between border-b border-zinc-800 px-3">
+        <div className="flex min-w-0 items-center gap-1.5 text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
+          <Star className="h-3.5 w-3.5 shrink-0 fill-amber-400 text-amber-400" />
           <span>Favourites</span>
           <span className="rounded bg-zinc-900 px-1.5 py-0.2 text-[10px] font-normal text-zinc-500">
-            {favourites.length}
+            {isFiltered ? `${matchCount}/${favourites.length}` : favourites.length}
           </span>
-        </button>
+        </div>
 
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            startNewFolder(null);
-          }}
-          title="New favourite folder"
-          className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-        >
-          <FolderPlus className="h-3.5 w-3.5" />
-        </button>
+        <div className="flex items-center gap-1">
+          {favouriteFolders.length > 0 && !isFiltered && (
+            <button
+              type="button"
+              onClick={toggleAllFolders}
+              title={
+                allFoldersCollapsed
+                  ? "Expand all folders"
+                  : "Collapse all folders"
+              }
+              className="rounded p-1 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100"
+            >
+              {allFoldersCollapsed ? (
+                <ChevronsUpDown className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronsDownUp className="h-3.5 w-3.5" />
+              )}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => openNewQueryFavouriteModal()}
+            title="New SQL template / saved query"
+            className="rounded p-1 text-zinc-400 hover:bg-zinc-900 hover:text-emerald-300"
+          >
+            <FilePlus2 className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => startNewFolder(null)}
+            title="New favourite folder"
+            className="rounded p-1 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100"
+          >
+            <FolderPlus className="h-3.5 w-3.5" />
+          </button>
+        </div>
       </div>
 
-      {!collapsed && (
-        <div className="min-h-0 flex-1 overflow-y-auto pb-1">
-          {/* Inline root folder creator */}
-          {creatingParentId === null && renderInlineNewFolderInput(10)}
-
-          {favourites.length === 0 &&
-          favouriteFolders.length === 0 &&
-          creatingParentId === undefined ? (
-            <div className="px-3 py-2 text-[11px] text-zinc-600">
-              Star any project, dataset, table, or query to pin it here.
-            </div>
-          ) : (
-            <>
-              {/* Recursive Folders */}
-              {rootFolders.map((node) => renderFolderNode(node, 0))}
-
-              {/* Root / Unfiled Favourites (+ drop zone to unfile items or folders) */}
-              <div
-                onDragEnter={(e) => {
-                  if (!canDropIntoFolder(e, null)) return;
-                  e.preventDefault();
-                  e.dataTransfer.dropEffect = "move";
-                  if (dragOverTarget !== "__root__") {
-                    setDragOverTarget("__root__");
-                  }
-                }}
-                onDragOver={(e) => {
-                  if (!canDropIntoFolder(e, null)) return;
-                  e.preventDefault();
-                  e.dataTransfer.dropEffect = "move";
-                  if (dragOverTarget !== "__root__") {
-                    setDragOverTarget("__root__");
-                  }
-                }}
-                onDragLeave={(e) => {
-                  if (e.currentTarget.contains(e.relatedTarget as Node)) {
-                    return;
-                  }
-                  if (dragOverTarget === "__root__") {
-                    setDragOverTarget(null);
-                  }
-                }}
-                onDrop={(e) => void handleDropOnFolder(e, null)}
-                className={
-                  dragOverTarget === "__root__"
-                    ? "min-h-6 rounded bg-sky-500/10 ring-1 ring-inset ring-sky-500/30"
-                    : favouriteFolders.length > 0 &&
-                        (draggedFavId || draggedFolderId)
-                      ? "min-h-5"
-                      : ""
-                }
-              >
-                {unfiled.map((fav) => renderFavouriteRow(fav, 0))}
-              </div>
-            </>
+      {/* Favourites Search Input */}
+      <div className="shrink-0 border-b border-zinc-800 p-2">
+        <div className="relative">
+          <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-zinc-500" />
+          <input
+            type="text"
+            value={favouritesFilter}
+            onChange={(e) => setFavouritesFilter(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && favouritesFilter) {
+                e.stopPropagation();
+                setFavouritesFilter("");
+              }
+            }}
+            placeholder="Search favourites, folders & SQL..."
+            className="w-full rounded-md border border-zinc-800 bg-zinc-900 py-1.5 pr-7 pl-8 text-xs text-zinc-200 placeholder:text-zinc-600 focus:border-amber-500/70 focus:outline-none"
+          />
+          {favouritesFilter && (
+            <button
+              type="button"
+              onClick={() => setFavouritesFilter("")}
+              title="Clear favourites search"
+              className="absolute top-1.5 right-1.5 rounded p-0.5 text-zinc-500 hover:text-zinc-200"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
           )}
         </div>
-      )}
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto py-1">
+        {/* Inline root folder creator */}
+        {creatingParentId === null && renderInlineNewFolderInput(10)}
+
+        {favourites.length === 0 &&
+        favouriteFolders.length === 0 &&
+        creatingParentId === undefined ? (
+          <div className="px-3 py-4 text-xs text-zinc-500">
+            Star any project, dataset, table, or saved query to pin it here for quick access.
+          </div>
+        ) : isFiltered &&
+          matchCount === 0 &&
+          filteredRootFolders.length === 0 ? (
+          <div className="flex flex-col items-center gap-2 px-3 py-6 text-center text-xs text-zinc-500">
+            <span>
+              No favourites match &quot;{favouritesFilter.trim()}&quot;.
+            </span>
+            <button
+              type="button"
+              onClick={() => setFavouritesFilter("")}
+              className="rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800"
+            >
+              Clear Search
+            </button>
+          </div>
+        ) : (
+          <>
+            {/* Recursive Folders */}
+            {filteredRootFolders.map((node) => renderFolderNode(node, 0))}
+
+            {/* Root / Unfiled Favourites (+ drop zone to unfile items or folders) */}
+            <div
+              onDragEnter={(e) => {
+                if (!canDropIntoFolder(e, null)) return;
+                e.preventDefault();
+                e.dataTransfer.dropEffect = "move";
+                if (dragOverTarget !== "__root__") {
+                  setDragOverTarget("__root__");
+                }
+              }}
+              onDragOver={(e) => {
+                if (!canDropIntoFolder(e, null)) return;
+                e.preventDefault();
+                e.dataTransfer.dropEffect = "move";
+                if (dragOverTarget !== "__root__") {
+                  setDragOverTarget("__root__");
+                }
+              }}
+              onDragLeave={(e) => {
+                if (e.currentTarget.contains(e.relatedTarget as Node)) {
+                  return;
+                }
+                if (dragOverTarget === "__root__") {
+                  setDragOverTarget(null);
+                }
+              }}
+              onDrop={(e) => void handleDropOnFolder(e, null)}
+              className={
+                dragOverTarget === "__root__"
+                  ? "min-h-6 rounded bg-sky-500/10 ring-1 ring-inset ring-sky-500/30"
+                  : favouriteFolders.length > 0 &&
+                      (draggedFavId || draggedFolderId)
+                    ? "min-h-5"
+                    : ""
+              }
+            >
+              {filteredUnfiled.map((fav) => renderFavouriteRow(fav, 0))}
+            </div>
+          </>
+        )}
+      </div>
       <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
-    </div>
+    </aside>
   );
 }

@@ -1,21 +1,48 @@
-import { Copy, CornerDownLeft, Play, Search, Star, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import {
+  Code2,
+  Copy,
+  CornerDownLeft,
+  Database,
+  FilePlus2,
+  FolderPlus,
+  Play,
+  Plus,
+  Search,
+  Star,
+  X,
+} from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import {
+  resolveFavouriteDisplay,
+  searchFavouritesFlat,
+} from "../../lib/favourites-tree";
+import { filterDiscoveredProjects } from "../../lib/project-picker";
 import { tauriApi } from "../../lib/tauri-api";
 import {
   mapResourceTypeToFavKind,
   useExplorerStore,
 } from "../../store/useExplorerStore";
-import type { SearchHit } from "../../types/ipc";
+import { useToastStore } from "../../store/useToastStore";
+import { useWorkspaceStore } from "../../store/useWorkspaceStore";
+import type { DiscoveredProject, FavouriteItem, SearchHit } from "../../types/ipc";
 import { ResourceTypeIcon } from "./ResourceTree";
 
 export function QuickSearchModal() {
   const {
     quickSearchOpen,
     setQuickSearchOpen,
+    projects,
+    discoveredProjects,
+    favourites,
+    favouriteFolders,
     selectResource,
     previewResource,
     toggleFavourite,
+    addProjects,
+    setProjectPickerOpen,
   } = useExplorerStore();
+  const { createTab } = useWorkspaceStore();
+  const { showToast } = useToastStore();
 
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<SearchHit[]>([]);
@@ -45,7 +72,86 @@ export function QuickSearchModal() {
     };
   }, [query, quickSearchOpen]);
 
+  const configuredIds = useMemo(
+    () => new Set(projects.map((p) => p.projectId)),
+    [projects]
+  );
+
+  const favouriteHits = useMemo(() => {
+    if (!query.trim()) return [];
+    return searchFavouritesFlat(favouriteFolders, favourites, query, 8);
+  }, [favouriteFolders, favourites, query]);
+
+  const unaddedProjects = useMemo(() => {
+    if (!query.trim()) return [];
+    return filterDiscoveredProjects(
+      discoveredProjects,
+      query,
+      configuredIds,
+      "unadded"
+    ).slice(0, 8);
+  }, [discoveredProjects, query, configuredIds]);
+
+  const totalItems = favouriteHits.length + hits.length + unaddedProjects.length;
+
   if (!quickSearchOpen) return null;
+
+  const chooseFavourite = (fav: FavouriteItem, preview = false) => {
+    setQuickSearchOpen(false);
+    const display = resolveFavouriteDisplay(fav);
+    if (fav.kind === "query") {
+      void createTab(fav.sqlText ?? "", display.primaryName);
+      return;
+    }
+    if (fav.kind === "project" || fav.kind === "dataset") {
+      window.dispatchEvent(
+        new CustomEvent("betterquery:insert-sql", {
+          detail: display.insertText,
+        })
+      );
+      return;
+    }
+    if (
+      preview &&
+      display.resolvedType !== "ROUTINE" &&
+      fav.datasetId &&
+      fav.resourceName
+    ) {
+      void previewResource({
+        projectId: fav.projectId,
+        datasetId: fav.datasetId,
+        resourceName: fav.resourceName,
+        resourceType: display.resolvedType,
+      });
+      return;
+    }
+    if (fav.datasetId && fav.resourceName) {
+      void selectResource({
+        projectId: fav.projectId,
+        datasetId: fav.datasetId,
+        resourceName: fav.resourceName,
+        resourceType: display.resolvedType,
+      });
+    }
+    window.dispatchEvent(
+      new CustomEvent("betterquery:insert-sql", {
+        detail: display.insertText,
+      })
+    );
+  };
+
+  const chooseUnaddedProject = async (proj: DiscoveredProject) => {
+    setQuickSearchOpen(false);
+    try {
+      await addProjects([proj.projectId], true);
+      showToast(`Added ${proj.projectId} to Explorer`, "success");
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : String(err),
+        "error"
+      );
+    }
+  };
 
   const chooseHit = (hit: SearchHit, preview = false) => {
     setQuickSearchOpen(false);
@@ -81,13 +187,23 @@ export function QuickSearchModal() {
       setQuickSearchOpen(false);
     } else if (e.key === "ArrowDown") {
       e.preventDefault();
-      setActiveIndex((i) => Math.min(i + 1, Math.max(0, hits.length - 1)));
+      setActiveIndex((i) => Math.min(i + 1, Math.max(0, totalItems - 1)));
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       setActiveIndex((i) => Math.max(0, i - 1));
-    } else if (e.key === "Enter" && hits[activeIndex]) {
+    } else if (e.key === "Enter" && totalItems > 0) {
       e.preventDefault();
-      chooseHit(hits[activeIndex], e.shiftKey);
+      if (activeIndex < favouriteHits.length) {
+        const match = favouriteHits[activeIndex];
+        if (match) chooseFavourite(match.fav, e.shiftKey);
+      } else if (activeIndex < favouriteHits.length + hits.length) {
+        chooseHit(hits[activeIndex - favouriteHits.length], e.shiftKey);
+      } else {
+        const proj = unaddedProjects[activeIndex - favouriteHits.length - hits.length];
+        if (proj) {
+          void chooseUnaddedProject(proj);
+        }
+      }
     }
   };
 
@@ -108,7 +224,7 @@ export function QuickSearchModal() {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="Search tables, views, routines, and datasets across all projects..."
+            placeholder="Search favourites, tables, views, routines, and datasets..."
             className="flex-1 bg-transparent text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
           />
           <button
@@ -121,13 +237,149 @@ export function QuickSearchModal() {
         </div>
 
         <div className="max-h-96 overflow-y-auto divide-y divide-zinc-900/70">
-          {hits.length === 0 ? (
-            <div className="px-4 py-8 text-center text-xs text-zinc-500">
-              No cached objects match &quot;{query}&quot;. Refresh metadata in the Explorer to index projects.
+          {totalItems === 0 ? (
+            <div className="flex flex-col items-center gap-2 px-4 py-8 text-center text-xs text-zinc-500">
+              <span>
+                No favourites, cached objects, or discovered projects match &quot;{query}&quot;.
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setQuickSearchOpen(false);
+                  setProjectPickerOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-sky-400 hover:border-zinc-700 hover:text-sky-300"
+              >
+                <FolderPlus className="h-3.5 w-3.5" />
+                Browse &amp; Add Projects
+              </button>
             </div>
           ) : (
-            hits.map((hit, idx) => {
-              const isSelected = idx === activeIndex;
+            <>
+              {favouriteHits.length > 0 && (
+                <>
+                  <div className="bg-amber-500/10 px-3.5 py-1 text-[10px] font-semibold tracking-wider text-amber-300 uppercase">
+                    Favourites
+                  </div>
+                  {favouriteHits.map(({ fav, folderPath }, fIdx) => {
+                    const isSelected = fIdx === activeIndex;
+                    const display = resolveFavouriteDisplay(fav);
+                    const isQuery = fav.kind === "query";
+                    const canPreview =
+                      !isQuery &&
+                      fav.kind !== "project" &&
+                      fav.kind !== "dataset" &&
+                      display.resolvedType !== "ROUTINE";
+
+                    return (
+                      <div
+                        key={`fav:${fav.id}`}
+                        onMouseEnter={() => setActiveIndex(fIdx)}
+                        onClick={() => chooseFavourite(fav, false)}
+                        className={`flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2 text-xs ${
+                          isSelected ? "bg-sky-500/15" : "hover:bg-zinc-900/60"
+                        }`}
+                      >
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <Star className="h-3.5 w-3.5 shrink-0 fill-amber-400 text-amber-400" />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className="truncate font-medium text-zinc-100">
+                                {display.primaryName}
+                              </span>
+                              <span className="rounded bg-zinc-900 px-1.5 py-0.2 text-[10px] text-zinc-400">
+                                {display.resolvedType}
+                              </span>
+                              {folderPath && (
+                                <span className="truncate rounded bg-indigo-500/15 px-1.5 py-0.2 text-[10px] text-indigo-300">
+                                  {folderPath}
+                                </span>
+                              )}
+                            </div>
+                            <div className="truncate font-mono-code text-[11px] text-zinc-500">
+                              {display.subtitle}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void navigator.clipboard.writeText(
+                                display.backtickedId
+                              );
+                              showToast(
+                                isQuery ? "Copied SQL" : "Copied ID",
+                                "success"
+                              );
+                            }}
+                            title={
+                              isQuery ? "Copy SQL query" : "Copy backticked ID"
+                            }
+                            className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                          >
+                            <Copy className="h-3.5 w-3.5" />
+                          </button>
+                          {isQuery && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                chooseFavourite(fav, false);
+                              }}
+                              title="Open saved query in new tab"
+                              className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-sky-300"
+                            >
+                              <FilePlus2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          {isQuery && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setQuickSearchOpen(false);
+                                window.dispatchEvent(
+                                  new CustomEvent("betterquery:insert-sql", {
+                                    detail: display.insertText,
+                                  })
+                                );
+                              }}
+                              title="Insert SQL at cursor"
+                              className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                            >
+                              <Code2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          {canPreview && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                chooseFavourite(fav, true);
+                              }}
+                              title="Preview top 100 rows (Shift+Enter)"
+                              className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-emerald-300"
+                            >
+                              <Play className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </>
+              )}
+              {hits.length > 0 && favouriteHits.length > 0 && (
+                <div className="bg-zinc-900/50 px-3.5 py-1 text-[10px] font-semibold tracking-wider text-zinc-400 uppercase">
+                  Explorer Objects
+                </div>
+              )}
+              {hits.map((hit, idx) => {
+              const globalIdx = favouriteHits.length + idx;
+              const isSelected = globalIdx === activeIndex;
               const isDataset = hit.resourceType === "DATASET";
               const favKind = isDataset
                 ? "dataset"
@@ -136,7 +388,7 @@ export function QuickSearchModal() {
               return (
                 <div
                   key={`${hit.resourceType}:${hit.fqn}`}
-                  onMouseEnter={() => setActiveIndex(idx)}
+                  onMouseEnter={() => setActiveIndex(globalIdx)}
                   onClick={() => chooseHit(hit, false)}
                   className={`flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2 text-xs ${
                     isSelected ? "bg-sky-500/15" : "hover:bg-zinc-900/60"
@@ -218,7 +470,53 @@ export function QuickSearchModal() {
                   </div>
                 </div>
               );
-            })
+            })}
+              {unaddedProjects.length > 0 && (
+                <>
+                  <div className="bg-zinc-900/50 px-3.5 py-1 text-[10px] font-semibold tracking-wider text-zinc-400 uppercase">
+                    Other Accessible Projects (Press Enter to Add &amp; Explore)
+                  </div>
+                  {unaddedProjects.map((proj, pIdx) => {
+                    const globalIdx = favouriteHits.length + hits.length + pIdx;
+                    const isSelected = globalIdx === activeIndex;
+                    return (
+                      <div
+                        key={`discovered:${proj.projectId}`}
+                        onMouseEnter={() => setActiveIndex(globalIdx)}
+                        onClick={() => void chooseUnaddedProject(proj)}
+                        className={`flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2 text-xs ${
+                          isSelected ? "bg-sky-500/15" : "hover:bg-zinc-900/60"
+                        }`}
+                      >
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <Database className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className="truncate font-mono-code font-medium text-zinc-100">
+                                {proj.projectId}
+                              </span>
+                              <span className="rounded bg-zinc-900 px-1.5 py-0.2 text-[10px] text-zinc-400">
+                                PROJECT
+                              </span>
+                            </div>
+                            {proj.friendlyName &&
+                              proj.friendlyName !== proj.projectId && (
+                                <div className="truncate text-[11px] text-zinc-500">
+                                  {proj.friendlyName}
+                                </div>
+                              )}
+                          </div>
+                        </div>
+                        <span className="inline-flex shrink-0 items-center gap-1 rounded bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-300">
+                          <Plus className="h-3 w-3" />
+                          Add &amp; Explore
+                        </span>
+                      </div>
+                    );
+                  })}
+                </>
+              )}
+            </>
           )}
         </div>
 

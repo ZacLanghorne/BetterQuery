@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   FileKey,
   FolderOpen,
+  FolderPlus,
   LogIn,
   LogOut,
   RefreshCw,
@@ -11,6 +12,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useAuthStore } from "../store/useAuthStore";
+import { useExplorerStore } from "../store/useExplorerStore";
 import { useWorkspaceStore } from "../store/useWorkspaceStore";
 import type { AuthType, ConnectionProfile } from "../types/ipc";
 
@@ -350,9 +352,19 @@ export function ConnectionModal({ openModal, onClose }: ConnectionModalProps) {
           </div>
 
           <div>
-            <label className="mb-1.5 block font-medium text-zinc-300">
-              Visible GCP Projects (comma-separated)
-            </label>
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <label className="block font-medium text-zinc-300">
+                Visible GCP Projects (comma-separated)
+              </label>
+              <button
+                type="button"
+                onClick={() => useExplorerStore.getState().setProjectPickerOpen(true)}
+                className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-sky-300 hover:border-zinc-600 hover:bg-zinc-800"
+              >
+                <FolderPlus className="h-3 w-3" />
+                Browse &amp; Manage...
+              </button>
+            </div>
             <input
               type="text"
               value={visibleProjectsText}

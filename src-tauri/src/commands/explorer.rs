@@ -1,15 +1,17 @@
-use crate::bigquery::metadata;
+use crate::bigquery::metadata::{self, ObjectInspectorDetail};
 use crate::bigquery::types::QueryExecutionResult;
 use crate::db::metadata_repo::{
-    get_columns_for_tables, get_resource_schema, list_datasets, list_projects, list_resources,
+    ensure_projects, get_columns_for_tables, get_resource_schema, list_datasets,
+    list_discovered_projects, list_projects, list_resources, replace_discovered_projects,
     save_resource_schema, search_resources, CachedColumnInfo, CachedDatasetSummary,
-    CachedProjectSummary, CachedResourceSummary, PagedResult, ResourceSchemaDetail,
-    SaveResourceSchemaParams, SearchHit,
+    CachedProjectSummary, CachedResourceSummary, DiscoveredProject, PagedResult,
+    ResourceSchemaDetail, SaveResourceSchemaParams, SearchHit,
 };
-use crate::db::workspace_repo::{get_or_create_active_profile, ConnectionProfile};
+use crate::db::workspace_repo::{get_or_create_active_profile, save_profile, ConnectionProfile};
 use crate::error::AppError;
 use crate::indexer;
 use crate::state::AppState;
+use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tauri::{AppHandle, State};
@@ -97,6 +99,121 @@ pub async fn explorer_list_projects(
     tokio::task::spawn_blocking(move || list_projects(&db, &configured))
         .await
         .map_err(|e| AppError::Internal(format!("Projects query failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn explorer_list_discovered_projects(
+    state: State<'_, AppState>,
+    filter: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<DiscoveredProject>, AppError> {
+    let profile = get_or_create_active_profile(&state.db)?;
+    let profile_id = profile.id.clone();
+    let db = state.db.clone();
+    let lim = limit.unwrap_or(2000);
+    tokio::task::spawn_blocking(move || {
+        list_discovered_projects(&db, &profile_id, filter.as_deref(), lim)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Discovered projects query failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn explorer_discover_projects(
+    state: State<'_, AppState>,
+) -> Result<Vec<DiscoveredProject>, AppError> {
+    let profile = get_or_create_active_profile(&state.db)?;
+    let discovered = metadata::list_accessible_projects(&state.bq, &profile).await?;
+    let now = Utc::now().timestamp();
+    let db = state.db.clone();
+    let profile_id = profile.id.clone();
+
+    tokio::task::spawn_blocking(move || -> Result<Vec<DiscoveredProject>, AppError> {
+        replace_discovered_projects(&db, &profile_id, &discovered, now)?;
+        list_discovered_projects(&db, &profile_id, None, 5000)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Failed saving discovered projects: {e}")))?
+}
+
+#[tauri::command]
+pub async fn explorer_add_projects(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    project_ids: Vec<String>,
+    sync_now: Option<bool>,
+) -> Result<ConnectionProfile, AppError> {
+    let mut profile = get_or_create_active_profile(&state.db)?;
+    let mut seen: HashSet<String> = collect_configured_projects(&profile).into_iter().collect();
+
+    let mut clean_visible = Vec::new();
+    let mut seen_visible = HashSet::new();
+    for existing in &profile.visible_projects {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() && seen_visible.insert(trimmed.to_string()) {
+            clean_visible.push(trimmed.to_string());
+        }
+    }
+
+    let mut newly_added = Vec::new();
+    for raw in project_ids {
+        let clean = raw.trim().to_string();
+        if clean.is_empty() {
+            continue;
+        }
+        if seen.insert(clean.clone()) {
+            newly_added.push(clean.clone());
+        }
+        if clean != profile.billing_project_id.trim() && seen_visible.insert(clean.clone()) {
+            clean_visible.push(clean);
+        }
+    }
+
+    profile.visible_projects = clean_visible;
+    let saved = save_profile(&state.db, profile)?;
+    let configured = collect_configured_projects(&saved);
+    ensure_projects(&state.db, &configured)?;
+
+    if sync_now.unwrap_or(true) && !newly_added.is_empty() {
+        state
+            .indexer
+            .start_sync(
+                app,
+                state.db.clone(),
+                Arc::clone(&state.bq),
+                saved.clone(),
+                newly_added,
+                "projects".to_string(),
+            )
+            .await;
+    }
+
+    Ok(saved)
+}
+
+#[tauri::command]
+pub async fn explorer_remove_project(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<ConnectionProfile, AppError> {
+    let target = project_id.trim();
+    if target.is_empty() {
+        return Err(AppError::Config(
+            "Project ID cannot be empty.".to_string(),
+        ));
+    }
+
+    let mut profile = get_or_create_active_profile(&state.db)?;
+    if profile.billing_project_id.trim() == target {
+        return Err(AppError::Config(
+            "Cannot remove the active billing project from Explorer. Change your billing project in Connection Settings first.".to_string(),
+        ));
+    }
+
+    profile
+        .visible_projects
+        .retain(|item| item.trim() != target);
+    save_profile(&state.db, profile)
 }
 
 #[tauri::command]
@@ -222,6 +339,77 @@ pub async fn explorer_get_resource_schema(
     })
     .await
     .map_err(|e| AppError::Internal(format!("Schema save worker failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn explorer_inspect_object(
+    state: State<'_, AppState>,
+    project_id: String,
+    dataset_id: String,
+    resource_name: String,
+    resource_type: Option<String>,
+) -> Result<ObjectInspectorDetail, AppError> {
+    let clean_project = project_id.trim().to_string();
+    let clean_dataset = dataset_id.trim().to_string();
+    let clean_resource = resource_name.trim().to_string();
+    if clean_project.is_empty() || clean_dataset.is_empty() || clean_resource.is_empty() {
+        return Err(AppError::Config(
+            "Project ID, dataset ID, and object name are required to inspect an object."
+                .to_string(),
+        ));
+    }
+
+    let profile = get_or_create_active_profile(&state.db)?;
+    let hint = if resource_type.is_some() {
+        resource_type
+    } else {
+        let db = state.db.clone();
+        let p = clean_project.clone();
+        let d = clean_dataset.clone();
+        let r = clean_resource.clone();
+        tokio::task::spawn_blocking(move || get_resource_schema(&db, &p, &d, &r))
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .flatten()
+            .map(|detail| detail.resource.resource_type)
+    };
+
+    let (detail, fetched_cache) = metadata::inspect_object_detail(
+        &state.bq,
+        &profile,
+        &clean_project,
+        &clean_dataset,
+        &clean_resource,
+        hint.as_deref(),
+    )
+    .await?;
+
+    let db_w = state.db.clone();
+    let p = clean_project;
+    let d = clean_dataset;
+    let r = clean_resource;
+    let _ = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+        save_resource_schema(
+            &db_w,
+            SaveResourceSchemaParams {
+                project_id: &p,
+                dataset_id: &d,
+                resource_name: &r,
+                resource_type: &fetched_cache.resource_type,
+                routine_type: fetched_cache.routine_type.as_deref(),
+                description: fetched_cache.description.as_deref(),
+                num_rows: fetched_cache.num_rows,
+                num_bytes: fetched_cache.num_bytes,
+                partitioning_info: fetched_cache.partitioning_info.as_deref(),
+                clustering_fields: &fetched_cache.clustering_fields,
+                columns: &fetched_cache.columns,
+            },
+        )
+    })
+    .await;
+
+    Ok(detail)
 }
 
 #[tauri::command]

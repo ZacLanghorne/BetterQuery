@@ -789,6 +789,7 @@ fn column_to_bq_field(col: &ColumnSchema) -> crate::bigquery::types::BqTableFiel
         field_type: col.field_type.clone(),
         mode: Some(col.mode.clone()),
         fields: col.fields.iter().map(column_to_bq_field).collect(),
+        ..Default::default()
     }
 }
 

@@ -1,9 +1,19 @@
+use crate::bigquery::metadata::DiscoveredProjectUpsert;
 use crate::db::Database;
 use crate::error::AppError;
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredProject {
+    pub project_id: String,
+    pub friendly_name: Option<String>,
+    pub numeric_id: Option<String>,
+    pub discovered_at: i64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -467,6 +477,110 @@ pub fn list_projects(
     })
 }
 
+pub fn replace_discovered_projects(
+    db: &Database,
+    profile_id: &str,
+    items: &[DiscoveredProjectUpsert],
+    discovered_at: i64,
+) -> Result<(), AppError> {
+    db.with_conn_mut(|conn| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            tx.execute(
+                "DELETE FROM discovered_projects WHERE profile_id = ?1",
+                params![profile_id],
+            )?;
+
+            let mut ins = tx.prepare_cached(
+                "INSERT INTO discovered_projects (
+                    profile_id, project_id, friendly_name, numeric_id, discovered_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(profile_id, project_id) DO UPDATE SET
+                    friendly_name = excluded.friendly_name,
+                    numeric_id = excluded.numeric_id,
+                    discovered_at = excluded.discovered_at",
+            )?;
+            let mut update_cached = tx.prepare_cached(
+                "UPDATE cached_projects
+                 SET friendly_name = COALESCE(?2, friendly_name)
+                 WHERE project_id = ?1",
+            )?;
+
+            for item in items {
+                let clean_id = item.project_id.trim();
+                if clean_id.is_empty() {
+                    continue;
+                }
+                ins.execute(params![
+                    profile_id,
+                    clean_id,
+                    item.friendly_name,
+                    item.numeric_id,
+                    discovered_at,
+                ])?;
+                if item.friendly_name.is_some() {
+                    update_cached.execute(params![clean_id, item.friendly_name])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+pub fn list_discovered_projects(
+    db: &Database,
+    profile_id: &str,
+    filter: Option<&str>,
+    limit: usize,
+) -> Result<Vec<DiscoveredProject>, AppError> {
+    let capped = limit.clamp(1, 5000) as i64;
+    let clean_filter = filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_lowercase());
+    let like_pattern = clean_filter.as_ref().map(|q| format!("%{q}%"));
+    let prefix_pattern = clean_filter.as_ref().map(|q| format!("{q}%"));
+
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT project_id, friendly_name, numeric_id, discovered_at
+             FROM discovered_projects
+             WHERE profile_id = ?1
+               AND (
+                 ?2 IS NULL
+                 OR LOWER(project_id) LIKE ?2
+                 OR LOWER(COALESCE(friendly_name, '')) LIKE ?2
+               )
+             ORDER BY
+               CASE
+                 WHEN ?3 IS NOT NULL AND LOWER(project_id) LIKE ?3 THEN 0
+                 ELSE 1
+               END,
+               project_id ASC
+             LIMIT ?4",
+        )?;
+
+        let rows = stmt.query_map(
+            params![profile_id, like_pattern, prefix_pattern, capped],
+            |r| {
+                Ok(DiscoveredProject {
+                    project_id: r.get(0)?,
+                    friendly_name: r.get(1)?,
+                    numeric_id: r.get(2)?,
+                    discovered_at: r.get(3)?,
+                })
+            },
+        )?;
+
+        let mut list = Vec::new();
+        for item in rows {
+            list.push(item?);
+        }
+        Ok(list)
+    })
+}
+
 pub fn list_datasets(
     db: &Database,
     project_id: &str,
@@ -645,7 +759,7 @@ pub fn get_columns_for_tables(
              FROM cached_columns
              WHERE project_id = ?1 AND dataset_id = ?2 AND resource_name = ?3
              ORDER BY ordinal_pos ASC
-             LIMIT 200",
+             LIMIT 500",
         )?;
         for (p, d, t) in tables {
             let key = format!("{p}.{d}.{t}");
@@ -1033,5 +1147,47 @@ mod tests {
             .unwrap();
         assert_eq!(detail.columns.len(), 1);
         assert_eq!(detail.resource.partitioning_info.as_deref(), Some("DAY(ts)"));
+    }
+
+    #[test]
+    fn stores_and_filters_discovered_projects_and_syncs_friendly_names() {
+        let db = Database::open_in_memory().expect("open mem db");
+        ensure_projects(&db, &["analytics-prod".to_string()]).expect("ensure project");
+
+        let items = vec![
+            DiscoveredProjectUpsert {
+                project_id: "analytics-prod".into(),
+                friendly_name: Some("Analytics Production".into()),
+                numeric_id: Some("1001".into()),
+            },
+            DiscoveredProjectUpsert {
+                project_id: "finance-core".into(),
+                friendly_name: Some("Finance Data Warehouse".into()),
+                numeric_id: Some("1002".into()),
+            },
+            DiscoveredProjectUpsert {
+                project_id: "marketing-analytics".into(),
+                friendly_name: None,
+                numeric_id: None,
+            },
+        ];
+        replace_discovered_projects(&db, "prof-1", &items, 12345).expect("replace discovered");
+
+        let all = list_discovered_projects(&db, "prof-1", None, 100).expect("list all");
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].project_id, "analytics-prod");
+
+        let matched =
+            list_discovered_projects(&db, "prof-1", Some("warehouse"), 100).expect("filter name");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].project_id, "finance-core");
+
+        let cached =
+            list_projects(&db, &["analytics-prod".to_string()]).expect("cached friendly name");
+        assert_eq!(cached.len(), 1);
+        assert_eq!(
+            cached[0].friendly_name.as_deref(),
+            Some("Analytics Production")
+        );
     }
 }

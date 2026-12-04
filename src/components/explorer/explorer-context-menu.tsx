@@ -1,20 +1,22 @@
 import {
   Code2,
   Copy,
+  EyeOff,
   FilePlus2,
   Play,
   RefreshCw,
   Star,
+  TableProperties,
   TerminalSquare,
 } from "lucide-react";
 import { buildSelectQueryForResource } from "../../lib/context-menu-utils";
 import { mapResourceTypeToFavKind } from "../../store/useExplorerStore";
 import type { SelectedResourceTarget } from "../../store/useExplorerStore";
-import type { FavouriteKind } from "../../types/ipc";
+import type { FavouriteKind, ObjectInspectorTarget } from "../../types/ipc";
 import type { ContextMenuItem } from "../ui/ContextMenu";
 
 export type ExplorerContextTarget =
-  | { kind: "project"; projectId: string; isFav: boolean }
+  | { kind: "project"; projectId: string; isFav: boolean; canRemove?: boolean }
   | { kind: "dataset"; projectId: string; datasetId: string; isFav: boolean }
   | {
       kind: "resource";
@@ -34,6 +36,8 @@ export interface ExplorerContextDeps {
   createTab: (initialSql?: string, title?: string) => Promise<string>;
   refreshProject: (projectId: string) => Promise<void>;
   refreshDataset: (projectId: string, datasetId: string) => Promise<void>;
+  removeProject?: (projectId: string) => Promise<void>;
+  inspectObject?: (target: ObjectInspectorTarget) => void;
   toggleFavourite: (input: {
     kind: FavouriteKind;
     projectId: string;
@@ -58,7 +62,7 @@ export function buildExplorerContextMenuItems(
 ): ContextMenuItem[] {
   if (target.kind === "project") {
     const fqn = `\`${target.projectId}\``;
-    return [
+    const projectItems: ContextMenuItem[] = [
       { kind: "header", id: "hdr-proj", label: target.projectId },
       {
         kind: "action",
@@ -93,6 +97,20 @@ export function buildExplorerContextMenuItems(
           }),
       },
     ];
+
+    if (target.canRemove && deps.removeProject) {
+      const removeFn = deps.removeProject;
+      projectItems.push({
+        kind: "action",
+        id: "remove-project",
+        label: "Remove from Explorer",
+        danger: true,
+        icon: <EyeOff className="h-3.5 w-3.5" />,
+        onSelect: () => removeFn(target.projectId),
+      });
+    }
+
+    return projectItems;
   }
 
   if (target.kind === "dataset") {
@@ -161,6 +179,23 @@ export function buildExplorerContextMenuItems(
   const items: ContextMenuItem[] = [
     { kind: "header", id: "hdr-res", label: target.resourceName },
   ];
+
+  if (deps.inspectObject) {
+    const inspectFn = deps.inspectObject;
+    items.push({
+      kind: "action",
+      id: "inspect-object",
+      label: "Inspect Object Details",
+      icon: <TableProperties className="h-3.5 w-3.5 text-sky-400" />,
+      onSelect: () =>
+        inspectFn({
+          projectId: target.projectId,
+          datasetId: target.datasetId,
+          resourceName: target.resourceName,
+          resourceType: target.resourceType,
+        }),
+    });
+  }
 
   if (isRoutine) {
     items.push({

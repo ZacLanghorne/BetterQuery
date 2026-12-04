@@ -44,3 +44,12 @@ export function formatDurationMs(ms: number | null | undefined): string {
   const remSec = (seconds % 60).toFixed(1);
   return `${mins}m ${remSec}s`;
 }
+
+export function buildBigQueryConsoleJobUrl(
+  projectId: string,
+  location: string | null | undefined,
+  jobId: string
+): string {
+  const loc = location?.trim() || "US";
+  return `https://console.cloud.google.com/bigquery?project=${encodeURIComponent(projectId)}&j=bq:${encodeURIComponent(loc)}:${encodeURIComponent(jobId)}&page=queryresults`;
+}

@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod bigquery;
 pub mod commands;
+pub mod copilot;
 pub mod db;
 pub mod error;
 pub mod fs_workspace;
@@ -10,6 +11,7 @@ pub mod state;
 
 use crate::auth::AuthManager;
 use crate::bigquery::BigQueryClient;
+use crate::copilot::CopilotManager;
 use crate::db::Database;
 use crate::indexer::MetadataIndexer;
 use crate::results::ResultStore;
@@ -35,11 +37,13 @@ pub fn run() {
             let data_dir = app.path().app_data_dir()?;
             let db_path = data_dir.join("state.db");
             let db = Database::open_file(&db_path)?;
+            let copilot = Arc::new(CopilotManager::new(data_dir));
 
             app.manage(AppState {
                 db,
                 auth,
                 bq,
+                copilot,
                 jobs: JobRegistry::default(),
                 results: ResultStore::default(),
                 indexer: MetadataIndexer::default(),
@@ -76,15 +80,21 @@ pub fn run() {
             commands::explorer::metadata_sync_dataset,
             commands::explorer::metadata_sync_cancel,
             commands::explorer::explorer_list_projects,
+            commands::explorer::explorer_list_discovered_projects,
+            commands::explorer::explorer_discover_projects,
+            commands::explorer::explorer_add_projects,
+            commands::explorer::explorer_remove_project,
             commands::explorer::explorer_list_datasets,
             commands::explorer::explorer_list_resources,
             commands::explorer::explorer_get_resource_schema,
+            commands::explorer::explorer_inspect_object,
             commands::explorer::explorer_get_columns_batch,
             commands::explorer::explorer_search_resources,
             commands::explorer::explorer_preview_table,
             commands::favourites::favourites_list,
             commands::favourites::favourites_toggle,
             commands::favourites::favourites_create_query,
+            commands::favourites::favourites_update_query,
             commands::favourites::favourites_delete,
             commands::favourites::favourites_rename,
             commands::favourites::favourites_move,
@@ -104,6 +114,20 @@ pub fn run() {
             commands::files::fs_delete_entry,
             commands::files::fs_stat_file,
             commands::files::fs_reveal_in_explorer,
+            commands::copilot::copilot_status,
+            commands::copilot::copilot_install_engine,
+            commands::copilot::copilot_sign_in_initiate,
+            commands::copilot::copilot_sign_in_confirm,
+            commands::copilot::copilot_sign_out,
+            commands::copilot::copilot_stop,
+            commands::copilot::copilot_list_models,
+            commands::copilot::copilot_sync_document,
+            commands::copilot::copilot_inline_complete,
+            commands::copilot::copilot_notify_accepted,
+            commands::copilot::copilot_build_schema_context,
+            commands::copilot::copilot_chat_send,
+            commands::copilot::copilot_chat_cancel,
+            commands::copilot::copilot_chat_destroy,
         ])
         .run(tauri::generate_context!())
         .expect("error while running BetterQuery");

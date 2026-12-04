@@ -1,18 +1,27 @@
-import { Database, FolderTree } from "lucide-react";
+import { Database, FolderTree, Star } from "lucide-react";
 import { Fragment, useEffect, useRef, useState } from "react";
 import { ConnectionModal } from "./components/ConnectionModal";
+import { CopilotChatPanel } from "./components/copilot/CopilotChatPanel";
+import { SqlDiffPreviewOverlay } from "./components/copilot/SqlDiffPreviewOverlay";
 import { CostGuardModal } from "./components/editor/CostGuardModal";
 import { EditorToolbar } from "./components/editor/EditorToolbar";
 import { SqlEditor } from "./components/editor/SqlEditor";
 import { TabBar } from "./components/editor/TabBar";
 import { UnsavedChangesModal } from "./components/editor/UnsavedChangesModal";
 import { DatabaseExplorer } from "./components/explorer/DatabaseExplorer";
+import { FavouritesSection } from "./components/explorer/FavouritesSection";
+import { ObjectInspectorModal } from "./components/explorer/ObjectInspectorModal";
+import { ProjectPickerModal } from "./components/explorer/ProjectPickerModal";
 import { QuickSearchModal } from "./components/explorer/QuickSearchModal";
 import { SaveQueryFavouriteModal } from "./components/explorer/SaveQueryFavouriteModal";
+import { TemplatePickerModal } from "./components/explorer/TemplatePickerModal";
 import { FileExplorer } from "./components/files/FileExplorer";
 import { HeaderBar } from "./components/HeaderBar";
 import { ResultsPanel } from "./components/results/ResultsPanel";
-import { SettingsModal } from "./components/SettingsModal";
+import {
+  type SettingsCategoryId,
+  SettingsModal,
+} from "./components/SettingsModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { ToastHost } from "./components/ui/ToastHost";
 import {
@@ -22,6 +31,7 @@ import {
 import type { EditorPane } from "./lib/split-tabs";
 import { tauriApi } from "./lib/tauri-api";
 import { useAuthStore } from "./store/useAuthStore";
+import { useCopilotStore } from "./store/useCopilotStore";
 import { useExplorerStore } from "./store/useExplorerStore";
 import { useFilesStore } from "./store/useFilesStore";
 import { useSettingsStore } from "./store/useSettingsStore";
@@ -52,7 +62,13 @@ export function App() {
     toggleSplit,
     splitTabToPane,
   } = useWorkspaceStore();
-  const { initExplorer, loadProjects, setQuickSearchOpen } = useExplorerStore();
+  const {
+    initExplorer,
+    loadProjects,
+    loadDiscoveredProjects,
+    setQuickSearchOpen,
+    favourites,
+  } = useExplorerStore();
   const {
     rootPath,
     openFolder,
@@ -63,11 +79,15 @@ export function App() {
 
   const [connectionOpen, setConnectionOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialCategory, setSettingsInitialCategory] =
+    useState<SettingsCategoryId>("appearance");
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const { initCopilotListeners, toggleChat: toggleCopilotChat } =
+    useCopilotStore();
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [sidebarMode, setSidebarMode] = useState<"bigquery" | "files">(
-    "bigquery"
-  );
+  const [sidebarMode, setSidebarMode] = useState<
+    "bigquery" | "favourites" | "files"
+  >("bigquery");
   const [sidebarWidth, setSidebarWidth] = useState(290);
   const [editorRatio, setEditorRatio] = useState(0.52);
   const [editorSplitRatio, setEditorSplitRatio] = useState(0.5);
@@ -86,19 +106,25 @@ export function App() {
     void initAuth();
     void initSettings();
     let cleanup: (() => void) | undefined;
+    let cleanupCopilot: (() => void) | undefined;
     void initExplorer().then((fn) => {
       cleanup = fn;
     });
+    void initCopilotListeners().then((fn) => {
+      cleanupCopilot = fn;
+    });
     return () => {
       cleanup?.();
+      cleanupCopilot?.();
     };
-  }, [initAuth, initSettings, initExplorer]);
+  }, [initAuth, initSettings, initExplorer, initCopilotListeners]);
 
   useEffect(() => {
     if (profile) {
       void loadProjects();
+      void loadDiscoveredProjects();
     }
-  }, [profile, loadProjects]);
+  }, [profile, loadProjects, loadDiscoveredProjects]);
 
   useEffect(() => {
     if (!authLoading && !tabsInitialized) {
@@ -180,9 +206,13 @@ export function App() {
       } else if (key === "\\" || e.code === "Backslash") {
         e.preventDefault();
         void toggleSplit();
-      } else if (key === ",") {
+      } else if (key === "," ) {
         e.preventDefault();
+        setSettingsInitialCategory("appearance");
         setSettingsOpen(true);
+      } else if (key === "i" && e.shiftKey) {
+        e.preventDefault();
+        toggleCopilotChat();
       } else if (key === "/") {
         e.preventDefault();
         setShortcutsOpen((s) => !s);
@@ -204,6 +234,7 @@ export function App() {
     pickAndOpenFile,
     refreshAllOpenDirs,
     setQuickSearchOpen,
+    toggleCopilotChat,
   ]);
 
   useEffect(() => {
@@ -229,7 +260,7 @@ export function App() {
         }
       }
       if (draggingSidebarRef.current) {
-        const nextWidth = Math.max(220, Math.min(520, e.clientX));
+        const nextWidth = Math.max(250, Math.min(520, e.clientX));
         setSidebarWidth(nextWidth);
       }
     };
@@ -252,7 +283,10 @@ export function App() {
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((s) => !s)}
         onOpenConnection={() => setConnectionOpen(true)}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={() => {
+          setSettingsInitialCategory("appearance");
+          setSettingsOpen(true);
+        }}
         onOpenShortcuts={() => setShortcutsOpen(true)}
       />
 
@@ -263,38 +297,57 @@ export function App() {
               style={{ width: sidebarWidth }}
               className="flex h-full shrink-0 flex-col border-r border-zinc-800 bg-zinc-950"
             >
-              {/* Left Sidebar Mode Switcher (BigQuery Explorer vs Local Files) */}
-              <div className="grid shrink-0 grid-cols-2 border-b border-zinc-800 bg-zinc-900/40 p-1 text-xs">
+              {/* Left Sidebar Mode Switcher (Data Explorer | Favourites | Local Files) */}
+              <div className="grid shrink-0 grid-cols-3 gap-0.5 border-b border-zinc-800 bg-zinc-900/40 p-1 text-xs">
                 <button
                   type="button"
                   onClick={() => setSidebarMode("bigquery")}
-                  className={`flex items-center justify-center gap-1.5 rounded py-1 font-medium transition ${
+                  className={`flex items-center justify-center gap-1 rounded py-1 font-medium transition ${
                     sidebarMode === "bigquery"
                       ? "bg-zinc-800 text-zinc-100 shadow-xs"
                       : "text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
-                  <Database className="h-3.5 w-3.5 text-sky-400" />
-                  <span>BigQuery</span>
+                  <Database className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                  <span className="truncate">Explorer</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSidebarMode("favourites")}
+                  className={`flex items-center justify-center gap-1 rounded py-1 font-medium transition ${
+                    sidebarMode === "favourites"
+                      ? "bg-zinc-800 text-zinc-100 shadow-xs"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  <Star className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                  <span className="truncate">Favourites</span>
+                  {favourites.length > 0 && (
+                    <span className="rounded bg-zinc-950/70 px-1 text-[10px] font-normal text-zinc-400">
+                      {favourites.length}
+                    </span>
+                  )}
                 </button>
                 <button
                   type="button"
                   onClick={() => setSidebarMode("files")}
                   title="Local Workspace Files (Ctrl+Shift+E)"
-                  className={`flex items-center justify-center gap-1.5 rounded py-1 font-medium transition ${
+                  className={`flex items-center justify-center gap-1 rounded py-1 font-medium transition ${
                     sidebarMode === "files"
                       ? "bg-zinc-800 text-zinc-100 shadow-xs"
                       : "text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
-                  <FolderTree className="h-3.5 w-3.5 text-amber-400" />
-                  <span>Files</span>
+                  <FolderTree className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                  <span className="truncate">Files</span>
                 </button>
               </div>
 
               <div className="min-h-0 flex-1">
                 {sidebarMode === "bigquery" ? (
                   <DatabaseExplorer />
+                ) : sidebarMode === "favourites" ? (
+                  <FavouritesSection />
                 ) : (
                   <FileExplorer />
                 )}
@@ -319,7 +372,8 @@ export function App() {
               className="flex min-h-0 flex-col"
             >
               <EditorToolbar />
-              {!splitEnabled ? (
+              <div className="relative flex min-h-0 flex-1 flex-col">
+                {!splitEnabled ? (
                 <div
                   className="relative min-h-0 flex-1"
                   onDragOver={(e) => {
@@ -462,6 +516,8 @@ export function App() {
                   })}
                 </div>
               )}
+                <SqlDiffPreviewOverlay />
+              </div>
             </section>
 
             <div
@@ -482,9 +538,17 @@ export function App() {
             </section>
           </main>
         </div>
+
+        <CopilotChatPanel
+          onOpenCopilotSettings={() => {
+            setSettingsInitialCategory("copilot");
+            setSettingsOpen(true);
+          }}
+        />
       </div>
 
       <QuickSearchModal />
+      <TemplatePickerModal />
       <SaveQueryFavouriteModal />
       <CostGuardModal />
       <UnsavedChangesModal />
@@ -496,8 +560,11 @@ export function App() {
         openModal={connectionOpen}
         onClose={() => setConnectionOpen(false)}
       />
+      <ProjectPickerModal />
+      <ObjectInspectorModal />
       <SettingsModal
         openModal={settingsOpen}
+        initialCategory={settingsInitialCategory}
         onClose={() => setSettingsOpen(false)}
       />
       <ToastHost />

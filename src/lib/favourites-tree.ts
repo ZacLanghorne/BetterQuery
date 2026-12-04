@@ -240,3 +240,168 @@ export function isDescendantFolder(
   }
   return false;
 }
+
+export function matchesFavouriteSearch(
+  fav: FavouriteItem,
+  queryTokens: string[],
+  folderPathText = ""
+): boolean {
+  if (queryTokens.length === 0) return true;
+  const display = resolveFavouriteDisplay(fav);
+  const haystack = [
+    display.primaryName,
+    display.defaultName,
+    display.fqn,
+    display.resolvedType,
+    fav.kind,
+    fav.trigger ?? "",
+    fav.projectId,
+    fav.datasetId ?? "",
+    fav.resourceName ?? "",
+    fav.sqlText ?? "",
+    folderPathText,
+  ]
+    .join("\n")
+    .toLowerCase();
+
+  return queryTokens.every((tok) => haystack.includes(tok));
+}
+
+export function filterFavouriteFolderTree(
+  rootFolders: FavouriteFolderNode[],
+  unfiled: FavouriteItem[],
+  query: string
+): {
+  rootFolders: FavouriteFolderNode[];
+  unfiled: FavouriteItem[];
+  matchCount: number;
+  isFiltered: boolean;
+} {
+  const trimmed = query.trim().toLowerCase();
+  if (!trimmed) {
+    const matchCount =
+      rootFolders.reduce((sum, n) => sum + n.totalItemCount, 0) + unfiled.length;
+    return {
+      rootFolders,
+      unfiled,
+      matchCount,
+      isFiltered: false,
+    };
+  }
+
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+
+  const filterNode = (
+    node: FavouriteFolderNode,
+    ancestors: string[]
+  ): FavouriteFolderNode | null => {
+    const pathParts = [...ancestors, node.folder.name];
+    const folderPathText = pathParts.join(" / ");
+    const folderPathLower = folderPathText.toLowerCase();
+
+    if (tokens.every((tok) => folderPathLower.includes(tok))) {
+      return node;
+    }
+
+    const filteredChildren: FavouriteFolderNode[] = [];
+    for (const child of node.children) {
+      const filteredChild = filterNode(child, pathParts);
+      if (filteredChild) {
+        filteredChildren.push(filteredChild);
+      }
+    }
+
+    const filteredItems = node.items.filter((item) =>
+      matchesFavouriteSearch(item, tokens, folderPathText)
+    );
+
+    if (filteredChildren.length === 0 && filteredItems.length === 0) {
+      return null;
+    }
+
+    const totalItemCount =
+      filteredItems.length +
+      filteredChildren.reduce((sum, c) => sum + c.totalItemCount, 0);
+
+    return {
+      folder: node.folder,
+      children: filteredChildren,
+      items: filteredItems,
+      totalItemCount,
+    };
+  };
+
+  const filteredRoots: FavouriteFolderNode[] = [];
+  for (const root of rootFolders) {
+    const filtered = filterNode(root, []);
+    if (filtered) {
+      filteredRoots.push(filtered);
+    }
+  }
+
+  const filteredUnfiled = unfiled.filter((item) =>
+    matchesFavouriteSearch(item, tokens, "")
+  );
+
+  const matchCount =
+    filteredRoots.reduce((sum, n) => sum + n.totalItemCount, 0) +
+    filteredUnfiled.length;
+
+  return {
+    rootFolders: filteredRoots,
+    unfiled: filteredUnfiled,
+    matchCount,
+    isFiltered: true,
+  };
+}
+
+export function searchFavouritesFlat(
+  folders: FavouriteFolder[],
+  favourites: FavouriteItem[],
+  query: string,
+  limit = 8
+): Array<{ fav: FavouriteItem; folderPath: string }> {
+  const trimmed = query.trim().toLowerCase();
+  if (!trimmed) return [];
+
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return [];
+
+  const { rootFolders } = buildFavouriteFolderTree(folders, favourites);
+  const pathByFolderId = new Map<string, string>();
+  for (const opt of flattenFoldersWithDepth(rootFolders)) {
+    pathByFolderId.set(opt.folder.id, opt.displayPath);
+  }
+
+  const scored: Array<{
+    fav: FavouriteItem;
+    folderPath: string;
+    rank: number;
+    primaryLower: string;
+  }> = [];
+
+  for (const fav of favourites) {
+    const folderPath = fav.folderId
+      ? (pathByFolderId.get(fav.folderId) ?? "")
+      : "";
+    if (!matchesFavouriteSearch(fav, tokens, folderPath)) continue;
+    const display = resolveFavouriteDisplay(fav);
+    const primaryLower = display.primaryName.toLowerCase();
+    const rank = primaryLower.startsWith(trimmed)
+      ? 0
+      : primaryLower.includes(trimmed)
+        ? 1
+        : 2;
+    scored.push({ fav, folderPath, rank, primaryLower });
+  }
+
+  scored.sort((a, b) => {
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    return a.primaryLower.localeCompare(b.primaryLower);
+  });
+
+  return scored.slice(0, limit).map(({ fav, folderPath }) => ({
+    fav,
+    folderPath,
+  }));
+}

@@ -3,6 +3,7 @@ import {
   decodeSeparatorInput,
   formatColumnNames,
   formatFilterLiteralForValue,
+  formatSelectionAsTsv,
   formatStatNumber,
 } from "./grid-tools";
 
@@ -43,5 +44,18 @@ describe("grid-tools", () => {
     expect(formatFilterLiteralForValue(42)).toBe("=42");
     expect(formatFilterLiteralForValue("US-East")).toBe("=US-East");
     expect(formatFilterLiteralForValue({ k: 1 })).toBe('{"k":1}');
+  });
+
+  it("formats TSV selection with column headers", () => {
+    const tsv = formatSelectionAsTsv(
+      ["id", "address.city", "meta"],
+      [
+        [1, "Boston", { active: true }],
+        [2, null, undefined],
+      ]
+    );
+    expect(tsv).toBe(
+      'id\taddress.city\tmeta\n1\tBoston\t{"active":true}\n2\t\t'
+    );
   });
 });

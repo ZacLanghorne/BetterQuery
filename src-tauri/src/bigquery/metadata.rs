@@ -3,16 +3,50 @@ use crate::bigquery::types::{
     BqTableFieldSchema, BqTableRow, BqTableSchema, ColumnSchema, QueryExecutionResult,
 };
 use crate::bigquery::value_decoder::decode_rows;
-use crate::bigquery::BigQueryClient;
+use crate::bigquery::{jobs, BigQueryClient};
 use crate::db::metadata_repo::{CachedColumnInfo, DatasetUpsert, ResourceUpsert};
 use crate::db::workspace_repo::ConnectionProfile;
 use crate::error::AppError;
 use crate::results::ResultStore;
+use regex::Regex;
 use reqwest::StatusCode;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 use urlencoding::encode;
+
+const MAX_PROJECT_LIST_PAGES: usize = 50;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BqProjectsPageResponse {
+    #[serde(default)]
+    projects: Vec<BqProjectListItem>,
+    next_page_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BqProjectListItem {
+    id: Option<String>,
+    numeric_id: Option<String>,
+    friendly_name: Option<String>,
+    project_reference: Option<BqProjectRef>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BqProjectRef {
+    project_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredProjectUpsert {
+    pub project_id: String,
+    pub friendly_name: Option<String>,
+    pub numeric_id: Option<String>,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,21 +96,31 @@ struct BqTableRef {
     table_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BqTimePartitioning {
     #[serde(rename = "type")]
     part_type: Option<String>,
     field: Option<String>,
+    expiration_ms: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BqRangeSpec {
+    start: Option<String>,
+    end: Option<String>,
+    interval: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BqRangePartitioning {
     field: Option<String>,
+    range: Option<BqRangeSpec>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BqClustering {
     #[serde(default)]
@@ -105,44 +149,212 @@ struct BqRoutineRef {
     routine_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BqFullTableRef {
+    project_id: Option<String>,
+    dataset_id: Option<String>,
+    table_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BqViewDefinition {
+    #[serde(default)]
+    query: String,
+    use_legacy_sql: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BqMaterializedViewDefinition {
+    #[serde(default)]
+    query: String,
+    enable_refresh: Option<bool>,
+    refresh_interval_ms: Option<String>,
+    last_refresh_time: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BqExternalDataConfig {
+    source_format: Option<String>,
+    #[serde(default)]
+    source_uris: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BqSnapshotDefinition {
+    base_table_reference: Option<BqFullTableRef>,
+    snapshot_time: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BqPrimaryKey {
+    #[serde(default)]
+    columns: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BqForeignKeyColumnRef {
+    referencing_column: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BqForeignKey {
+    #[serde(default)]
+    column_references: Vec<BqForeignKeyColumnRef>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BqTableConstraints {
+    primary_key: Option<BqPrimaryKey>,
+    #[serde(default)]
+    foreign_keys: Vec<BqForeignKey>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BqTableGetResponse {
     #[serde(rename = "type")]
     table_type: Option<String>,
+    friendly_name: Option<String>,
     description: Option<String>,
+    location: Option<String>,
     num_rows: Option<String>,
     num_bytes: Option<String>,
+    num_active_logical_bytes: Option<String>,
+    num_long_term_logical_bytes: Option<String>,
+    num_active_physical_bytes: Option<String>,
+    num_long_term_physical_bytes: Option<String>,
+    creation_time: Option<String>,
+    last_modified_time: Option<String>,
+    expiration_time: Option<String>,
+    #[serde(default)]
+    labels: HashMap<String, String>,
     schema: Option<BqTableSchema>,
     time_partitioning: Option<BqTimePartitioning>,
     range_partitioning: Option<BqRangePartitioning>,
+    require_partition_filter: Option<bool>,
     clustering: Option<BqClustering>,
+    view: Option<BqViewDefinition>,
+    materialized_view: Option<BqMaterializedViewDefinition>,
+    external_data_configuration: Option<BqExternalDataConfig>,
+    snapshot_definition: Option<BqSnapshotDefinition>,
+    table_constraints: Option<BqTableConstraints>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BqRoutineGetResponse {
     routine_type: Option<String>,
     language: Option<String>,
     description: Option<String>,
+    creation_time: Option<String>,
+    last_modified_time: Option<String>,
+    determinism_level: Option<String>,
     #[serde(default)]
     arguments: Vec<BqRoutineArgument>,
     return_type: Option<BqStandardSqlDataType>,
     definition_body: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BqRoutineArgument {
     name: Option<String>,
     argument_kind: Option<String>,
+    mode: Option<String>,
     data_type: Option<BqStandardSqlDataType>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BqStandardSqlDataType {
     type_kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageBreakdown {
+    pub active_logical_bytes: Option<i64>,
+    pub long_term_logical_bytes: Option<i64>,
+    pub active_physical_bytes: Option<i64>,
+    pub long_term_physical_bytes: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnderlyingTableRef {
+    pub project_id: String,
+    pub dataset_id: String,
+    pub resource_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectedColumn {
+    pub column_path: String,
+    pub name: String,
+    pub depth: usize,
+    pub data_type: String,
+    pub formatted_type: String,
+    pub mode: String,
+    pub description: Option<String>,
+    pub default_value_expression: Option<String>,
+    pub collation: Option<String>,
+    pub is_partition_column: bool,
+    pub partition_kind: Option<String>,
+    pub cluster_order: Option<usize>,
+    pub is_restricted: bool,
+    pub policy_tags: Vec<String>,
+    pub is_primary_key: bool,
+    pub is_foreign_key: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectInspectorDetail {
+    pub project_id: String,
+    pub dataset_id: String,
+    pub resource_name: String,
+    pub resource_type: String,
+    pub routine_type: Option<String>,
+    pub friendly_name: Option<String>,
+    pub description: Option<String>,
+    pub location: Option<String>,
+    pub creation_time_ms: Option<i64>,
+    pub last_modified_time_ms: Option<i64>,
+    pub expiration_time_ms: Option<i64>,
+    pub num_rows: Option<i64>,
+    pub num_bytes: Option<i64>,
+    pub storage: StorageBreakdown,
+    pub partitioning_info: Option<String>,
+    pub partition_field: Option<String>,
+    pub require_partition_filter: bool,
+    pub clustering_fields: Vec<String>,
+    pub labels: Vec<(String, String)>,
+    pub columns: Vec<InspectedColumn>,
+    pub ddl: String,
+    pub view_query: Option<String>,
+    pub view_use_legacy_sql: Option<bool>,
+    pub materialized_view_enable_refresh: Option<bool>,
+    pub materialized_view_refresh_interval_ms: Option<i64>,
+    pub materialized_view_last_refresh_time_ms: Option<i64>,
+    pub external_source_format: Option<String>,
+    pub external_source_uris: Vec<String>,
+    pub snapshot_base_table: Option<UnderlyingTableRef>,
+    pub snapshot_time: Option<String>,
+    pub routine_language: Option<String>,
+    pub routine_return_type: Option<String>,
+    pub routine_determinism: Option<String>,
+    pub underlying_tables: Vec<UnderlyingTableRef>,
+    pub underlying_tables_source: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -162,6 +374,68 @@ pub struct FetchedSchemaMetadata {
     pub partitioning_info: Option<String>,
     pub clustering_fields: Vec<String>,
     pub columns: Vec<CachedColumnInfo>,
+}
+
+pub async fn list_accessible_projects(
+    client: &BigQueryClient,
+    profile: &ConnectionProfile,
+) -> Result<Vec<DiscoveredProjectUpsert>, AppError> {
+    let mut page_token: Option<String> = None;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+
+    for _ in 0..MAX_PROJECT_LIST_PAGES {
+        let mut params = vec![("maxResults", "1000")];
+        if let Some(ref tok) = page_token {
+            params.push(("pageToken", tok.as_str()));
+        }
+
+        let (status, body) = client.get_json(profile, "/projects", &params).await?;
+        if !status.is_success() {
+            let (msg, _) = parse_rest_error_diagnostics(&body);
+            return Err(AppError::BigQuery {
+                status: status.as_u16(),
+                message: msg,
+                details: None,
+            });
+        }
+
+        let parsed: BqProjectsPageResponse = serde_json::from_str(&body)?;
+        for item in parsed.projects {
+            let pid = item
+                .project_reference
+                .and_then(|r| r.project_id)
+                .or(item.id)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let Some(project_id) = pid else {
+                continue;
+            };
+            if seen.insert(project_id.clone()) {
+                let friendly_name = item
+                    .friendly_name
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let numeric_id = item
+                    .numeric_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                out.push(DiscoveredProjectUpsert {
+                    project_id,
+                    friendly_name,
+                    numeric_id,
+                });
+            }
+        }
+
+        match parsed.next_page_token {
+            Some(tok) if !tok.is_empty() => page_token = Some(tok),
+            _ => break,
+        }
+    }
+
+    out.sort_by(|a, b| a.project_id.cmp(&b.project_id));
+    Ok(out)
 }
 
 pub async fn list_datasets(
@@ -372,6 +646,974 @@ async fn list_routines(
     }
 
     Ok(out)
+}
+
+pub async fn inspect_object_detail(
+    client: &BigQueryClient,
+    profile: &ConnectionProfile,
+    project_id: &str,
+    dataset_id: &str,
+    resource_name: &str,
+    resource_type_hint: Option<&str>,
+) -> Result<(ObjectInspectorDetail, FetchedSchemaMetadata), AppError> {
+    let try_routine_first = resource_type_hint
+        .is_some_and(|t| t.eq_ignore_ascii_case("ROUTINE"));
+
+    if try_routine_first {
+        match fetch_routine_get(client, profile, project_id, dataset_id, resource_name).await {
+            Ok(routine) => return Ok(build_routine_inspector_detail(project_id, dataset_id, resource_name, routine)),
+            Err(AppError::BigQuery { status: 404, .. }) => {}
+            Err(e) => return Err(e),
+        }
+        let tbl = fetch_table_get(client, profile, project_id, dataset_id, resource_name).await?;
+        return build_table_inspector_detail(client, profile, project_id, dataset_id, resource_name, tbl).await;
+    }
+
+    match fetch_table_get(client, profile, project_id, dataset_id, resource_name).await {
+        Ok(tbl) => {
+            build_table_inspector_detail(client, profile, project_id, dataset_id, resource_name, tbl).await
+        }
+        Err(AppError::BigQuery { status: 404, .. }) => {
+            let routine =
+                fetch_routine_get(client, profile, project_id, dataset_id, resource_name).await?;
+            Ok(build_routine_inspector_detail(
+                project_id,
+                dataset_id,
+                resource_name,
+                routine,
+            ))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn fetch_table_get(
+    client: &BigQueryClient,
+    profile: &ConnectionProfile,
+    project_id: &str,
+    dataset_id: &str,
+    table_id: &str,
+) -> Result<BqTableGetResponse, AppError> {
+    let path = format!(
+        "/projects/{}/datasets/{}/tables/{}",
+        encode(project_id),
+        encode(dataset_id),
+        encode(table_id)
+    );
+    let (status, body) = client.get_json(profile, &path, &[]).await?;
+    if !status.is_success() {
+        let (msg, _) = parse_rest_error_diagnostics(&body);
+        return Err(AppError::BigQuery {
+            status: status.as_u16(),
+            message: msg,
+            details: None,
+        });
+    }
+    Ok(serde_json::from_str(&body)?)
+}
+
+async fn fetch_routine_get(
+    client: &BigQueryClient,
+    profile: &ConnectionProfile,
+    project_id: &str,
+    dataset_id: &str,
+    routine_id: &str,
+) -> Result<BqRoutineGetResponse, AppError> {
+    let path = format!(
+        "/projects/{}/datasets/{}/routines/{}",
+        encode(project_id),
+        encode(dataset_id),
+        encode(routine_id)
+    );
+    let (status, body) = client.get_json(profile, &path, &[]).await?;
+    if !status.is_success() {
+        let (msg, _) = parse_rest_error_diagnostics(&body);
+        return Err(AppError::BigQuery {
+            status: status.as_u16(),
+            message: msg,
+            details: None,
+        });
+    }
+    Ok(serde_json::from_str(&body)?)
+}
+
+fn parse_i64_opt(s: &Option<String>) -> Option<i64> {
+    s.as_deref().and_then(|v| v.parse::<i64>().ok())
+}
+
+fn format_field_type(field: &BqTableFieldSchema) -> String {
+    let upper = field.field_type.to_ascii_uppercase();
+    let base = match upper.as_str() {
+        "STRING" | "BYTES" => match field.max_length.as_deref() {
+            Some(len) if !len.is_empty() => format!("{upper}({len})"),
+            _ => upper,
+        },
+        "NUMERIC" | "BIGNUMERIC" => match (field.precision.as_deref(), field.scale.as_deref()) {
+            (Some(p), Some(s)) if !p.is_empty() && !s.is_empty() => format!("{upper}({p}, {s})"),
+            (Some(p), _) if !p.is_empty() => format!("{upper}({p})"),
+            _ => upper,
+        },
+        "RECORD" | "STRUCT" => "STRUCT".to_string(),
+        _ => upper,
+    };
+    if field.mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("REPEATED")) {
+        format!("ARRAY<{base}>")
+    } else {
+        base
+    }
+}
+
+fn build_inspected_columns_from_table(
+    tbl: &BqTableGetResponse,
+) -> (Vec<InspectedColumn>, Option<String>) {
+    let partition_field = tbl
+        .time_partitioning
+        .as_ref()
+        .and_then(|tp| tp.field.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            tbl.range_partitioning
+                .as_ref()
+                .and_then(|rp| rp.field.clone())
+                .filter(|s| !s.is_empty())
+        });
+
+    let partition_kind = if let Some(ref tp) = tbl.time_partitioning {
+        Some(tp.part_type.clone().unwrap_or_else(|| "DAY".to_string()))
+    } else if tbl.range_partitioning.is_some() {
+        Some("RANGE".to_string())
+    } else {
+        None
+    };
+
+    let mut cluster_map: HashMap<String, usize> = HashMap::new();
+    if let Some(ref clustering) = tbl.clustering {
+        for (idx, field) in clustering.fields.iter().enumerate() {
+            cluster_map.insert(field.to_ascii_lowercase(), idx + 1);
+        }
+    }
+
+    let mut pk_set: HashSet<String> = HashSet::new();
+    let mut fk_set: HashSet<String> = HashSet::new();
+    if let Some(ref constraints) = tbl.table_constraints {
+        if let Some(ref pk) = constraints.primary_key {
+            for col in &pk.columns {
+                pk_set.insert(col.to_ascii_lowercase());
+            }
+        }
+        for fk in &constraints.foreign_keys {
+            for col_ref in &fk.column_references {
+                if let Some(ref name) = col_ref.referencing_column {
+                    fk_set.insert(name.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
+    let fields = tbl.schema.as_ref().map(|s| s.fields.as_slice()).unwrap_or(&[]);
+    let mut out = Vec::new();
+    collect_inspected_recursive(
+        fields,
+        "",
+        0,
+        partition_field.as_deref(),
+        partition_kind.as_deref(),
+        &cluster_map,
+        &pk_set,
+        &fk_set,
+        &mut out,
+    );
+
+    (out, partition_field)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_inspected_recursive(
+    fields: &[BqTableFieldSchema],
+    prefix: &str,
+    depth: usize,
+    partition_field: Option<&str>,
+    partition_kind: Option<&str>,
+    cluster_map: &HashMap<String, usize>,
+    pk_set: &HashSet<String>,
+    fk_set: &HashSet<String>,
+    out: &mut Vec<InspectedColumn>,
+) {
+    for field in fields {
+        let path = if prefix.is_empty() {
+            field.name.clone()
+        } else {
+            format!("{prefix}.{}", field.name)
+        };
+        let lower_path = path.to_ascii_lowercase();
+        let is_partition = partition_field
+            .is_some_and(|pf| pf.eq_ignore_ascii_case(&path));
+        let cluster_order = cluster_map.get(&lower_path).copied();
+        let policy_tags = field
+            .policy_tags
+            .as_ref()
+            .map(|pt| pt.names.clone())
+            .unwrap_or_default();
+        let is_restricted = !policy_tags.is_empty();
+        let mode = field
+            .mode
+            .clone()
+            .unwrap_or_else(|| "NULLABLE".to_string());
+
+        out.push(InspectedColumn {
+            column_path: path.clone(),
+            name: field.name.clone(),
+            depth,
+            data_type: field.field_type.clone(),
+            formatted_type: format_field_type(field),
+            mode,
+            description: field.description.clone(),
+            default_value_expression: field.default_value_expression.clone(),
+            collation: field.collation.clone(),
+            is_partition_column: is_partition,
+            partition_kind: if is_partition {
+                partition_kind.map(str::to_string)
+            } else {
+                None
+            },
+            cluster_order,
+            is_restricted,
+            policy_tags,
+            is_primary_key: pk_set.contains(&lower_path),
+            is_foreign_key: fk_set.contains(&lower_path),
+        });
+
+        if !field.fields.is_empty() {
+            collect_inspected_recursive(
+                &field.fields,
+                &path,
+                depth + 1,
+                partition_field,
+                partition_kind,
+                cluster_map,
+                pk_set,
+                fk_set,
+                out,
+            );
+        }
+    }
+}
+
+fn escape_sql_string(raw: &str) -> String {
+    let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+fn format_column_type_for_ddl(field: &BqTableFieldSchema) -> String {
+    let upper = field.field_type.to_ascii_uppercase();
+    let inner = if upper == "RECORD" || upper == "STRUCT" {
+        if field.fields.is_empty() {
+            "STRUCT<>".to_string()
+        } else {
+            let children: Vec<String> = field
+                .fields
+                .iter()
+                .map(|c| format!("`{}` {}", c.name, format_column_type_for_ddl(c)))
+                .collect();
+            format!("STRUCT<{}>", children.join(", "))
+        }
+    } else {
+        match upper.as_str() {
+            "STRING" | "BYTES" => match field.max_length.as_deref() {
+                Some(len) if !len.is_empty() => format!("{upper}({len})"),
+                _ => upper,
+            },
+            "NUMERIC" | "BIGNUMERIC" => {
+                match (field.precision.as_deref(), field.scale.as_deref()) {
+                    (Some(p), Some(s)) if !p.is_empty() && !s.is_empty() => {
+                        format!("{upper}({p}, {s})")
+                    }
+                    (Some(p), _) if !p.is_empty() => format!("{upper}({p})"),
+                    _ => upper,
+                }
+            }
+            _ => upper,
+        }
+    };
+
+    if field
+        .mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("REPEATED"))
+    {
+        format!("ARRAY<{inner}>")
+    } else {
+        inner
+    }
+}
+
+fn build_partition_by_clause(tbl: &BqTableGetResponse) -> Option<String> {
+    if let Some(ref tp) = tbl.time_partitioning {
+        let grain = tp.part_type.as_deref().unwrap_or("DAY").to_ascii_uppercase();
+        if let Some(ref field) = tp.field {
+            if !field.is_empty() {
+                if grain == "DAY" {
+                    return Some(format!("PARTITION BY DATE(`{field}`)"));
+                }
+                return Some(format!("PARTITION BY TIMESTAMP_TRUNC(`{field}`, {grain})"));
+            }
+        }
+        return Some(format!(
+            "PARTITION BY _PARTITION{grain}"
+        ));
+    }
+    if let Some(ref rp) = tbl.range_partitioning {
+        if let Some(ref field) = rp.field {
+            if let Some(ref r) = rp.range {
+                let start = r.start.as_deref().unwrap_or("0");
+                let end = r.end.as_deref().unwrap_or("0");
+                let interval = r.interval.as_deref().unwrap_or("1");
+                return Some(format!(
+                    "PARTITION BY RANGE_BUCKET(`{field}`, GENERATE_ARRAY({start}, {end}, {interval}))"
+                ));
+            }
+            return Some(format!("PARTITION BY `{field}`"));
+        }
+    }
+    None
+}
+
+fn build_table_options_list(tbl: &BqTableGetResponse) -> Vec<String> {
+    let mut opts = Vec::new();
+    if let Some(ref name) = tbl.friendly_name {
+        if !name.is_empty() {
+            opts.push(format!("friendly_name={}", escape_sql_string(name)));
+        }
+    }
+    if let Some(ref desc) = tbl.description {
+        if !desc.is_empty() {
+            opts.push(format!("description={}", escape_sql_string(desc)));
+        }
+    }
+    if tbl.require_partition_filter == Some(true) {
+        opts.push("require_partition_filter=true".to_string());
+    }
+    if let Some(exp_ms) = tbl
+        .time_partitioning
+        .as_ref()
+        .and_then(|tp| tp.expiration_ms.as_deref())
+        .and_then(|s| s.parse::<f64>().ok())
+    {
+        let days = exp_ms / 86_400_000.0;
+        opts.push(format!("partition_expiration_days={days:.2}"));
+    }
+    if !tbl.labels.is_empty() {
+        let mut pairs: Vec<(&String, &String)> = tbl.labels.iter().collect();
+        pairs.sort_by(|a, b| a.0.cmp(b.0));
+        let formatted: Vec<String> = pairs
+            .into_iter()
+            .map(|(k, v)| format!("({}, {})", escape_sql_string(k), escape_sql_string(v)))
+            .collect();
+        opts.push(format!("labels=[{}]", formatted.join(", ")));
+    }
+    if let Some(ref ext) = tbl.external_data_configuration {
+        if let Some(ref fmt) = ext.source_format {
+            opts.push(format!("format={}", escape_sql_string(fmt)));
+        }
+        if !ext.source_uris.is_empty() {
+            let uris: Vec<String> = ext.source_uris.iter().map(|u| escape_sql_string(u)).collect();
+            opts.push(format!("uris=[{}]", uris.join(", ")));
+        }
+    }
+    if let Some(ref mv) = tbl.materialized_view {
+        if let Some(enable) = mv.enable_refresh {
+            opts.push(format!("enable_refresh={enable}"));
+        }
+        if let Some(ms) = mv
+            .refresh_interval_ms
+            .as_deref()
+            .and_then(|s| s.parse::<f64>().ok())
+        {
+            let mins = ms / 60_000.0;
+            opts.push(format!("refresh_interval_minutes={mins:.1}"));
+        }
+    }
+    opts
+}
+
+fn build_table_ddl(
+    project_id: &str,
+    dataset_id: &str,
+    table_id: &str,
+    tbl: &BqTableGetResponse,
+) -> String {
+    let fqn = format!("`{project_id}.{dataset_id}.{table_id}`");
+    let rtype = normalize_resource_type(tbl.table_type.as_deref());
+    let opts = build_table_options_list(tbl);
+
+    if rtype == "VIEW" {
+        let mut lines = vec![format!("CREATE OR REPLACE VIEW {fqn}")];
+        if !opts.is_empty() {
+            lines.push(format!("OPTIONS(\n  {}\n)", opts.join(",\n  ")));
+        }
+        let sql = tbl
+            .view
+            .as_ref()
+            .map(|v| v.query.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("SELECT 1");
+        lines.push(format!("AS\n{sql};"));
+        return lines.join("\n");
+    }
+
+    if rtype == "MATERIALIZED_VIEW" {
+        let mut lines = vec![format!("CREATE OR REPLACE MATERIALIZED VIEW {fqn}")];
+        if let Some(part) = build_partition_by_clause(tbl) {
+            lines.push(part);
+        }
+        if let Some(ref cl) = tbl.clustering {
+            if !cl.fields.is_empty() {
+                let cols: Vec<String> = cl.fields.iter().map(|f| format!("`{f}`")).collect();
+                lines.push(format!("CLUSTER BY {}", cols.join(", ")));
+            }
+        }
+        if !opts.is_empty() {
+            lines.push(format!("OPTIONS(\n  {}\n)", opts.join(",\n  ")));
+        }
+        let sql = tbl
+            .materialized_view
+            .as_ref()
+            .map(|v| v.query.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("SELECT 1");
+        lines.push(format!("AS\n{sql};"));
+        return lines.join("\n");
+    }
+
+    if rtype == "SNAPSHOT" {
+        let mut lines = vec![format!("CREATE OR REPLACE SNAPSHOT TABLE {fqn}")];
+        if let Some(base) = tbl
+            .snapshot_definition
+            .as_ref()
+            .and_then(|s| s.base_table_reference.as_ref())
+        {
+            let bp = base.project_id.as_deref().unwrap_or(project_id);
+            let bd = base.dataset_id.as_deref().unwrap_or(dataset_id);
+            let bt = base.table_id.as_deref().unwrap_or("");
+            lines.push(format!("CLONE `{bp}.{bd}.{bt}`"));
+        }
+        if !opts.is_empty() {
+            lines.push(format!("OPTIONS(\n  {}\n)", opts.join(",\n  ")));
+        }
+        return format!("{};", lines.join("\n"));
+    }
+
+    let create_kw = if rtype == "EXTERNAL" {
+        "CREATE OR REPLACE EXTERNAL TABLE"
+    } else {
+        "CREATE OR REPLACE TABLE"
+    };
+    let fields = tbl.schema.as_ref().map(|s| s.fields.as_slice()).unwrap_or(&[]);
+    let mut lines = Vec::new();
+    if fields.is_empty() {
+        lines.push(format!("{create_kw} {fqn}"));
+    } else {
+        let mut col_lines = Vec::new();
+        for f in fields {
+            let mut seg = format!("  `{}` {}", f.name, format_column_type_for_ddl(f));
+            if f.mode
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("REQUIRED"))
+            {
+                seg.push_str(" NOT NULL");
+            }
+            if let Some(ref def) = f.default_value_expression {
+                if !def.is_empty() {
+                    seg.push_str(&format!(" DEFAULT {def}"));
+                }
+            }
+            let mut col_opts = Vec::new();
+            if let Some(ref desc) = f.description {
+                if !desc.is_empty() {
+                    col_opts.push(format!("description={}", escape_sql_string(desc)));
+                }
+            }
+            if !col_opts.is_empty() {
+                seg.push_str(&format!(" OPTIONS({})", col_opts.join(", ")));
+            }
+            col_lines.push(seg);
+        }
+        lines.push(format!("{create_kw} {fqn}\n(\n{}\n)", col_lines.join(",\n")));
+    }
+
+    if let Some(part) = build_partition_by_clause(tbl) {
+        lines.push(part);
+    }
+    if let Some(ref cl) = tbl.clustering {
+        if !cl.fields.is_empty() {
+            let cols: Vec<String> = cl.fields.iter().map(|f| format!("`{f}`")).collect();
+            lines.push(format!("CLUSTER BY {}", cols.join(", ")));
+        }
+    }
+    if !opts.is_empty() {
+        lines.push(format!("OPTIONS(\n  {}\n)", opts.join(",\n  ")));
+    }
+    format!("{};", lines.join("\n"))
+}
+
+fn build_routine_ddl(
+    project_id: &str,
+    dataset_id: &str,
+    routine_id: &str,
+    routine: &BqRoutineGetResponse,
+) -> String {
+    let fqn = format!("`{project_id}.{dataset_id}.{routine_id}`");
+    let kind = if routine
+        .routine_type
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("PROCEDURE"))
+    {
+        "PROCEDURE"
+    } else if routine
+        .routine_type
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("TABLE_VALUED_FUNCTION"))
+    {
+        "TABLE FUNCTION"
+    } else {
+        "FUNCTION"
+    };
+
+    let args: Vec<String> = routine
+        .arguments
+        .iter()
+        .map(|a| {
+            let mode = a
+                .mode
+                .as_deref()
+                .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("IN"))
+                .map(|m| format!("{m} "))
+                .unwrap_or_default();
+            let name = a.name.as_deref().unwrap_or("arg");
+            let dtype = a
+                .data_type
+                .as_ref()
+                .and_then(|d| d.type_kind.as_deref())
+                .unwrap_or("ANY TYPE");
+            format!("{mode}`{name}` {dtype}")
+        })
+        .collect();
+
+    let mut header = format!("CREATE OR REPLACE {kind} {fqn}({})", args.join(", "));
+    if let Some(ret) = routine
+        .return_type
+        .as_ref()
+        .and_then(|r| r.type_kind.as_deref())
+    {
+        header.push_str(&format!("\nRETURNS {ret}"));
+    }
+    if let Some(lang) = routine.language.as_deref() {
+        if !lang.eq_ignore_ascii_case("SQL") {
+            header.push_str(&format!("\nLANGUAGE {}", lang.to_ascii_lowercase()));
+        }
+    }
+    if let Some(ref desc) = routine.description {
+        if !desc.is_empty() {
+            header.push_str(&format!("\nOPTIONS(description={})", escape_sql_string(desc)));
+        }
+    }
+    if let Some(ref body) = routine.definition_body {
+        let trimmed = body.trim();
+        if kind == "FUNCTION" && !trimmed.starts_with('(') {
+            format!("{header}\nAS (\n  {trimmed}\n);")
+        } else {
+            format!("{header}\nAS\n{trimmed};")
+        }
+    } else {
+        format!("{header};")
+    }
+}
+
+pub fn extract_sql_table_references(
+    sql: &str,
+    default_project_id: &str,
+) -> Vec<UnderlyingTableRef> {
+    let comment_re = Regex::new(r"(?m)--.*$|/\*[\s\S]*?\*/").expect("valid comment regex");
+    let cleaned = comment_re.replace_all(sql, " ");
+    let table_re = Regex::new(
+        r"(?i)\b(?:FROM|JOIN|CLONE|INTO|UPDATE|TABLE)\s+(`?)([a-zA-Z0-9_-]+)\.([a-zA-Z0-9_]+)(?:\.([a-zA-Z0-9_*$-]+))?(`?)",
+    )
+    .expect("valid table ref regex");
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for cap in table_re.captures_iter(&cleaned) {
+        let part1 = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+        let part2 = cap.get(3).map(|m| m.as_str()).unwrap_or("");
+        let part3 = cap.get(4).map(|m| m.as_str());
+
+        let reference = match part3 {
+            Some(table) if !part1.is_empty() && !part2.is_empty() && !table.is_empty() => {
+                UnderlyingTableRef {
+                    project_id: part1.to_string(),
+                    dataset_id: part2.to_string(),
+                    resource_name: table.to_string(),
+                }
+            }
+            None if !default_project_id.trim().is_empty()
+                && !part1.is_empty()
+                && !part2.is_empty() =>
+            {
+                UnderlyingTableRef {
+                    project_id: default_project_id.trim().to_string(),
+                    dataset_id: part1.to_string(),
+                    resource_name: part2.to_string(),
+                }
+            }
+            _ => continue,
+        };
+
+        if seen.insert(reference.clone()) {
+            out.push(reference);
+        }
+    }
+    out
+}
+
+async fn build_table_inspector_detail(
+    client: &BigQueryClient,
+    profile: &ConnectionProfile,
+    project_id: &str,
+    dataset_id: &str,
+    table_id: &str,
+    tbl: BqTableGetResponse,
+) -> Result<(ObjectInspectorDetail, FetchedSchemaMetadata), AppError> {
+    let resource_type = normalize_resource_type(tbl.table_type.as_deref());
+    let partitioning_info = format_partitioning_info(
+        tbl.time_partitioning.as_ref(),
+        tbl.range_partitioning.as_ref(),
+    );
+    let clustering_fields = tbl
+        .clustering
+        .as_ref()
+        .map(|c| c.fields.clone())
+        .unwrap_or_default();
+    let num_rows = parse_i64_opt(&tbl.num_rows);
+    let num_bytes = parse_i64_opt(&tbl.num_bytes);
+    let (columns, partition_field) = build_inspected_columns_from_table(&tbl);
+    let ddl = build_table_ddl(project_id, dataset_id, table_id, &tbl);
+
+    let view_query = tbl
+        .view
+        .as_ref()
+        .map(|v| v.query.clone())
+        .or_else(|| tbl.materialized_view.as_ref().map(|mv| mv.query.clone()));
+    let view_use_legacy_sql = tbl.view.as_ref().and_then(|v| v.use_legacy_sql);
+
+    let snapshot_base_table = tbl
+        .snapshot_definition
+        .as_ref()
+        .and_then(|s| s.base_table_reference.as_ref())
+        .and_then(|r| {
+            let p = r.project_id.clone()?;
+            let d = r.dataset_id.clone()?;
+            let t = r.table_id.clone()?;
+            Some(UnderlyingTableRef {
+                project_id: p,
+                dataset_id: d,
+                resource_name: t,
+            })
+        });
+
+    let mut underlying_tables = Vec::new();
+    let mut underlying_tables_source = None;
+
+    if let Some(ref base) = snapshot_base_table {
+        underlying_tables.push(base.clone());
+        underlying_tables_source = Some("snapshot".to_string());
+    } else if let Some(ref q) = view_query {
+        let mut from_dry_run = Vec::new();
+        if !profile.billing_project_id.trim().is_empty() && !view_use_legacy_sql.unwrap_or(false)
+        {
+            if let Ok(dry) =
+                jobs::dry_run(client, profile, q, tbl.location.as_deref(), None, 6.25).await
+            {
+                for fqn in dry.referenced_tables {
+                    let parts: Vec<&str> = fqn.split('.').collect();
+                    if parts.len() == 3 {
+                        let cand = UnderlyingTableRef {
+                            project_id: parts[0].to_string(),
+                            dataset_id: parts[1].to_string(),
+                            resource_name: parts[2].to_string(),
+                        };
+                        if !(cand.project_id == project_id
+                            && cand.dataset_id == dataset_id
+                            && cand.resource_name == table_id)
+                            && !underlying_tables.contains(&cand)
+                        {
+                            from_dry_run.push(cand);
+                        }
+                    }
+                }
+            }
+        }
+        if !from_dry_run.is_empty() {
+            underlying_tables = from_dry_run;
+            underlying_tables_source = Some("dry_run".to_string());
+        } else {
+            let parsed = extract_sql_table_references(q, project_id);
+            if !parsed.is_empty() {
+                underlying_tables = parsed
+                    .into_iter()
+                    .filter(|cand| {
+                        !(cand.project_id == project_id
+                            && cand.dataset_id == dataset_id
+                            && cand.resource_name == table_id)
+                    })
+                    .collect();
+                if !underlying_tables.is_empty() {
+                    underlying_tables_source = Some("sql_parser".to_string());
+                }
+            }
+        }
+    }
+
+    let mut labels: Vec<(String, String)> = tbl
+        .labels
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    labels.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let cached_columns: Vec<CachedColumnInfo> = tbl
+        .schema
+        .as_ref()
+        .map(|s| flatten_schema_fields(&s.fields))
+        .unwrap_or_default();
+
+    let fetched_cache = FetchedSchemaMetadata {
+        resource_type: resource_type.clone(),
+        routine_type: None,
+        description: tbl.description.clone(),
+        num_rows,
+        num_bytes,
+        partitioning_info: partitioning_info.clone(),
+        clustering_fields: clustering_fields.clone(),
+        columns: cached_columns,
+    };
+
+    let detail = ObjectInspectorDetail {
+        project_id: project_id.to_string(),
+        dataset_id: dataset_id.to_string(),
+        resource_name: table_id.to_string(),
+        resource_type,
+        routine_type: None,
+        friendly_name: tbl.friendly_name,
+        description: tbl.description,
+        location: tbl.location,
+        creation_time_ms: parse_i64_opt(&tbl.creation_time),
+        last_modified_time_ms: parse_i64_opt(&tbl.last_modified_time),
+        expiration_time_ms: parse_i64_opt(&tbl.expiration_time),
+        num_rows,
+        num_bytes,
+        storage: StorageBreakdown {
+            active_logical_bytes: parse_i64_opt(&tbl.num_active_logical_bytes),
+            long_term_logical_bytes: parse_i64_opt(&tbl.num_long_term_logical_bytes),
+            active_physical_bytes: parse_i64_opt(&tbl.num_active_physical_bytes),
+            long_term_physical_bytes: parse_i64_opt(&tbl.num_long_term_physical_bytes),
+        },
+        partitioning_info,
+        partition_field,
+        require_partition_filter: tbl.require_partition_filter.unwrap_or(false),
+        clustering_fields,
+        labels,
+        columns,
+        ddl,
+        view_query,
+        view_use_legacy_sql,
+        materialized_view_enable_refresh: tbl
+            .materialized_view
+            .as_ref()
+            .and_then(|mv| mv.enable_refresh),
+        materialized_view_refresh_interval_ms: tbl
+            .materialized_view
+            .as_ref()
+            .and_then(|mv| parse_i64_opt(&mv.refresh_interval_ms)),
+        materialized_view_last_refresh_time_ms: tbl
+            .materialized_view
+            .as_ref()
+            .and_then(|mv| parse_i64_opt(&mv.last_refresh_time)),
+        external_source_format: tbl
+            .external_data_configuration
+            .as_ref()
+            .and_then(|ext| ext.source_format.clone()),
+        external_source_uris: tbl
+            .external_data_configuration
+            .map(|ext| ext.source_uris)
+            .unwrap_or_default(),
+        snapshot_base_table,
+        snapshot_time: tbl
+            .snapshot_definition
+            .and_then(|s| s.snapshot_time),
+        routine_language: None,
+        routine_return_type: None,
+        routine_determinism: None,
+        underlying_tables,
+        underlying_tables_source,
+    };
+
+    Ok((detail, fetched_cache))
+}
+
+fn build_routine_inspector_detail(
+    project_id: &str,
+    dataset_id: &str,
+    routine_id: &str,
+    routine: BqRoutineGetResponse,
+) -> (ObjectInspectorDetail, FetchedSchemaMetadata) {
+    let ddl = build_routine_ddl(project_id, dataset_id, routine_id, &routine);
+    let mut cached_columns = Vec::new();
+    let mut columns = Vec::new();
+
+    for (idx, arg) in routine.arguments.iter().enumerate() {
+        let name = arg
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("arg_{}", idx + 1));
+        let kind = arg
+            .argument_kind
+            .clone()
+            .unwrap_or_else(|| "FIXED_TYPE".to_string());
+        let mode = arg.mode.clone().unwrap_or(kind);
+        let dtype = arg
+            .data_type
+            .as_ref()
+            .and_then(|d| d.type_kind.clone())
+            .unwrap_or_else(|| "ANY".to_string());
+
+        cached_columns.push(CachedColumnInfo {
+            column_path: name.clone(),
+            ordinal_pos: idx as i64,
+            data_type: dtype.clone(),
+            mode: mode.clone(),
+            description: None,
+        });
+        columns.push(InspectedColumn {
+            column_path: name.clone(),
+            name,
+            depth: 0,
+            data_type: dtype.clone(),
+            formatted_type: dtype,
+            mode,
+            description: None,
+            default_value_expression: None,
+            collation: None,
+            is_partition_column: false,
+            partition_kind: None,
+            cluster_order: None,
+            is_restricted: false,
+            policy_tags: vec![],
+            is_primary_key: false,
+            is_foreign_key: false,
+        });
+    }
+
+    let ret_type = routine
+        .return_type
+        .as_ref()
+        .and_then(|r| r.type_kind.clone());
+    if let Some(ref ret) = ret_type {
+        cached_columns.push(CachedColumnInfo {
+            column_path: "RETURNS".to_string(),
+            ordinal_pos: cached_columns.len() as i64,
+            data_type: ret.clone(),
+            mode: "RETURN".to_string(),
+            description: None,
+        });
+        columns.push(InspectedColumn {
+            column_path: "RETURNS".to_string(),
+            name: "RETURNS".to_string(),
+            depth: 0,
+            data_type: ret.clone(),
+            formatted_type: ret.clone(),
+            mode: "RETURN".to_string(),
+            description: None,
+            default_value_expression: None,
+            collation: None,
+            is_partition_column: false,
+            partition_kind: None,
+            cluster_order: None,
+            is_restricted: false,
+            policy_tags: vec![],
+            is_primary_key: false,
+            is_foreign_key: false,
+        });
+    }
+
+    let underlying_tables = routine
+        .definition_body
+        .as_deref()
+        .map(|sql| extract_sql_table_references(sql, project_id))
+        .unwrap_or_default();
+    let underlying_tables_source = if underlying_tables.is_empty() {
+        None
+    } else {
+        Some("sql_parser".to_string())
+    };
+
+    let fetched_cache = FetchedSchemaMetadata {
+        resource_type: "ROUTINE".to_string(),
+        routine_type: routine.routine_type.clone(),
+        description: routine
+            .description
+            .clone()
+            .or_else(|| routine.language.as_ref().map(|l| format!("Routine ({l})"))),
+        num_rows: None,
+        num_bytes: None,
+        partitioning_info: None,
+        clustering_fields: vec![],
+        columns: cached_columns,
+    };
+
+    let detail = ObjectInspectorDetail {
+        project_id: project_id.to_string(),
+        dataset_id: dataset_id.to_string(),
+        resource_name: routine_id.to_string(),
+        resource_type: "ROUTINE".to_string(),
+        routine_type: routine.routine_type,
+        friendly_name: None,
+        description: routine.description,
+        location: None,
+        creation_time_ms: parse_i64_opt(&routine.creation_time),
+        last_modified_time_ms: parse_i64_opt(&routine.last_modified_time),
+        expiration_time_ms: None,
+        num_rows: None,
+        num_bytes: None,
+        storage: StorageBreakdown {
+            active_logical_bytes: None,
+            long_term_logical_bytes: None,
+            active_physical_bytes: None,
+            long_term_physical_bytes: None,
+        },
+        partitioning_info: None,
+        partition_field: None,
+        require_partition_filter: false,
+        clustering_fields: vec![],
+        labels: vec![],
+        columns,
+        ddl,
+        view_query: routine.definition_body,
+        view_use_legacy_sql: None,
+        materialized_view_enable_refresh: None,
+        materialized_view_refresh_interval_ms: None,
+        materialized_view_last_refresh_time_ms: None,
+        external_source_format: None,
+        external_source_uris: vec![],
+        snapshot_base_table: None,
+        snapshot_time: None,
+        routine_language: routine.language,
+        routine_return_type: ret_type,
+        routine_determinism: routine.determinism_level,
+        underlying_tables,
+        underlying_tables_source,
+    };
+
+    (detail, fetched_cache)
 }
 
 pub async fn get_table_schema(
@@ -608,7 +1850,7 @@ fn flatten_recursive(
             ordinal_pos: pos,
             data_type: field.field_type.clone(),
             mode: field.mode.clone().unwrap_or_else(|| "NULLABLE".to_string()),
-            description: None,
+            description: field.description.clone(),
         });
         if !field.fields.is_empty() {
             flatten_recursive(&field.fields, &path, out);
@@ -657,6 +1899,7 @@ mod tests {
                 field_type: "STRING".into(),
                 mode: Some("REQUIRED".into()),
                 fields: vec![],
+                ..Default::default()
             },
             BqTableFieldSchema {
                 name: "user".into(),
@@ -668,14 +1911,17 @@ mod tests {
                         field_type: "STRING".into(),
                         mode: Some("NULLABLE".into()),
                         fields: vec![],
+                        ..Default::default()
                     },
                     BqTableFieldSchema {
                         name: "tags".into(),
                         field_type: "STRING".into(),
                         mode: Some("REPEATED".into()),
                         fields: vec![],
+                        ..Default::default()
                     },
                 ],
+                ..Default::default()
             },
         ];
 
@@ -693,10 +1939,126 @@ mod tests {
         let tp = BqTimePartitioning {
             part_type: Some("DAY".into()),
             field: Some("created_at".into()),
+            expiration_ms: None,
         };
         assert_eq!(
             format_partitioning_info(Some(&tp), None).as_deref(),
             Some("DAY(created_at)")
         );
+    }
+
+    #[test]
+    fn parses_projects_page_response_with_fallback_id_and_pagination() {
+        let json = r#"{
+          "projects": [
+            {
+              "id": "proj-a",
+              "numericId": "111",
+              "friendlyName": "Analytics Prod",
+              "projectReference": { "projectId": "proj-a" }
+            },
+            {
+              "id": "proj-b",
+              "friendlyName": ""
+            }
+          ],
+          "nextPageToken": "tok_next"
+        }"#;
+        let parsed: BqProjectsPageResponse = serde_json::from_str(json).expect("parse projects");
+        assert_eq!(parsed.next_page_token.as_deref(), Some("tok_next"));
+        assert_eq!(parsed.projects.len(), 2);
+        assert_eq!(
+            parsed.projects[0]
+                .project_reference
+                .as_ref()
+                .and_then(|r| r.project_id.as_deref()),
+            Some("proj-a")
+        );
+        assert_eq!(parsed.projects[1].id.as_deref(), Some("proj-b"));
+    }
+
+    #[test]
+    fn inspects_partition_cluster_restricted_pk_and_ddl_for_table_and_view() {
+        let table_json = r#"{
+          "type": "TABLE",
+          "friendlyName": "Orders Fact",
+          "description": "Core orders fact table",
+          "location": "US",
+          "numRows": "5000",
+          "numBytes": "1048576",
+          "requirePartitionFilter": true,
+          "timePartitioning": { "type": "DAY", "field": "order_date" },
+          "clustering": { "fields": ["customer_id", "status"] },
+          "tableConstraints": {
+            "primaryKey": { "columns": ["order_id"] }
+          },
+          "schema": {
+            "fields": [
+              {
+                "name": "order_id",
+                "type": "STRING",
+                "mode": "REQUIRED",
+                "description": "Unique order identifier"
+              },
+              {
+                "name": "order_date",
+                "type": "DATE",
+                "mode": "REQUIRED"
+              },
+              {
+                "name": "customer_id",
+                "type": "STRING",
+                "mode": "NULLABLE",
+                "policyTags": {
+                  "names": ["projects/p/locations/us/taxonomies/1/policyTags/pii_id"]
+                }
+              },
+              {
+                "name": "status",
+                "type": "STRING",
+                "mode": "NULLABLE"
+              }
+            ]
+          }
+        }"#;
+        let tbl: BqTableGetResponse = serde_json::from_str(table_json).expect("parse table");
+        let (cols, part_field) = build_inspected_columns_from_table(&tbl);
+        assert_eq!(part_field.as_deref(), Some("order_date"));
+        assert_eq!(cols.len(), 4);
+        assert!(cols[0].is_primary_key);
+        assert_eq!(cols[0].description.as_deref(), Some("Unique order identifier"));
+        assert!(cols[1].is_partition_column);
+        assert_eq!(cols[1].partition_kind.as_deref(), Some("DAY"));
+        assert_eq!(cols[2].cluster_order, Some(1));
+        assert!(cols[2].is_restricted);
+        assert_eq!(cols[2].policy_tags.len(), 1);
+        assert_eq!(cols[3].cluster_order, Some(2));
+
+        let ddl = build_table_ddl("my-proj", "core", "orders", &tbl);
+        assert!(ddl.contains("CREATE OR REPLACE TABLE `my-proj.core.orders`"));
+        assert!(ddl.contains("PARTITION BY DATE(`order_date`)"));
+        assert!(ddl.contains("CLUSTER BY `customer_id`, `status`"));
+        assert!(ddl.contains("require_partition_filter=true"));
+
+        let view_json = r#"{
+          "type": "VIEW",
+          "description": "Active orders view",
+          "view": {
+            "query": "SELECT * FROM `my-proj.core.orders` o JOIN core.customers c ON o.customer_id = c.id",
+            "useLegacySql": false
+          }
+        }"#;
+        let view_tbl: BqTableGetResponse = serde_json::from_str(view_json).expect("parse view");
+        let view_ddl = build_table_ddl("my-proj", "mart", "active_orders", &view_tbl);
+        assert!(view_ddl.contains("CREATE OR REPLACE VIEW `my-proj.mart.active_orders`"));
+        let refs = extract_sql_table_references(
+            &view_tbl.view.as_ref().unwrap().query,
+            "my-proj",
+        );
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].resource_name, "orders");
+        assert_eq!(refs[1].project_id, "my-proj");
+        assert_eq!(refs[1].dataset_id, "core");
+        assert_eq!(refs[1].resource_name, "customers");
     }
 }

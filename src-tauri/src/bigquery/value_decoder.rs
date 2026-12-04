@@ -278,6 +278,7 @@ mod tests {
                 field_type: "INT64".into(),
                 mode: Some("REQUIRED".into()),
                 fields: vec![],
+                ..Default::default()
             },
             BqTableFieldSchema {
                 name: "meta".into(),
@@ -289,26 +290,31 @@ mod tests {
                         field_type: "STRING".into(),
                         mode: Some("REPEATED".into()),
                         fields: vec![],
+                        ..Default::default()
                     },
                     BqTableFieldSchema {
                         name: "active".into(),
                         field_type: "BOOL".into(),
                         mode: Some("NULLABLE".into()),
                         fields: vec![],
+                        ..Default::default()
                     },
                 ],
+                ..Default::default()
             },
             BqTableFieldSchema {
                 name: "payload".into(),
                 field_type: "JSON".into(),
                 mode: Some("NULLABLE".into()),
                 fields: vec![],
+                ..Default::default()
             },
             BqTableFieldSchema {
                 name: "note".into(),
                 field_type: "STRING".into(),
                 mode: Some("NULLABLE".into()),
                 fields: vec![],
+                ..Default::default()
             },
         ];
 
@@ -344,36 +350,42 @@ mod tests {
                 field_type: "TIMESTAMP".into(),
                 mode: Some("NULLABLE".into()),
                 fields: vec![],
+                ..Default::default()
             },
             BqTableFieldSchema {
                 name: "ts_micro".into(),
                 field_type: "TIMESTAMP".into(),
                 mode: Some("NULLABLE".into()),
                 fields: vec![],
+                ..Default::default()
             },
             BqTableFieldSchema {
                 name: "ts_neg".into(),
                 field_type: "TIMESTAMP".into(),
                 mode: Some("NULLABLE".into()),
                 fields: vec![],
+                ..Default::default()
             },
             BqTableFieldSchema {
                 name: "ts_iso".into(),
                 field_type: "TIMESTAMP".into(),
                 mode: Some("NULLABLE".into()),
                 fields: vec![],
+                ..Default::default()
             },
             BqTableFieldSchema {
                 name: "dt_val".into(),
                 field_type: "DATETIME".into(),
                 mode: Some("NULLABLE".into()),
                 fields: vec![],
+                ..Default::default()
             },
             BqTableFieldSchema {
                 name: "dt_zero_frac".into(),
                 field_type: "DATETIME".into(),
                 mode: Some("NULLABLE".into()),
                 fields: vec![],
+                ..Default::default()
             },
         ];
 

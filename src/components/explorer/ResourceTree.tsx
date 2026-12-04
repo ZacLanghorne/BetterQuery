@@ -45,6 +45,7 @@ import {
   type SelectedResourceTarget,
   useExplorerStore,
 } from "../../store/useExplorerStore";
+import { useAuthStore } from "../../store/useAuthStore";
 import { useToastStore } from "../../store/useToastStore";
 import { useWorkspaceStore } from "../../store/useWorkspaceStore";
 import type {
@@ -191,7 +192,9 @@ export function ResourceTree() {
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
   const { createTab } = useWorkspaceStore();
+  const { profile } = useAuthStore();
   const { showToast } = useToastStore();
+  const billingProjectId = profile?.billingProjectId?.trim() ?? "";
 
   const {
     projects,
@@ -215,6 +218,8 @@ export function ResourceTree() {
     loadResources,
     refreshProject,
     refreshDataset,
+    removeProject,
+    openObjectInspector,
     selectResource,
     toggleFavourite,
     previewResource,
@@ -393,6 +398,13 @@ export function ResourceTree() {
         createTab,
         refreshProject,
         refreshDataset,
+        removeProject: async (pid) => {
+          await removeProject(pid);
+          showToast(`Removed ${pid} from Explorer`, "success");
+        },
+        inspectObject: (objTarget) => {
+          void openObjectInspector(objTarget);
+        },
         toggleFavourite,
         copyText: async (text, label) => {
           await navigator.clipboard.writeText(text);
@@ -766,6 +778,7 @@ export function ResourceTree() {
                           kind: "project",
                           projectId: row.projectId,
                           isFav,
+                          canRemove: row.projectId !== billingProjectId,
                         })
                       }
                       className="group flex cursor-pointer items-center justify-between gap-1 px-2 text-xs hover:bg-zinc-900/70"
@@ -1042,6 +1055,7 @@ export function ResourceTree() {
                         kind: "project",
                         projectId: p.projectId,
                         isFav,
+                        canRemove: p.projectId !== billingProjectId,
                       })
                     }
                     className="group flex cursor-pointer items-center justify-between gap-1 px-2 text-xs hover:bg-zinc-900/70"

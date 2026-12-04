@@ -28,6 +28,14 @@ const SHORTCUT_GROUPS: {
         keys: "Ctrl + Shift + F",
         description: "Format BigQuery Standard SQL",
       },
+      {
+        keys: "Ctrl + Alt + Space",
+        description: "Insert favourite SQL template / snippet at cursor",
+      },
+      {
+        keys: "Ctrl + Click",
+        description: "Inspect table, view, or routine under cursor",
+      },
     ],
   },
   {
@@ -76,6 +84,16 @@ const SHORTCUT_GROUPS: {
       { keys: "Ctrl + A", description: "Select entire result set" },
       { keys: "Ctrl + C", description: "Copy selected cells as TSV" },
       { keys: "Tab", description: "Toggle Record View for selected row(s)" },
+    ],
+  },
+  {
+    title: "GitHub Copilot",
+    items: [
+      { keys: "Ctrl + Shift + I", description: "Toggle Copilot Chat drawer" },
+      { keys: "Tab", description: "Accept inline ghost-text suggestion" },
+      { keys: "Ctrl + Right", description: "Accept next word of inline suggestion" },
+      { keys: "Alt + \\", description: "Trigger inline suggestion manually" },
+      { keys: "Esc", description: "Dismiss suggestion or close diff preview" },
     ],
   },
 ];

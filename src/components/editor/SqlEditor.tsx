@@ -12,13 +12,26 @@ import {
   Sparkles,
   Square,
   Star,
+  TableProperties,
   Wand2,
 } from "lucide-react";
 import * as monaco from "monaco-editor";
 import { useEffect, useRef, useState } from "react";
 import { registerBigQueryCompletionProvider } from "../../lib/bq-autocomplete";
 import { AUTO_CAP_TRIGGERS, findAutoCapitalizeEdit } from "../../lib/bq-auto-capitalize";
-import { mapDiagnosticsToMonacoMarkers } from "../../lib/bq-diagnostics";
+import {
+  collectRestrictedColumnSpansForTab,
+  mapDiagnosticsToMonacoMarkers,
+} from "../../lib/bq-diagnostics";
+import {
+  collectDryRunErrorText,
+  findRestrictedColumnSpansInSql,
+  parseRestrictedColumnErrors,
+} from "../../lib/bq-error-utils";
+import {
+  registerCopilotInlineProvider,
+  registerCopilotModelTab,
+} from "../../lib/copilot-monaco-provider";
 import { formatBigQuerySql } from "../../lib/bq-sql-formatter";
 import {
   BIGQUERY_LANGUAGE_ID,
@@ -40,9 +53,17 @@ import {
 } from "../../lib/monaco-models";
 import { languageIdForFilename } from "../../lib/path-utils";
 import type { EditorPane } from "../../lib/split-tabs";
+import {
+  prepareSnippetForInsertion,
+  rankFavouriteSnippets,
+} from "../../lib/sql-snippets";
+import { findSqlObjectReferenceAtColumn } from "../../lib/sql-object-ref";
+import { prefetchSchemasForSql } from "../../lib/table-schema-prefetch";
 import { openSaveQueryFavouriteModal } from "../explorer/SaveQueryFavouriteModal";
 import { runAndExportQuery } from "../../lib/result-export";
 import { useAuthStore } from "../../store/useAuthStore";
+import { useCopilotStore } from "../../store/useCopilotStore";
+import { useExplorerStore } from "../../store/useExplorerStore";
 import { useFilesStore } from "../../store/useFilesStore";
 import {
   formatterOptionsFromSettings,
@@ -58,16 +79,27 @@ export interface SqlEditorProps {
   isFocusedPane: boolean;
 }
 
+function triggerSchemaPrefetch(sql: string): void {
+  const currentProfile = useAuthStore.getState().profile;
+  if (!currentProfile) return;
+  void prefetchSchemasForSql(sql, currentProfile.billingProjectId);
+}
+
 export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const dryRunTimerRef = useRef<number | null>(null);
+  const schemaPrefetchTimerRef = useRef<number | null>(null);
   const tabIdRef = useRef<string>(tabId);
   const attachedTabIdRef = useRef<string>("");
   const paneRef = useRef<EditorPane>(pane);
   const isFocusedPaneRef = useRef<boolean>(isFocusedPane);
   const isAutoCapitalizingRef = useRef(false);
   const dropDecorationsRef =
+    useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
+  const ctrlHoverDecorationsRef =
+    useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
+  const restrictedDecorationsRef =
     useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
   const [dropHintLabel, setDropHintLabel] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -95,6 +127,7 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
 
     ensureMonacoBigQuerySetup();
     registerBigQueryCompletionProvider();
+    registerCopilotInlineProvider();
 
     const initialSettingsState = useSettingsStore.getState();
     const initialSettings = initialSettingsState.settings;
@@ -117,6 +150,10 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
       padding: { top: 10, bottom: 10 },
       suggestOnTriggerCharacters: initialSettings.editorAutocomplete,
       quickSuggestions: initialSettings.editorAutocomplete,
+      inlineSuggest: {
+        enabled: true,
+        mode: "subwordSmart",
+      },
     });
     editorRef.current = instance;
 
@@ -242,6 +279,49 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
       },
     });
 
+    instance.addAction({
+      id: "betterquery.copilot.trigger-inline",
+      label: "Trigger GitHub Copilot Inline Suggestion",
+      keybindings: [monaco.KeyMod.Alt | monaco.KeyCode.Backslash],
+      run: () => {
+        instance.trigger(
+          "betterquery",
+          "editor.action.inlineSuggest.trigger",
+          {}
+        );
+      },
+    });
+
+    instance.addAction({
+      id: "betterquery.open-template-picker",
+      label: "Insert Favourite SQL Template / Snippet",
+      keybindings: [
+        monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.Space,
+      ],
+      run: () => {
+        const model = instance.getModel();
+        const pos = instance.getPosition();
+        const explorer = useExplorerStore.getState();
+        let initialQuery = "";
+        let replaceWord: string | null = null;
+        if (model && pos) {
+          const word = model.getWordUntilPosition(pos);
+          if (word.word.trim().length > 0 && word.endColumn === pos.column) {
+            const matches = rankFavouriteSnippets(
+              explorer.favourites,
+              explorer.favouriteFolders,
+              word.word
+            );
+            if (matches.length > 0) {
+              initialQuery = word.word;
+              replaceWord = word.word;
+            }
+          }
+        }
+        explorer.openTemplatePicker({ initialQuery, replaceWord });
+      },
+    });
+
     const focusSub = instance.onDidFocusEditorWidget(() => {
       if (!isFocusedPaneRef.current) {
         useWorkspaceStore.getState().focusPane(paneRef.current);
@@ -315,6 +395,16 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
           }
         }, delayMs);
       }
+
+      if (schemaPrefetchTimerRef.current !== null) {
+        window.clearTimeout(schemaPrefetchTimerRef.current);
+      }
+      schemaPrefetchTimerRef.current = window.setTimeout(() => {
+        const currentModel = instance.getModel();
+        if (currentModel && currentModel.getLanguageId() === BIGQUERY_LANGUAGE_ID) {
+          triggerSchemaPrefetch(currentModel.getValue());
+        }
+      }, 450);
     });
 
     const selSub = instance.onDidChangeCursorSelection(syncCursorAndSelection);
@@ -332,9 +422,230 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
           forceMoveMarkers: true,
         },
       ]);
+      const updatedModel = instance.getModel();
+      if (updatedModel && updatedModel.getLanguageId() === BIGQUERY_LANGUAGE_ID) {
+        triggerSchemaPrefetch(updatedModel.getValue());
+      }
       instance.focus();
     };
     window.addEventListener("betterquery:insert-sql", handleInsertEvent);
+
+    const handleInsertSnippetEvent = (e: Event) => {
+      if (!isFocusedPaneRef.current) return;
+      const detail = (
+        e as CustomEvent<{ sql: string; replaceWord?: string | null }>
+      ).detail;
+      if (!detail || !detail.sql) return;
+
+      const model = instance.getModel();
+      if (!model) return;
+      instance.focus();
+
+      const currentSel = instance.getSelection();
+      const pos = instance.getPosition();
+      if (
+        detail.replaceWord &&
+        pos &&
+        (!currentSel || currentSel.isEmpty())
+      ) {
+        const linePrefix = model.getValueInRange({
+          startLineNumber: pos.lineNumber,
+          startColumn: 1,
+          endLineNumber: pos.lineNumber,
+          endColumn: pos.column,
+        });
+        if (
+          linePrefix.toLowerCase().endsWith(detail.replaceWord.toLowerCase())
+        ) {
+          const startCol = pos.column - detail.replaceWord.length;
+          instance.executeEdits("betterquery-snippet-trigger", [
+            {
+              range: new monaco.Range(
+                pos.lineNumber,
+                startCol,
+                pos.lineNumber,
+                pos.column
+              ),
+              text: "",
+              forceMoveMarkers: true,
+            },
+          ]);
+        }
+      }
+
+      const prepared = prepareSnippetForInsertion(detail.sql);
+      const controller = prepared.isSnippet
+        ? (instance.getContribution("snippetController2") as {
+            insert?: (template: string) => void;
+          } | null)
+        : null;
+
+      if (prepared.isSnippet && controller?.insert) {
+        controller.insert(prepared.text);
+      } else {
+        const sel = instance.getSelection();
+        if (sel) {
+          instance.executeEdits("betterquery-snippet", [
+            {
+              range: sel,
+              text: prepared.text,
+              forceMoveMarkers: true,
+            },
+          ]);
+        }
+      }
+
+      if (model.getLanguageId() === BIGQUERY_LANGUAGE_ID) {
+        triggerSchemaPrefetch(model.getValue());
+      }
+      instance.focus();
+    };
+    window.addEventListener(
+      "betterquery:insert-snippet",
+      handleInsertSnippetEvent
+    );
+
+    const handleRevealColumnEvent = (e: Event) => {
+      if (!isFocusedPaneRef.current) return;
+      const detail = (
+        e as CustomEvent<{ columnName?: string; policyTag?: string }>
+      ).detail;
+      const colName = detail?.columnName?.trim();
+      if (!colName) return;
+      const model = instance.getModel();
+      if (!model) return;
+
+      const currentTab = useWorkspaceStore
+        .getState()
+        .tabs.find((t) => t.id === tabIdRef.current);
+      const dryText = currentTab
+        ? collectDryRunErrorText(currentTab.dryRunError, currentTab.dryRun)
+        : null;
+      const parsedIssues = parseRestrictedColumnErrors(
+        [dryText ?? "", currentTab?.runError ?? ""].filter(Boolean)
+      );
+      const matchingIssues = parsedIssues.filter(
+        (i) => i.columnName.toLowerCase() === colName.toLowerCase()
+      );
+      const targetIssues =
+        matchingIssues.length > 0
+          ? matchingIssues
+          : [
+              {
+                policyTag: detail.policyTag ?? "Restricted",
+                fullColumnRef: colName,
+                tableRef: null,
+                columnPath: colName,
+                columnName: colName,
+                topLevelColumn: colName,
+                rawMessage: "",
+              },
+            ];
+
+      const spans = findRestrictedColumnSpansInSql(
+        model.getValue(),
+        targetIssues
+      );
+      if (spans.length === 0) return;
+
+      const curPos = instance.getPosition();
+      let chosen = spans[0];
+      if (curPos) {
+        const afterCursor = spans.find(
+          (s) =>
+            s.startLineNumber > curPos.lineNumber ||
+            (s.startLineNumber === curPos.lineNumber &&
+              s.startColumn > curPos.column)
+        );
+        if (afterCursor) {
+          chosen = afterCursor;
+        }
+      }
+
+      const range = new monaco.Range(
+        chosen.startLineNumber,
+        chosen.startColumn,
+        chosen.endLineNumber,
+        chosen.endColumn
+      );
+      instance.setSelection(range);
+      instance.revealRangeInCenter(range);
+      instance.focus();
+    };
+    window.addEventListener("betterquery:reveal-column", handleRevealColumnEvent);
+
+    const handleRevealPositionEvent = (e: Event) => {
+      if (!isFocusedPaneRef.current) return;
+      const detail = (e as CustomEvent<{ line?: number; column?: number }>)
+        .detail;
+      if (!detail || typeof detail.line !== "number") return;
+      const model = instance.getModel();
+      if (!model) return;
+
+      const line = Math.max(1, Math.min(model.getLineCount(), detail.line));
+      const maxCol = Math.max(1, model.getLineMaxColumn(line));
+      const col = Math.max(1, Math.min(maxCol, detail.column ?? 1));
+      instance.setPosition({ lineNumber: line, column: col });
+      instance.revealPositionInCenter({ lineNumber: line, column: col });
+      instance.focus();
+    };
+    window.addEventListener(
+      "betterquery:reveal-position",
+      handleRevealPositionEvent
+    );
+
+    const handleApplySqlEditEvent = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{
+          tabId?: string;
+          sql?: string;
+          target?: "full" | "selection";
+        }>
+      ).detail;
+      if (!detail || !detail.sql || detail.tabId !== tabIdRef.current) return;
+      const model = getExistingTabModel(detail.tabId);
+      if (!model) return;
+
+      const sel =
+        instance.getModel() === model ? instance.getSelection() : null;
+      const targetRange =
+        detail.target === "selection" && sel && !sel.isEmpty()
+          ? sel
+          : model.getFullModelRange();
+
+      if (instance.getModel() === model) {
+        instance.pushUndoStop();
+        instance.executeEdits("betterquery-copilot-accept", [
+          {
+            range: targetRange,
+            text: detail.sql,
+            forceMoveMarkers: true,
+          },
+        ]);
+        instance.pushUndoStop();
+        instance.focus();
+      } else {
+        model.pushEditOperations(
+          [],
+          [
+            {
+              range: targetRange,
+              text: detail.sql,
+            },
+          ],
+          () => null
+        );
+        setTabSql(detail.tabId, model.getValue());
+      }
+
+      if (model.getLanguageId() === BIGQUERY_LANGUAGE_ID) {
+        triggerSchemaPrefetch(model.getValue());
+      }
+    };
+    window.addEventListener(
+      "betterquery:apply-sql-edit",
+      handleApplySqlEditEvent
+    );
 
     const clearDropHighlight = () => {
       dropDecorationsRef.current?.clear();
@@ -422,11 +733,87 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
       instance.pushUndoStop();
       const endPos = model.getPositionAt(startOffset + payload.insertText.length);
       instance.setPosition(endPos);
+      if (model.getLanguageId() === BIGQUERY_LANGUAGE_ID) {
+        triggerSchemaPrefetch(model.getValue());
+      }
       if (!isFocusedPaneRef.current) {
         useWorkspaceStore.getState().focusPane(paneRef.current);
       }
       instance.focus();
     };
+
+    const resolveCtrlObjectHit = (position: monaco.IPosition | null | undefined) => {
+      const model = instance.getModel();
+      if (!model || !position) return null;
+      const lineText = model.getLineContent(position.lineNumber);
+      const defaultProj = useAuthStore.getState().profile?.billingProjectId;
+      return findSqlObjectReferenceAtColumn(
+        lineText,
+        position.column,
+        defaultProj
+      );
+    };
+
+    const clearCtrlHover = () => {
+      ctrlHoverDecorationsRef.current?.clear();
+    };
+
+    const mouseMoveSub = instance.onMouseMove((e) => {
+      if (!(e.event.ctrlKey || e.event.metaKey) || !e.target.position) {
+        clearCtrlHover();
+        return;
+      }
+      const hit = resolveCtrlObjectHit(e.target.position);
+      if (!hit) {
+        clearCtrlHover();
+        return;
+      }
+      if (!ctrlHoverDecorationsRef.current) {
+        ctrlHoverDecorationsRef.current = instance.createDecorationsCollection([]);
+      }
+      ctrlHoverDecorationsRef.current.set([
+        {
+          range: new monaco.Range(
+            e.target.position.lineNumber,
+            hit.startColumn,
+            e.target.position.lineNumber,
+            hit.endColumn
+          ),
+          options: {
+            inlineClassName: "bq-ctrl-link",
+          },
+        },
+      ]);
+    });
+
+    const mouseLeaveSub = instance.onMouseLeave(clearCtrlHover);
+
+    const mouseDownSub = instance.onMouseDown((e) => {
+      if (
+        !(e.event.ctrlKey || e.event.metaKey) ||
+        !e.event.leftButton ||
+        !e.target.position
+      ) {
+        return;
+      }
+      const hit = resolveCtrlObjectHit(e.target.position);
+      if (!hit) return;
+      e.event.preventDefault();
+      e.event.stopPropagation();
+      clearCtrlHover();
+      void useExplorerStore.getState().openObjectInspector({
+        projectId: hit.projectId,
+        datasetId: hit.datasetId,
+        resourceName: hit.resourceName,
+      });
+    });
+
+    const handleCtrlKeyUp = (e: KeyboardEvent) => {
+      if (e.key === "Control" || e.key === "Meta") {
+        clearCtrlHover();
+      }
+    };
+    window.addEventListener("keyup", handleCtrlKeyUp);
 
     el.addEventListener("dragenter", handleDragOverOrEnter, true);
     el.addEventListener("dragover", handleDragOverOrEnter, true);
@@ -436,6 +823,23 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
 
     return () => {
       window.removeEventListener("betterquery:insert-sql", handleInsertEvent);
+      window.removeEventListener(
+        "betterquery:insert-snippet",
+        handleInsertSnippetEvent
+      );
+      window.removeEventListener(
+        "betterquery:reveal-column",
+        handleRevealColumnEvent
+      );
+      window.removeEventListener(
+        "betterquery:reveal-position",
+        handleRevealPositionEvent
+      );
+      window.removeEventListener(
+        "betterquery:apply-sql-edit",
+        handleApplySqlEditEvent
+      );
+      window.removeEventListener("keyup", handleCtrlKeyUp);
       el.removeEventListener("dragenter", handleDragOverOrEnter, true);
       el.removeEventListener("dragover", handleDragOverOrEnter, true);
       el.removeEventListener("dragleave", handleDragLeave, true);
@@ -443,8 +847,15 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
       window.removeEventListener("dragend", clearDropHighlight);
       dropDecorationsRef.current?.clear();
       dropDecorationsRef.current = null;
+      ctrlHoverDecorationsRef.current?.clear();
+      ctrlHoverDecorationsRef.current = null;
+      restrictedDecorationsRef.current?.clear();
+      restrictedDecorationsRef.current = null;
       if (dryRunTimerRef.current !== null) {
         window.clearTimeout(dryRunTimerRef.current);
+      }
+      if (schemaPrefetchTimerRef.current !== null) {
+        window.clearTimeout(schemaPrefetchTimerRef.current);
       }
       const closingId = attachedTabIdRef.current || tabIdRef.current;
       if (closingId && instance.getModel()) {
@@ -452,6 +863,9 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
       }
       instance.setModel(null);
       focusSub.dispose();
+      mouseMoveSub.dispose();
+      mouseLeaveSub.dispose();
+      mouseDownSub.dispose();
       contentSub.dispose();
       selSub.dispose();
       instance.dispose();
@@ -486,6 +900,7 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
       activeTab.sql,
       langId || BIGQUERY_LANGUAGE_ID
     );
+    registerCopilotModelTab(model, activeTab.id);
 
     if (instance.getModel() !== model) {
       instance.setModel(model);
@@ -497,6 +912,9 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
       const pos = instance.getPosition();
       if (pos) {
         setTabCursorOffset(activeTab.id, model.getOffsetAt(pos));
+      }
+      if (model.getLanguageId() === BIGQUERY_LANGUAGE_ID) {
+        triggerSchemaPrefetch(model.getValue());
       }
       if (isFocusedPaneRef.current) {
         instance.focus();
@@ -549,23 +967,98 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
     monaco.editor.setTheme(monacoThemeForEffectiveTheme(effectiveTheme));
   }, [effectiveTheme]);
 
-  // Apply dry-run inline red squiggles to active tab's model
+  // Apply dry-run inline red squiggles & restricted-column highlights to active tab's model
   useEffect(() => {
-    if (!activeTab) return;
+    const instance = editorRef.current;
+    if (!activeTab) {
+      restrictedDecorationsRef.current?.clear();
+      return;
+    }
     const model = getExistingTabModel(activeTab.id);
-    if (!model) return;
-
-    if (!activeTab.dryRun || activeTab.dryRun.valid) {
-      monaco.editor.setModelMarkers(model, "betterquery-dry-run", []);
+    if (!model) {
+      restrictedDecorationsRef.current?.clear();
       return;
     }
 
-    const markers = mapDiagnosticsToMonacoMarkers(
-      activeTab.dryRun.diagnostics,
-      (line) => model.getLineContent(line),
-      model.getLineCount()
-    );
-    monaco.editor.setModelMarkers(model, "betterquery-dry-run", markers);
+    const runRestricted =
+      activeTab.runError &&
+      parseRestrictedColumnErrors(activeTab.runError).length > 0
+        ? [
+            {
+              line: null,
+              column: null,
+              message: activeTab.runError,
+              reason: "accessDenied",
+            },
+          ]
+        : [];
+
+    const effectiveDiagnostics =
+      activeTab.dryRun && !activeTab.dryRun.valid
+        ? activeTab.dryRun.diagnostics
+        : activeTab.dryRunStatus === "error" && activeTab.dryRunError
+          ? [
+              {
+                line: null,
+                column: null,
+                message: activeTab.dryRunError,
+                reason: "dryRunError",
+              },
+            ]
+          : [];
+
+    const combinedDiagnostics = [...effectiveDiagnostics, ...runRestricted];
+
+    if (combinedDiagnostics.length === 0) {
+      monaco.editor.setModelMarkers(model, "betterquery-dry-run", []);
+    } else {
+      const markers = mapDiagnosticsToMonacoMarkers(
+        combinedDiagnostics,
+        (line) => model.getLineContent(line),
+        model.getLineCount()
+      );
+      monaco.editor.setModelMarkers(model, "betterquery-dry-run", markers);
+    }
+
+    if (instance && instance.getModel() === model) {
+      const restrictedSpans = collectRestrictedColumnSpansForTab(
+        model.getValue(),
+        activeTab.dryRun,
+        activeTab.dryRunError,
+        activeTab.runError
+      );
+      if (restrictedSpans.length === 0) {
+        restrictedDecorationsRef.current?.clear();
+      } else {
+        if (!restrictedDecorationsRef.current) {
+          restrictedDecorationsRef.current = instance.createDecorationsCollection(
+            []
+          );
+        }
+        restrictedDecorationsRef.current.set(
+          restrictedSpans.map((span) => ({
+            range: new monaco.Range(
+              span.startLineNumber,
+              span.startColumn,
+              span.endLineNumber,
+              span.endColumn
+            ),
+            options: {
+              inlineClassName: "bq-restricted-col",
+              overviewRuler: {
+                color: "#f43f5e",
+                position: monaco.editor.OverviewRulerLane.Right,
+              },
+              hoverMessage: {
+                value: span.matchedViaWildcard
+                  ? `**Restricted column via wildcard:** \`${span.issue.columnPath}\`\nPolicy tag: \`${span.issue.policyTag}\``
+                  : `**Restricted column:** \`${span.issue.fullColumnRef}\`\nPolicy tag: \`${span.issue.policyTag}\``,
+              },
+            },
+          }))
+        );
+      }
+    }
   }, [activeTab]);
 
   const handleEditorContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -593,6 +1086,14 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
     }
 
     const hasSelection = Boolean(sel && !sel.isEmpty());
+    const refPos = target?.position ?? sel?.getStartPosition();
+    const refHit = refPos
+      ? findSqlObjectReferenceAtColumn(
+          model.getLineContent(refPos.lineNumber),
+          refPos.column,
+          useAuthStore.getState().profile?.billingProjectId
+        )
+      : null;
     const fullSql = model.getValue();
     const hasSql = fullSql.trim().length > 0;
     const stmtCount = splitBigQueryStatements(fullSql).length;
@@ -603,7 +1104,118 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
         : "Run Query";
     const showToast = useToastStore.getState().showToast;
 
+    const copilotSettings = useSettingsStore.getState().settings;
+    const copilotState = useCopilotStore.getState();
+    const copilotReady =
+      copilotSettings.copilotEnabled &&
+      copilotState.status?.authStatus === "OK";
+    const activeTabError =
+      currentTab.runError ??
+      currentTab.dryRunError ??
+      (currentTab.dryRun && !currentTab.dryRun.valid
+        ? currentTab.dryRun.diagnostics.map((d) => d.message).join("\n")
+        : null);
+
     const items: ContextMenuItem[] = [
+        ...(copilotReady
+          ? [
+              {
+                kind: "action" as const,
+                id: "ed-copilot-menu",
+                label: "Copilot",
+                icon: <Sparkles className="h-3.5 w-3.5 text-sky-400" />,
+                children: [
+                  {
+                    kind: "action" as const,
+                    id: "ed-copilot-explain",
+                    label: hasSelection ? "Explain Selection" : "Explain Query",
+                    onSelect: () => {
+                      void useCopilotStore
+                        .getState()
+                        .askCopilotPreset(
+                          tabId,
+                          hasSelection
+                            ? "Explain what the highlighted SQL selection does in clear steps."
+                            : "Explain what this BigQuery SQL script does in clear steps.",
+                          { selectionOnly: hasSelection }
+                        );
+                    },
+                  },
+                  {
+                    kind: "action" as const,
+                    id: "ed-copilot-optimize",
+                    label: "Optimize for BigQuery Cost",
+                    onSelect: () => {
+                      void useCopilotStore
+                        .getState()
+                        .askCopilotPreset(
+                          tabId,
+                          "Optimize this BigQuery query to reduce bytes scanned and improve performance using partition/cluster filters and column pruning where applicable."
+                        );
+                    },
+                  },
+                  {
+                    kind: "action" as const,
+                    id: "ed-copilot-comments",
+                    label: "Add SQL Comments",
+                    onSelect: () => {
+                      void useCopilotStore
+                        .getState()
+                        .askCopilotPreset(
+                          tabId,
+                          "Add concise, helpful SQL comments explaining each CTE or major clause without changing query semantics.",
+                          { selectionOnly: hasSelection }
+                        );
+                    },
+                  },
+                  ...(activeTabError
+                    ? [
+                        {
+                          kind: "separator" as const,
+                          id: "sep-ed-copilot-fix",
+                        },
+                        {
+                          kind: "action" as const,
+                          id: "ed-copilot-fix-error",
+                          label: "Fix Current Error",
+                          onSelect: () => {
+                            void useCopilotStore
+                              .getState()
+                              .askCopilotPreset(
+                                tabId,
+                                "Diagnose and fix the current BigQuery error in this script.",
+                                {
+                                  overrideError: activeTabError,
+                                  forceIncludeError: true,
+                                }
+                              );
+                          },
+                        },
+                      ]
+                    : []),
+                ],
+              },
+              { kind: "separator" as const, id: "sep-ed-copilot" },
+            ]
+          : []),
+        ...(refHit
+          ? [
+              {
+                kind: "action" as const,
+                id: "ed-inspect-object",
+                label: `Inspect ${refHit.resourceName}`,
+                icon: <TableProperties className="h-3.5 w-3.5 text-sky-400" />,
+                shortcut: "Ctrl+Click",
+                onSelect: () =>
+                  useExplorerStore.getState().openObjectInspector({
+                    projectId: refHit.projectId,
+                    datasetId: refHit.datasetId,
+                    resourceName: refHit.resourceName,
+                  }),
+              },
+              { kind: "separator" as const, id: "sep-ed-inspect" },
+            ]
+          : []),
         {
           kind: "action",
           id: "ed-run",

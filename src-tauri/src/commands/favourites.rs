@@ -1,8 +1,9 @@
 use crate::db::favourites_repo::{
     create_favourite_folder, create_query_favourite, delete_favourite, delete_favourite_folder,
     list_favourite_folders, list_favourites, move_favourite, move_favourite_folder,
-    rename_favourite, rename_favourite_folder, toggle_favourite, CreateQueryFavouriteInput,
-    FavouriteFolder, FavouriteItem, ToggleFavouriteInput,
+    rename_favourite, rename_favourite_folder, toggle_favourite, update_query_favourite,
+    CreateQueryFavouriteInput, FavouriteFolder, FavouriteItem, ToggleFavouriteInput,
+    UpdateQueryFavouriteInput,
 };
 use crate::error::AppError;
 use crate::state::AppState;
@@ -36,6 +37,17 @@ pub async fn favourites_create_query(
     tokio::task::spawn_blocking(move || create_query_favourite(&db, input))
         .await
         .map_err(|e| AppError::Internal(format!("Favourite query create failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn favourites_update_query(
+    state: State<'_, AppState>,
+    input: UpdateQueryFavouriteInput,
+) -> Result<FavouriteItem, AppError> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || update_query_favourite(&db, input))
+        .await
+        .map_err(|e| AppError::Internal(format!("Favourite query update failed: {e}")))?
 }
 
 #[tauri::command]

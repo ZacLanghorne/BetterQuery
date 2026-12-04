@@ -1,22 +1,45 @@
-import { Folder, Star, X } from "lucide-react";
+import { Folder, Star, TerminalSquare, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   buildFavouriteFolderTree,
   flattenFoldersWithDepth,
 } from "../../lib/favourites-tree";
+import { validateSnippetTrigger } from "../../lib/sql-snippets";
 import { normalizeIpcError } from "../../lib/tauri-api";
 import { useExplorerStore } from "../../store/useExplorerStore";
 import { useToastStore } from "../../store/useToastStore";
+import type { FavouriteItem } from "../../types/ipc";
 
 export const SAVE_QUERY_FAV_EVENT = "betterquery:save-query-favourite";
+
+type QueryFavouriteModalDetail =
+  | { mode: "create"; sql: string; suggestedName?: string }
+  | { mode: "new" }
+  | { mode: "edit"; fav: FavouriteItem };
 
 export function openSaveQueryFavouriteModal(
   sql: string,
   suggestedName?: string
 ): void {
   window.dispatchEvent(
-    new CustomEvent(SAVE_QUERY_FAV_EVENT, {
-      detail: { sql, suggestedName },
+    new CustomEvent<QueryFavouriteModalDetail>(SAVE_QUERY_FAV_EVENT, {
+      detail: { mode: "create", sql, suggestedName },
+    })
+  );
+}
+
+export function openNewQueryFavouriteModal(): void {
+  window.dispatchEvent(
+    new CustomEvent<QueryFavouriteModalDetail>(SAVE_QUERY_FAV_EVENT, {
+      detail: { mode: "new" },
+    })
+  );
+}
+
+export function openEditQueryFavouriteModal(fav: FavouriteItem): void {
+  window.dispatchEvent(
+    new CustomEvent<QueryFavouriteModalDetail>(SAVE_QUERY_FAV_EVENT, {
+      detail: { mode: "edit", fav },
     })
   );
 }
@@ -37,8 +60,12 @@ function deriveSuggestedName(sql: string, suggested?: string): string {
 }
 
 export function SaveQueryFavouriteModal() {
-  const { favourites, favouriteFolders, createQueryFavourite } =
-    useExplorerStore();
+  const {
+    favourites,
+    favouriteFolders,
+    createQueryFavourite,
+    updateQueryFavourite,
+  } = useExplorerStore();
   const { showToast } = useToastStore();
 
   const folderOptions = useMemo(() => {
@@ -50,7 +77,9 @@ export function SaveQueryFavouriteModal() {
   }, [favouriteFolders, favourites]);
 
   const [open, setOpen] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [label, setLabel] = useState("");
+  const [trigger, setTrigger] = useState("");
   const [sqlText, setSqlText] = useState("");
   const [folderId, setFolderId] = useState<string>("");
   const [saving, setSaving] = useState(false);
@@ -58,14 +87,38 @@ export function SaveQueryFavouriteModal() {
 
   useEffect(() => {
     const handler = (e: Event) => {
-      const detail = (
-        e as CustomEvent<{ sql: string; suggestedName?: string }>
-      ).detail;
-      if (!detail || !detail.sql.trim()) {
+      const detail = (e as CustomEvent<QueryFavouriteModalDetail>).detail;
+      if (!detail) return;
+
+      if (detail.mode === "edit") {
+        setEditingId(detail.fav.id);
+        setLabel(detail.fav.label?.trim() || "Saved Query");
+        setTrigger(detail.fav.trigger ?? "");
+        setSqlText(detail.fav.sqlText ?? "");
+        setFolderId(detail.fav.folderId ?? "");
+        setSaving(false);
+        setOpen(true);
+        return;
+      }
+
+      if (detail.mode === "new") {
+        setEditingId(null);
+        setLabel("");
+        setTrigger("");
+        setSqlText("");
+        setFolderId("");
+        setSaving(false);
+        setOpen(true);
+        return;
+      }
+
+      if (!detail.sql.trim()) {
         showToast("Enter a SQL query first to save as a favourite", "info");
         return;
       }
+      setEditingId(null);
       setLabel(deriveSuggestedName(detail.sql, detail.suggestedName));
+      setTrigger("");
       setSqlText(detail.sql);
       setFolderId("");
       setSaving(false);
@@ -95,17 +148,33 @@ export function SaveQueryFavouriteModal() {
 
   if (!open) return null;
 
+  const triggerCheck = validateSnippetTrigger(trigger);
+
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!label.trim() || !sqlText.trim() || saving) return;
+    if (!label.trim() || !sqlText.trim() || !triggerCheck.valid || saving) {
+      return;
+    }
     setSaving(true);
     try {
-      await createQueryFavourite({
-        label: label.trim(),
-        sqlText,
-        folderId: folderId || null,
-      });
-      showToast(`Saved "${label.trim()}" to Favourites`, "success");
+      if (editingId) {
+        await updateQueryFavourite({
+          id: editingId,
+          label: label.trim(),
+          sqlText,
+          folderId: folderId || null,
+          trigger: triggerCheck.normalized,
+        });
+        showToast(`Updated "${label.trim()}"`, "success");
+      } else {
+        await createQueryFavourite({
+          label: label.trim(),
+          sqlText,
+          folderId: folderId || null,
+          trigger: triggerCheck.normalized,
+        });
+        showToast(`Saved "${label.trim()}" to Favourites`, "success");
+      }
       setOpen(false);
     } catch (err) {
       showToast(normalizeIpcError(err).message, "error", 4000);
@@ -127,7 +196,11 @@ export function SaveQueryFavouriteModal() {
         <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
           <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
             <Star className="h-4 w-4 fill-amber-400 text-amber-400" />
-            <span>Save Query to Favourites</span>
+            <span>
+              {editingId
+                ? "Edit Favourite Query / Template"
+                : "Save Query / Template to Favourites"}
+            </span>
           </div>
           <button
             type="button"
@@ -139,18 +212,43 @@ export function SaveQueryFavouriteModal() {
         </div>
 
         <div className="space-y-3.5 p-4 text-xs">
-          <div>
-            <label className="mb-1 block text-[11px] font-medium text-zinc-400">
-              Favourite Name
-            </label>
-            <input
-              ref={nameInputRef}
-              type="text"
-              value={label}
-              onChange={(e) => setLabel(e.target.value)}
-              placeholder="e.g. Daily Revenue Summary"
-              className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-sky-500 focus:outline-none"
-            />
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div className="sm:col-span-2">
+              <label className="mb-1 block text-[11px] font-medium text-zinc-400">
+                Name
+              </label>
+              <input
+                ref={nameInputRef}
+                type="text"
+                value={label}
+                onChange={(e) => setLabel(e.target.value)}
+                placeholder="e.g. Create Table As / Daily Revenue"
+                className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-sky-500 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 flex items-center gap-1 text-[11px] font-medium text-zinc-400">
+                <TerminalSquare className="h-3 w-3 text-emerald-400" />
+                <span>Trigger (optional)</span>
+              </label>
+              <input
+                type="text"
+                value={trigger}
+                onChange={(e) => setTrigger(e.target.value)}
+                placeholder="e.g. ct"
+                className={`w-full rounded-md border bg-zinc-900 px-2.5 py-1.5 font-mono-code text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none ${
+                  triggerCheck.valid
+                    ? "border-zinc-800 focus:border-emerald-500"
+                    : "border-rose-500/70 focus:border-rose-500"
+                }`}
+              />
+              {!triggerCheck.valid && triggerCheck.error && (
+                <p className="mt-1 text-[10px] text-rose-400">
+                  {triggerCheck.error}
+                </p>
+              )}
+            </div>
           </div>
 
           <div>
@@ -174,15 +272,27 @@ export function SaveQueryFavouriteModal() {
           </div>
 
           <div>
-            <label className="mb-1 block text-[11px] font-medium text-zinc-400">
-              SQL Query
-            </label>
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <label className="text-[11px] font-medium text-zinc-400">
+                SQL Query / Template
+              </label>
+              <span className="font-mono-code text-[10px] text-zinc-500">
+                Ctrl+Alt+Space to expand
+              </span>
+            </div>
             <textarea
               rows={7}
               value={sqlText}
               onChange={(e) => setSqlText(e.target.value)}
-              className="w-full rounded-md border border-zinc-800 bg-zinc-900 p-2.5 font-mono-code text-[11px] leading-relaxed text-zinc-100 focus:border-sky-500 focus:outline-none"
+              placeholder="CREATE OR REPLACE TABLE `${1:project.dataset.table}` AS&#10;SELECT ${2:*}&#10;FROM `${3:project.dataset.source}`&#10;$0"
+              className="w-full rounded-md border border-zinc-800 bg-zinc-900 p-2.5 font-mono-code text-[11px] leading-relaxed text-zinc-100 placeholder:text-zinc-600 focus:border-sky-500 focus:outline-none"
             />
+            <p className="mt-1 text-[10px] text-zinc-500">
+              Optional tabstops: <code className="text-zinc-400">{"${1:table}"}</code>,{" "}
+              <code className="text-zinc-400">{"${2:col}"}</code>, and{" "}
+              <code className="text-zinc-400">$0</code> or{" "}
+              <code className="text-zinc-400">{"${cursor}"}</code> for final cursor position.
+            </p>
           </div>
         </div>
 
@@ -196,11 +306,19 @@ export function SaveQueryFavouriteModal() {
           </button>
           <button
             type="submit"
-            disabled={!label.trim() || !sqlText.trim() || saving}
+            disabled={
+              !label.trim() || !sqlText.trim() || !triggerCheck.valid || saving
+            }
             className="flex items-center gap-1.5 rounded-md bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-40"
           >
             <Star className="h-3.5 w-3.5 fill-current" />
-            <span>{saving ? "Saving..." : "Save Favourite"}</span>
+            <span>
+              {saving
+                ? "Saving..."
+                : editingId
+                  ? "Save Changes"
+                  : "Save Favourite"}
+            </span>
           </button>
         </div>
       </form>

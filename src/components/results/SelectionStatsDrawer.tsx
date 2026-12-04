@@ -175,9 +175,9 @@ export function SelectionStatsDrawer({
                   By Column ({stats.perColumn.length})
                 </div>
                 <div className="space-y-2">
-                  {stats.perColumn.map((col) => (
+                  {stats.perColumn.map((col, idx) => (
                     <div
-                      key={col.colIdx}
+                      key={`${col.colIdx}_${col.columnName}_${idx}`}
                       className="rounded-lg border border-zinc-800 bg-zinc-900/40 p-2 text-[11px]"
                     >
                       <div className="flex items-center justify-between gap-2">

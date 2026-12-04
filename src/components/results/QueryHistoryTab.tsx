@@ -1,6 +1,8 @@
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Clock,
   Copy,
+  ExternalLink,
   FilePlus2,
   RefreshCw,
   Search,
@@ -8,7 +10,12 @@ import {
   TerminalSquare,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { formatBytes, formatCostUsd, formatDurationMs } from "../../lib/format";
+import {
+  buildBigQueryConsoleJobUrl,
+  formatBytes,
+  formatCostUsd,
+  formatDurationMs,
+} from "../../lib/format";
 import { openSaveQueryFavouriteModal } from "../explorer/SaveQueryFavouriteModal";
 import { tauriApi } from "../../lib/tauri-api";
 import { useToastStore } from "../../store/useToastStore";
@@ -41,6 +48,20 @@ export function QueryHistoryTab() {
   useEffect(() => {
     void loadHistory(search);
   }, [loadHistory, search]);
+
+  const handleOpenBigQueryJob = useCallback(async (item: QueryHistoryEntry) => {
+    if (!item.jobId) return;
+    const url = buildBigQueryConsoleJobUrl(
+      item.billingProjectId,
+      item.location,
+      item.jobId
+    );
+    try {
+      await openUrl(url);
+    } catch {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  }, []);
 
   const openHistoryContextMenu = (
     e: React.MouseEvent,
@@ -86,10 +107,31 @@ export function QueryHistoryTab() {
       },
     ];
 
+    if (item.errorMessage) {
+      const errMsg = item.errorMessage;
+      items.push({
+        kind: "action",
+        id: "hist-copy-error",
+        label: "Copy Error Message",
+        icon: <Copy className="h-3.5 w-3.5 text-rose-400" />,
+        onSelect: async () => {
+          await navigator.clipboard.writeText(errMsg);
+          showToast("Copied error message", "success");
+        },
+      });
+    }
+
     if (item.jobId) {
       const jobId = item.jobId;
       items.push(
         { kind: "separator", id: "sep-hist-job" },
+        {
+          kind: "action",
+          id: "hist-open-bq-job",
+          label: "Open Job in BigQuery Console",
+          icon: <ExternalLink className="h-3.5 w-3.5 text-sky-400" />,
+          onSelect: () => handleOpenBigQueryJob(item),
+        },
         {
           kind: "action",
           id: "hist-copy-job",
@@ -172,6 +214,21 @@ export function QueryHistoryTab() {
                   <span className="text-[11px] text-zinc-500">
                     {new Date(item.startedAt * 1000).toLocaleString()}
                   </span>
+                  {item.jobId && (
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenBigQueryJob(item)}
+                      title={`Open job ${item.jobId} in BigQuery Console`}
+                      className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono-code text-[10px] text-sky-300 transition hover:border-sky-500/40 hover:bg-sky-500/10 hover:text-sky-200"
+                    >
+                      <span>
+                        {item.jobId.length > 24
+                          ? `${item.jobId.slice(0, 24)}…`
+                          : item.jobId}
+                      </span>
+                      <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+                    </button>
+                  )}
                 </div>
 
                 <pre className="line-clamp-2 whitespace-pre-wrap font-mono-code text-[11px] text-zinc-200">
@@ -179,9 +236,26 @@ export function QueryHistoryTab() {
                 </pre>
 
                 {item.errorMessage && (
-                  <p className="truncate text-[11px] text-rose-400">
-                    {item.errorMessage}
-                  </p>
+                  <div className="flex items-center gap-1.5">
+                    <p
+                      title={item.errorMessage}
+                      className="min-w-0 flex-1 truncate text-[11px] text-rose-400"
+                    >
+                      {item.errorMessage}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await navigator.clipboard.writeText(item.errorMessage!);
+                        showToast("Copied error message", "success");
+                      }}
+                      title="Copy full error message"
+                      className="inline-flex shrink-0 items-center gap-1 rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-300 transition hover:bg-rose-500/20"
+                    >
+                      <Copy className="h-2.5 w-2.5" />
+                      <span>Copy error</span>
+                    </button>
+                  </div>
                 )}
               </div>
 

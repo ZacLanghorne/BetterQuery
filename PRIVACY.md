@@ -1,6 +1,6 @@
 # Privacy Policy for Better Query
 
-*Effective date: December 3, 2026*
+*Effective date: December 4, 2026*
 
 Better Query (`BetterQuery.BetterQuery`) is a local-first Windows desktop IDE for Google BigQuery. Your privacy is straightforward: **Better Query does not collect, sell, rent, or transmit your personal data, SQL queries, query results, schemas, or credentials to the developer or any third-party analytics service.**
 
@@ -8,9 +8,10 @@ Better Query (`BetterQuery.BetterQuery`) is a local-first Windows desktop IDE fo
 
 Better Query operates no developer-hosted backend servers and includes **no** telemetry, crash-reporting trackers, usage analytics, or advertising SDKs.
 
-## 2. Direct Connections to Google Cloud / BigQuery
+## 2. Direct Connections to Google Cloud / BigQuery & Optional Copilot
 
-When you authenticate and execute queries, browse datasets, or export schemas, Better Query communicates **directly** from your device with official Google Cloud and Google OAuth2 APIs (`*.googleapis.com`, `accounts.google.com`, `oauth2.googleapis.com`) using credentials you explicitly configure. Those requests are governed by your Google Cloud / Google Account agreements and [Google's Privacy Policy](https://policies.google.com/privacy).
+- **Google Cloud / BigQuery:** When you authenticate and execute queries, browse datasets, or export schemas, Better Query communicates **directly** from your device with official Google Cloud and Google OAuth2 APIs (`*.googleapis.com`, `accounts.google.com`, `oauth2.googleapis.com`) using credentials you explicitly configure. Those requests are governed by your Google Cloud / Google Account agreements and [Google's Privacy Policy](https://policies.google.com/privacy).
+- **Optional GitHub Copilot Integration (Disabled by Default):** If you explicitly enable GitHub Copilot and sign in with your GitHub account inside Better Query, the local `@github/copilot-language-server` connects directly to GitHub's Copilot services under your GitHub account and GitHub Enterprise settings. Better Query shares **only** active SQL script text, optional error diagnostics, and BigQuery **schema metadata** (column names, data types, descriptions, partitioning/clustering, and view definitions)—**query results and table row data are never sent to Copilot**. You can disable metadata sharing, view definitions, or Copilot entirely at any time in **Settings**.
 
 ## 3. Data Stored Locally on Your Device
 

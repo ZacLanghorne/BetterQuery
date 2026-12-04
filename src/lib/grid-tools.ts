@@ -89,3 +89,20 @@ export function formatFilterLiteralForValue(val: unknown): string {
   }
   return `=${String(val)}`;
 }
+
+export function formatSelectionAsTsv(
+  headers: string[],
+  rows: unknown[][]
+): string {
+  const headerLine = headers.join("\t");
+  const dataLines = rows.map((row) =>
+    row
+      .map((v) => {
+        if (v === null || v === undefined) return "";
+        if (typeof v === "object") return JSON.stringify(v);
+        return String(v);
+      })
+      .join("\t")
+  );
+  return [headerLine, ...dataLines].join("\n");
+}

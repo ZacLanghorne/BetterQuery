@@ -8,8 +8,15 @@ import type {
   CachedProjectSummary,
   CachedResourceSummary,
   ColumnFilter,
+  ColumnProjection,
   ConnectionProfile,
   ConnectionTestResult,
+  CopilotChatSendResult,
+  CopilotInlineItem,
+  CopilotModelInfo,
+  CopilotSignInInitiateResult,
+  CopilotStatusPayload,
+  DiscoveredProject,
   DryRunResponse,
   FavouriteFolder,
   FavouriteItem,
@@ -19,6 +26,7 @@ import type {
   FileWriteResult,
   FsEntry,
   OAuthClientConfig,
+  ObjectInspectorDetail,
   PagedResult,
   QueryExecutionResult,
   QueryHistoryEntry,
@@ -108,6 +116,7 @@ export const tauriApi = {
     offset: number;
     limit: number;
     sortCol?: number | null;
+    sortFieldPath?: string[] | null;
     sortDir?: SortDirection | null;
     filters?: ColumnFilter[];
   }) =>
@@ -116,6 +125,10 @@ export const tauriApi = {
       offset: params.offset,
       limit: params.limit,
       sortCol: params.sortCol ?? null,
+      sortFieldPath:
+        params.sortFieldPath && params.sortFieldPath.length > 0
+          ? params.sortFieldPath
+          : null,
       sortDir: params.sortDir ?? null,
       filters: params.filters && params.filters.length > 0 ? params.filters : null,
     }),
@@ -127,8 +140,10 @@ export const tauriApi = {
     minCol: number;
     maxCol: number;
     sortCol?: number | null;
+    sortFieldPath?: string[] | null;
     sortDir?: SortDirection | null;
     filters?: ColumnFilter[];
+    selectedColumns?: ColumnProjection[];
   }) =>
     invoke<SelectionStatsResponse>("results_compute_stats", {
       request: {
@@ -138,8 +153,10 @@ export const tauriApi = {
         minCol: params.minCol,
         maxCol: params.maxCol,
         sortCol: params.sortCol ?? null,
+        sortFieldPath: params.sortFieldPath ?? [],
         sortDir: params.sortDir ?? null,
         filters: params.filters && params.filters.length > 0 ? params.filters : null,
+        selectedColumns: params.selectedColumns ?? null,
       },
     }),
 
@@ -163,6 +180,20 @@ export const tauriApi = {
 
   explorerListProjects: () =>
     invoke<CachedProjectSummary[]>("explorer_list_projects"),
+  explorerListDiscoveredProjects: (filter?: string, limit = 2000) =>
+    invoke<DiscoveredProject[]>("explorer_list_discovered_projects", {
+      filter: filter ?? null,
+      limit,
+    }),
+  explorerDiscoverProjects: () =>
+    invoke<DiscoveredProject[]>("explorer_discover_projects"),
+  explorerAddProjects: (projectIds: string[], syncNow = true) =>
+    invoke<ConnectionProfile>("explorer_add_projects", {
+      projectIds,
+      syncNow,
+    }),
+  explorerRemoveProject: (projectId: string) =>
+    invoke<ConnectionProfile>("explorer_remove_project", { projectId }),
   explorerListDatasets: (params: {
     projectId: string;
     filter?: string;
@@ -203,6 +234,18 @@ export const tauriApi = {
       resourceType: params.resourceType ?? null,
       forceRefresh: params.forceRefresh ?? false,
     }),
+  explorerInspectObject: (params: {
+    projectId: string;
+    datasetId: string;
+    resourceName: string;
+    resourceType?: string | null;
+  }) =>
+    invoke<ObjectInspectorDetail>("explorer_inspect_object", {
+      projectId: params.projectId,
+      datasetId: params.datasetId,
+      resourceName: params.resourceName,
+      resourceType: params.resourceType ?? null,
+    }),
   explorerGetColumnsBatch: (tables: [string, string, string][]) =>
     invoke<Record<string, CachedColumnInfo[]>>("explorer_get_columns_batch", {
       tables,
@@ -236,7 +279,15 @@ export const tauriApi = {
     label: string;
     sqlText: string;
     folderId?: string | null;
+    trigger?: string | null;
   }) => invoke<FavouriteItem>("favourites_create_query", { input }),
+  favouritesUpdateQuery: (input: {
+    id: string;
+    label: string;
+    sqlText: string;
+    folderId?: string | null;
+    trigger?: string | null;
+  }) => invoke<FavouriteItem>("favourites_update_query", { input }),
   favouritesDelete: (id: string) => invoke<void>("favourites_delete", { id }),
   favouritesRename: (id: string, label: string | null) =>
     invoke<FavouriteItem>("favourites_rename", { id, label }),
@@ -273,4 +324,53 @@ export const tauriApi = {
   fsStatFile: (path: string) => invoke<FileStatResult>("fs_stat_file", { path }),
   fsRevealInExplorer: (path: string) =>
     invoke<void>("fs_reveal_in_explorer", { path }),
+
+  // GitHub Copilot LSP Bridge
+  copilotStatus: () => invoke<CopilotStatusPayload>("copilot_status"),
+  copilotInstallEngine: () =>
+    invoke<CopilotStatusPayload>("copilot_install_engine"),
+  copilotSignInInitiate: () =>
+    invoke<CopilotSignInInitiateResult>("copilot_sign_in_initiate"),
+  copilotSignInConfirm: (userCode: string) =>
+    invoke<CopilotStatusPayload>("copilot_sign_in_confirm", { userCode }),
+  copilotSignOut: () => invoke<CopilotStatusPayload>("copilot_sign_out"),
+  copilotStop: () => invoke<void>("copilot_stop"),
+  copilotListModels: () => invoke<CopilotModelInfo[]>("copilot_list_models"),
+  copilotSyncDocument: (input: {
+    uri: string;
+    languageId: string;
+    version: number;
+    text: string;
+    schemaTables: [string, string, string][];
+  }) => invoke<void>("copilot_sync_document", { input }),
+  copilotInlineComplete: (input: {
+    tabId: string;
+    uri: string;
+    version: number;
+    line: number;
+    character: number;
+    triggerKind: number;
+    tabSize: number;
+    insertSpaces: boolean;
+  }) => invoke<CopilotInlineItem[]>("copilot_inline_complete", { input }),
+  copilotNotifyAccepted: (input: {
+    commandId?: string | null;
+    commandArguments?: unknown;
+    uri?: string | null;
+    acceptedLength?: number | null;
+  }) => invoke<void>("copilot_notify_accepted", { input }),
+  copilotBuildSchemaContext: (input: {
+    tables: [string, string, string][];
+    includeViewDefinitions?: boolean | null;
+  }) => invoke<string>("copilot_build_schema_context", { input }),
+  copilotChatSend: (input: {
+    tabId: string;
+    conversationId?: string | null;
+    prompt: string;
+    modelId?: string | null;
+  }) => invoke<CopilotChatSendResult>("copilot_chat_send", { input }),
+  copilotChatCancel: (tabId: string) =>
+    invoke<void>("copilot_chat_cancel", { tabId }),
+  copilotChatDestroy: (conversationId: string) =>
+    invoke<void>("copilot_chat_destroy", { conversationId }),
 };
