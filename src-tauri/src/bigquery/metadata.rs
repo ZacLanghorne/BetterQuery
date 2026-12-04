@@ -1229,43 +1229,127 @@ fn build_routine_ddl(
     }
 }
 
+fn strip_enclosing_backticks(segment: &str) -> &str {
+    let trimmed = segment.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('`') && trimmed.ends_with('`') {
+        trimmed[1..trimmed.len() - 1].trim()
+    } else {
+        trimmed
+    }
+}
+
+fn split_dot_outside_backticks(raw: &str) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut in_backticks = false;
+    let mut start = 0_usize;
+
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '`' => in_backticks = !in_backticks,
+            '.' if !in_backticks => {
+                chunks.push(strip_enclosing_backticks(&raw[start..idx]).to_string());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    chunks.push(strip_enclosing_backticks(&raw[start..]).to_string());
+    chunks
+}
+
+fn expand_colon_or_dotted_chunk(chunk: &str) -> Vec<String> {
+    if let Some(colon_idx) = chunk.find(':') {
+        let prefix = chunk[..colon_idx].trim();
+        let after_colon = chunk[colon_idx + 1..].trim();
+        let after_parts: Vec<&str> = after_colon.split('.').map(str::trim).collect();
+        if after_parts.len() == 3 && !prefix.is_empty() {
+            // e.g. google.com:my-proj.dataset.table -> ["google.com:my-proj", "dataset", "table"]
+            return vec![
+                format!("{prefix}:{}", after_parts[0]),
+                after_parts[1].to_string(),
+                after_parts[2].to_string(),
+            ];
+        }
+        if after_parts.len() == 2 && !prefix.is_empty() {
+            // e.g. my-proj:dataset.table -> ["my-proj", "dataset", "table"]
+            return vec![
+                prefix.to_string(),
+                after_parts[0].to_string(),
+                after_parts[1].to_string(),
+            ];
+        }
+    }
+    chunk.split('.').map(|p| p.trim().to_string()).collect()
+}
+
+fn is_valid_ref_part(part: &str) -> bool {
+    !part.is_empty()
+        && !part
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '`' | ',' | ';'))
+}
+
+fn parse_table_ref_parts(raw: &str) -> Option<(Option<String>, String, String)> {
+    let top_chunks = split_dot_outside_backticks(raw);
+    if top_chunks.len() == 3 {
+        let p = top_chunks[0].trim();
+        let d = top_chunks[1].trim();
+        let t = top_chunks[2].trim();
+        if is_valid_ref_part(p) && is_valid_ref_part(d) && is_valid_ref_part(t) {
+            return Some((Some(p.to_string()), d.to_string(), t.to_string()));
+        }
+        return None;
+    }
+
+    let mut parts = Vec::new();
+    for chunk in top_chunks {
+        parts.extend(expand_colon_or_dotted_chunk(&chunk));
+    }
+
+    if parts.iter().any(|p| !is_valid_ref_part(p)) {
+        return None;
+    }
+
+    match parts.len() {
+        3 => Some((Some(parts[0].clone()), parts[1].clone(), parts[2].clone())),
+        2 => Some((None, parts[0].clone(), parts[1].clone())),
+        _ => None,
+    }
+}
+
 pub fn extract_sql_table_references(
     sql: &str,
     default_project_id: &str,
 ) -> Vec<UnderlyingTableRef> {
-    let comment_re = Regex::new(r"(?m)--.*$|/\*[\s\S]*?\*/").expect("valid comment regex");
+    let comment_re =
+        Regex::new(r"(?m)(?:--.*|#.*)$|/\*[\s\S]*?\*/").expect("valid comment regex");
     let cleaned = comment_re.replace_all(sql, " ");
     let table_re = Regex::new(
-        r"(?i)\b(?:FROM|JOIN|CLONE|INTO|UPDATE|TABLE)\s+(`?)([a-zA-Z0-9_-]+)\.([a-zA-Z0-9_]+)(?:\.([a-zA-Z0-9_*$-]+))?(`?)",
+        r"(?i)\b(?:FROM|JOIN|CLONE|INTO|UPDATE|TABLE)\s+((?:`[^`\r\n]+`|[a-zA-Z0-9_*$-]+)(?:\s*\.\s*(?:`[^`\r\n]+`|[a-zA-Z0-9_*$-]+))*)",
     )
     .expect("valid table ref regex");
 
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for cap in table_re.captures_iter(&cleaned) {
-        let part1 = cap.get(2).map(|m| m.as_str()).unwrap_or("");
-        let part2 = cap.get(3).map(|m| m.as_str()).unwrap_or("");
-        let part3 = cap.get(4).map(|m| m.as_str());
-
-        let reference = match part3 {
-            Some(table) if !part1.is_empty() && !part2.is_empty() && !table.is_empty() => {
-                UnderlyingTableRef {
-                    project_id: part1.to_string(),
-                    dataset_id: part2.to_string(),
-                    resource_name: table.to_string(),
-                }
-            }
-            None if !default_project_id.trim().is_empty()
-                && !part1.is_empty()
-                && !part2.is_empty() =>
-            {
-                UnderlyingTableRef {
-                    project_id: default_project_id.trim().to_string(),
-                    dataset_id: part1.to_string(),
-                    resource_name: part2.to_string(),
-                }
-            }
-            _ => continue,
+        let Some(raw_ref) = cap.get(1).map(|m| m.as_str()) else {
+            continue;
+        };
+        let Some((project_opt, dataset_id, resource_name)) = parse_table_ref_parts(raw_ref) else {
+            continue;
+        };
+        let reference = match project_opt {
+            Some(project_id) => UnderlyingTableRef {
+                project_id,
+                dataset_id,
+                resource_name,
+            },
+            None if !default_project_id.trim().is_empty() => UnderlyingTableRef {
+                project_id: default_project_id.trim().to_string(),
+                dataset_id,
+                resource_name,
+            },
+            None => continue,
         };
 
         if seen.insert(reference.clone()) {
@@ -1344,7 +1428,7 @@ async fn build_table_inspector_detail(
                         if !(cand.project_id == project_id
                             && cand.dataset_id == dataset_id
                             && cand.resource_name == table_id)
-                            && !underlying_tables.contains(&cand)
+                            && !from_dry_run.contains(&cand)
                         {
                             from_dry_run.push(cand);
                         }
@@ -1824,6 +1908,8 @@ pub async fn preview_table_data(
         loaded_rows,
         truncated,
         applied_row_limit: None,
+        query_sql: None,
+        child_results: Vec::new(),
     })
 }
 
@@ -2060,5 +2146,41 @@ mod tests {
         assert_eq!(refs[1].project_id, "my-proj");
         assert_eq!(refs[1].dataset_id, "core");
         assert_eq!(refs[1].resource_name, "customers");
+    }
+
+    #[test]
+    fn extracts_per_segment_and_mixed_backtick_view_table_references() {
+        let sql = r#"
+            -- ignore `commented.ds.ignored`
+            # ignore `hash.ds.ignored`
+            WITH cte_only AS (
+                SELECT * FROM `proj-a`.`ds_one`.`orders`
+            )
+            SELECT *
+            FROM cte_only
+            JOIN `proj-a.ds_one.orders` dup ON 1 = 1
+            JOIN `proj-b.ds_two`.`line_items` li ON 1 = 1
+            LEFT JOIN `proj-c` . `ds_three` . `customers` c ON 1 = 1
+            JOIN `ds_local`.`dim_dates` d ON 1 = 1
+            JOIN `google.com:legacy-proj`.`ds_four`.`events` e ON 1 = 1
+            JOIN `legacy-b:ds_five.sessions` s ON 1 = 1
+        "#;
+        let refs = extract_sql_table_references(sql, "default-proj");
+        let summary: Vec<(String, String, String)> = refs
+            .into_iter()
+            .map(|r| (r.project_id, r.dataset_id, r.resource_name))
+            .collect();
+
+        assert_eq!(
+            summary,
+            vec![
+                ("proj-a".to_string(), "ds_one".to_string(), "orders".to_string()),
+                ("proj-b".to_string(), "ds_two".to_string(), "line_items".to_string()),
+                ("proj-c".to_string(), "ds_three".to_string(), "customers".to_string()),
+                ("default-proj".to_string(), "ds_local".to_string(), "dim_dates".to_string()),
+                ("google.com:legacy-proj".to_string(), "ds_four".to_string(), "events".to_string()),
+                ("legacy-b".to_string(), "ds_five".to_string(), "sessions".to_string()),
+            ]
+        );
     }
 }

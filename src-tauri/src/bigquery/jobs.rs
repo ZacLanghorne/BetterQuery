@@ -1,9 +1,9 @@
 use crate::bigquery::error_parser::{diagnostics_from_job_errors, parse_rest_error_diagnostics};
 use crate::bigquery::limit_rewriter;
 use crate::bigquery::types::{
-    build_query_job_request, estimate_cost_usd, BqJobResponse, BqProjectsListResponse,
-    BqQueryResultsResponse, ColumnSchema, ConnectionTestResult, DryRunResponse,
-    QueryExecutionResult, QueryJobRequestOptions, SessionAbortResult,
+    build_query_job_request, estimate_cost_usd, BqJobListResponse, BqJobResponse, BqListedJob,
+    BqProjectsListResponse, BqQueryResultsResponse, ColumnSchema, ConnectionTestResult,
+    DryRunResponse, QueryExecutionResult, QueryJobRequestOptions, SessionAbortResult,
 };
 use crate::bigquery::value_decoder::decode_rows;
 use crate::bigquery::BigQueryClient;
@@ -539,7 +539,186 @@ async fn run_job_lifecycle(
         .and_then(|s| s.parse::<i64>().ok());
     let cache_hit = query_stats.and_then(|q| q.cache_hit).unwrap_or(false);
     let statement_type = query_stats.and_then(|q| q.statement_type.clone());
+    let bytes_for_cost = total_bytes_billed.or(total_bytes_processed).unwrap_or(0);
+    let estimated_cost_usd = Some(estimate_cost_usd(bytes_for_cost, params.cost_per_tib_usd));
+    let console_url = build_console_url(billing, actual_location.as_deref(), job_id);
 
+    if statement_type
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("SCRIPT"))
+    {
+        if let Ok(all_children) =
+            list_script_child_jobs(client, profile, billing, job_id, cancel_token).await
+        {
+            let select_jobs = select_ordered_script_select_jobs(job_id, all_children);
+            if !select_jobs.is_empty() {
+                let mut child_results = Vec::with_capacity(select_jobs.len());
+                for child in select_jobs {
+                    if cancel_token.is_cancelled() {
+                        return Err(AppError::Cancelled);
+                    }
+                    let Some(child_ref) = child.job_reference.as_ref() else {
+                        continue;
+                    };
+                    let Some(child_job_id) = child_ref.job_id.as_deref() else {
+                        continue;
+                    };
+                    let child_loc = child_ref
+                        .location
+                        .clone()
+                        .or_else(|| actual_location.clone());
+                    let stored = fetch_and_store_job_results(
+                        client,
+                        results,
+                        profile,
+                        billing,
+                        params.tab_id,
+                        child_job_id,
+                        child_loc.as_deref(),
+                        cancel_token,
+                    )
+                    .await?;
+
+                    let child_stats = child.statistics.as_ref();
+                    let child_q = child_stats.and_then(|s| s.query.as_ref());
+                    let child_bytes_processed = child_q
+                        .and_then(|q| q.total_bytes_processed.as_deref())
+                        .or_else(|| child_stats.and_then(|s| s.total_bytes_processed.as_deref()))
+                        .and_then(|s| s.parse::<i64>().ok());
+                    let child_bytes_billed = child_q
+                        .and_then(|q| q.total_bytes_billed.as_deref())
+                        .and_then(|s| s.parse::<i64>().ok());
+                    let child_cache_hit = child_q.and_then(|q| q.cache_hit).unwrap_or(false);
+                    let child_bytes_for_cost = child_bytes_billed
+                        .or(child_bytes_processed)
+                        .unwrap_or(0);
+                    let child_cost = Some(estimate_cost_usd(
+                        child_bytes_for_cost,
+                        params.cost_per_tib_usd,
+                    ));
+                    let child_elapsed_ms = child_job_elapsed_ms(child_stats);
+                    let child_sql = child
+                        .configuration
+                        .as_ref()
+                        .and_then(|c| c.query.as_ref())
+                        .and_then(|q| q.query.clone());
+
+                    child_results.push(QueryExecutionResult {
+                        result_id: stored.result_id,
+                        job_id: child_job_id.to_string(),
+                        billing_project_id: billing.to_string(),
+                        location: child_loc.clone(),
+                        session_id: returned_session_id.clone(),
+                        elapsed_ms: child_elapsed_ms,
+                        total_bytes_processed: child_bytes_processed,
+                        total_bytes_billed: child_bytes_billed,
+                        cache_hit: child_cache_hit,
+                        estimated_cost_usd: child_cost,
+                        statement_type: child_q.and_then(|q| q.statement_type.clone()),
+                        console_url: build_console_url(
+                            billing,
+                            child_loc.as_deref(),
+                            child_job_id,
+                        ),
+                        schema: stored.schema,
+                        rows: stored.preview_rows,
+                        total_rows: stored.total_rows,
+                        loaded_rows: stored.loaded_rows,
+                        truncated: stored.truncated,
+                        applied_row_limit: None,
+                        query_sql: child_sql,
+                        child_results: Vec::new(),
+                    });
+                }
+
+                if !child_results.is_empty() {
+                    let first = &child_results[0];
+                    let sum_total_rows = child_results.iter().map(|c| c.total_rows).sum();
+                    let elapsed_ms = timer.elapsed().as_millis() as i64;
+                    return Ok(QueryExecutionResult {
+                        result_id: first.result_id.clone(),
+                        job_id: job_id.to_string(),
+                        billing_project_id: billing.to_string(),
+                        location: actual_location,
+                        session_id: returned_session_id,
+                        elapsed_ms,
+                        total_bytes_processed,
+                        total_bytes_billed,
+                        cache_hit,
+                        estimated_cost_usd,
+                        statement_type,
+                        console_url,
+                        schema: first.schema.clone(),
+                        rows: first.rows.clone(),
+                        total_rows: sum_total_rows,
+                        loaded_rows: first.loaded_rows,
+                        truncated: first.truncated,
+                        applied_row_limit: None,
+                        query_sql: None,
+                        child_results,
+                    });
+                }
+            }
+        }
+    }
+
+    let stored = fetch_and_store_job_results(
+        client,
+        results,
+        profile,
+        billing,
+        params.tab_id,
+        job_id,
+        actual_location.as_deref(),
+        cancel_token,
+    )
+    .await?;
+    let elapsed_ms = timer.elapsed().as_millis() as i64;
+
+    Ok(QueryExecutionResult {
+        result_id: stored.result_id,
+        job_id: job_id.to_string(),
+        billing_project_id: billing.to_string(),
+        location: actual_location,
+        session_id: returned_session_id,
+        elapsed_ms,
+        total_bytes_processed,
+        total_bytes_billed,
+        cache_hit,
+        estimated_cost_usd,
+        statement_type,
+        console_url,
+        schema: stored.schema,
+        rows: stored.preview_rows,
+        total_rows: stored.total_rows,
+        loaded_rows: stored.loaded_rows,
+        truncated: stored.truncated,
+        applied_row_limit: None,
+        query_sql: None,
+        child_results: Vec::new(),
+    })
+}
+
+struct StoredJobRows {
+    result_id: String,
+    schema: Vec<ColumnSchema>,
+    preview_rows: Vec<Vec<serde_json::Value>>,
+    total_rows: u64,
+    loaded_rows: usize,
+    truncated: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_and_store_job_results(
+    client: &BigQueryClient,
+    results: &ResultStore,
+    profile: &ConnectionProfile,
+    billing: &str,
+    tab_id: &str,
+    job_id: &str,
+    location: Option<&str>,
+    cancel_token: &CancellationToken,
+) -> Result<StoredJobRows, AppError> {
     let mut schema: Vec<ColumnSchema> = Vec::new();
     let mut all_rows: Vec<Vec<serde_json::Value>> = Vec::new();
     let mut total_rows_reported: Option<u64> = None;
@@ -567,7 +746,7 @@ async fn run_job_lifecycle(
                 profile,
                 billing,
                 job_id,
-                actual_location.as_deref(),
+                location,
                 page_token.as_deref(),
                 page_limit,
             ) => res?,
@@ -611,13 +790,13 @@ async fn run_job_lifecycle(
     let remote_continuation = continuation_token.map(|next_page_token| RemoteResultContinuation {
         billing_project_id: billing.to_string(),
         job_id: job_id.to_string(),
-        location: actual_location.clone(),
+        location: location.map(ToOwned::to_owned),
         next_page_token,
     });
 
     let buffered = results
         .store_for_tab(
-            params.tab_id,
+            tab_id,
             schema.clone(),
             all_rows,
             total_rows,
@@ -626,31 +805,161 @@ async fn run_job_lifecycle(
         )
         .await;
 
-    let bytes_for_cost = total_bytes_billed.or(total_bytes_processed).unwrap_or(0);
-    let estimated_cost_usd = Some(estimate_cost_usd(bytes_for_cost, params.cost_per_tib_usd));
-    let elapsed_ms = timer.elapsed().as_millis() as i64;
-    let console_url = build_console_url(billing, actual_location.as_deref(), job_id);
-
-    Ok(QueryExecutionResult {
+    Ok(StoredJobRows {
         result_id: buffered.result_id.clone(),
-        job_id: job_id.to_string(),
-        billing_project_id: billing.to_string(),
-        location: actual_location,
-        session_id: returned_session_id,
-        elapsed_ms,
-        total_bytes_processed,
-        total_bytes_billed,
-        cache_hit,
-        estimated_cost_usd,
-        statement_type,
-        console_url,
         schema,
-        rows: preview_rows,
+        preview_rows,
         total_rows,
         loaded_rows,
         truncated,
-        applied_row_limit: None,
     })
+}
+
+async fn list_script_child_jobs(
+    client: &BigQueryClient,
+    profile: &ConnectionProfile,
+    billing: &str,
+    parent_job_id: &str,
+    cancel_token: &CancellationToken,
+) -> Result<Vec<BqListedJob>, AppError> {
+    let list_path = format!("/projects/{}/jobs", encode(billing));
+    let mut out = Vec::new();
+    let mut page_token: Option<String> = None;
+
+    for _ in 0..10 {
+        if cancel_token.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        let mut query_params = vec![
+            ("parentJobId", parent_job_id),
+            ("projection", "full"),
+            ("maxResults", "100"),
+        ];
+        if let Some(ref tok) = page_token {
+            query_params.push(("pageToken", tok.as_str()));
+        }
+
+        let (status, body) = tokio::select! {
+            _ = cancel_token.cancelled() => return Err(AppError::Cancelled),
+            res = client.get_json(profile, &list_path, &query_params) => res?,
+        };
+        if !status.is_success() {
+            let (msg, _) = parse_rest_error_diagnostics(&body);
+            return Err(AppError::BigQuery {
+                status: status.as_u16(),
+                message: msg,
+                details: None,
+            });
+        }
+        let page: BqJobListResponse = serde_json::from_str(&body)?;
+        out.extend(page.jobs);
+
+        match page.next_page_token {
+            Some(tok) if !tok.is_empty() => page_token = Some(tok),
+            _ => break,
+        }
+    }
+
+    Ok(out)
+}
+
+fn child_job_elapsed_ms(stats: Option<&crate::bigquery::types::BqJobStatistics>) -> i64 {
+    let Some(stats) = stats else {
+        return 0;
+    };
+    let start = stats
+        .start_time
+        .as_deref()
+        .and_then(|s| s.parse::<i64>().ok());
+    let end = stats
+        .end_time
+        .as_deref()
+        .and_then(|s| s.parse::<i64>().ok());
+    match (start, end) {
+        (Some(s), Some(e)) => (e - s).max(0),
+        _ => 0,
+    }
+}
+
+fn trailing_numeric_suffix(job_id: &str) -> u64 {
+    job_id
+        .rsplit('_')
+        .next()
+        .and_then(|part| part.parse::<u64>().ok())
+        .unwrap_or(u64::MAX)
+}
+
+pub fn select_ordered_script_select_jobs(
+    parent_job_id: &str,
+    jobs: Vec<BqListedJob>,
+) -> Vec<BqListedJob> {
+    let mut selected: Vec<BqListedJob> = jobs
+        .into_iter()
+        .filter(|job| {
+            let Some(job_id) = job
+                .job_reference
+                .as_ref()
+                .and_then(|r| r.job_id.as_deref())
+            else {
+                return false;
+            };
+            if job_id == parent_job_id {
+                return false;
+            }
+            if job
+                .status
+                .as_ref()
+                .and_then(|s| s.error_result.as_ref())
+                .is_some()
+            {
+                return false;
+            }
+            job.statistics
+                .as_ref()
+                .and_then(|s| s.query.as_ref())
+                .and_then(|q| q.statement_type.as_deref())
+                .is_some_and(|st| st.eq_ignore_ascii_case("SELECT"))
+        })
+        .collect();
+
+    selected.sort_by(|a, b| {
+        let a_stats = a.statistics.as_ref();
+        let b_stats = b.statistics.as_ref();
+        let a_created = a_stats
+            .and_then(|s| s.creation_time.as_deref())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(u64::MAX);
+        let b_created = b_stats
+            .and_then(|s| s.creation_time.as_deref())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(u64::MAX);
+        let a_started = a_stats
+            .and_then(|s| s.start_time.as_deref())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(u64::MAX);
+        let b_started = b_stats
+            .and_then(|s| s.start_time.as_deref())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(u64::MAX);
+        let a_id = a
+            .job_reference
+            .as_ref()
+            .and_then(|r| r.job_id.as_deref())
+            .unwrap_or("");
+        let b_id = b
+            .job_reference
+            .as_ref()
+            .and_then(|r| r.job_id.as_deref())
+            .unwrap_or("");
+
+        a_created
+            .cmp(&b_created)
+            .then_with(|| a_started.cmp(&b_started))
+            .then_with(|| trailing_numeric_suffix(a_id).cmp(&trailing_numeric_suffix(b_id)))
+            .then_with(|| a_id.cmp(b_id))
+    });
+
+    selected
 }
 
 pub async fn abort_session(
@@ -822,5 +1131,49 @@ mod tests {
         ));
         assert!(is_session_expired_error("Session xyz was aborted"));
         assert!(!is_session_expired_error("Syntax error at [1:5]"));
+    }
+
+    #[test]
+    fn selects_and_orders_script_select_child_jobs_chronologically() {
+        let json = r#"[
+          {
+            "jobReference": { "jobId": "parent_script" },
+            "statistics": { "creationTime": "1000", "query": { "statementType": "SCRIPT" } }
+          },
+          {
+            "jobReference": { "jobId": "script_job_abc_10" },
+            "statistics": { "creationTime": "1005", "startTime": "1006", "query": { "statementType": "SELECT" } },
+            "configuration": { "query": { "query": "SELECT 2;" } }
+          },
+          {
+            "jobReference": { "jobId": "script_job_abc_3" },
+            "status": { "errorResult": { "message": "failed" } },
+            "statistics": { "creationTime": "1004", "query": { "statementType": "SELECT" } }
+          },
+          {
+            "jobReference": { "jobId": "script_job_abc_2" },
+            "statistics": { "creationTime": "1002", "startTime": "1003", "query": { "statementType": "SELECT" } },
+            "configuration": { "query": { "query": "SELECT 1;" } }
+          },
+          {
+            "jobReference": { "jobId": "script_job_abc_1" },
+            "statistics": { "creationTime": "1001", "query": { "statementType": "DECLARE" } }
+          },
+          {
+            "jobReference": { "jobId": "script_job_abc_11" },
+            "statistics": { "creationTime": "1005", "startTime": "1006", "query": { "statementType": "SELECT" } },
+            "configuration": { "query": { "query": "SELECT 3;" } }
+          }
+        ]"#;
+        let listed: Vec<BqListedJob> = serde_json::from_str(json).expect("parse listed jobs");
+        let ordered = select_ordered_script_select_jobs("parent_script", listed);
+        let ids: Vec<&str> = ordered
+            .iter()
+            .filter_map(|j| j.job_reference.as_ref().and_then(|r| r.job_id.as_deref()))
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["script_job_abc_2", "script_job_abc_10", "script_job_abc_11"]
+        );
     }
 }

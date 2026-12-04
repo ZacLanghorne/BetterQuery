@@ -6,7 +6,7 @@ use crate::db::metadata_repo::{get_resource_schema, ResourceSchemaDetail};
 use crate::db::workspace_repo::get_or_create_active_profile;
 use crate::db::Database;
 use crate::error::AppError;
-use lsp_transport::{LspClient, NotificationHandler};
+use lsp_transport::{LspClient, NotificationHandler, ServerRequestHandler};
 use schema_context::{format_schema_context_ddl, schema_key, MAX_SCHEMA_CONTEXT_CHARS};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -23,8 +23,108 @@ use uuid::Uuid;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-const VIRTUAL_SCHEMA_URI: &str = "inmemory://betterquery/schema-context.sql";
 const VIEW_QUERY_CACHE_TTL: Duration = Duration::from_secs(600);
+
+pub fn normalize_enterprise_uri(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("https://{trimmed}"))
+    }
+}
+
+fn encode_file_uri_component_chars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            ' ' => out.push_str("%20"),
+            '#' => out.push_str("%23"),
+            '?' => out.push_str("%3F"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub fn path_to_file_uri(path: &Path) -> String {
+    let slash_path = path.to_string_lossy().replace('\\', "/");
+    let encoded = encode_file_uri_component_chars(&slash_path);
+    if encoded.starts_with("//") {
+        format!("file:{encoded}")
+    } else if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    }
+}
+
+pub fn build_copilot_settings_object(enterprise_uri: Option<&str>) -> Value {
+    let mut settings = serde_json::Map::new();
+    settings.insert(
+        "github".to_string(),
+        json!({
+            "copilot": {
+                "enable": {
+                    "*": true,
+                    "sql": true
+                },
+                "editor": {
+                    "enableAutoCompletions": true,
+                    "showEditorCompletions": true
+                }
+            }
+        }),
+    );
+    settings.insert("telemetry".to_string(), json!({ "telemetryLevel": "off" }));
+    if let Some(ent) = normalize_enterprise_uri(enterprise_uri) {
+        settings.insert("github-enterprise".to_string(), json!({ "uri": ent }));
+    }
+    Value::Object(settings)
+}
+
+pub fn build_workspace_configuration_reply(
+    params: &Value,
+    enterprise_uri: Option<&str>,
+) -> Value {
+    let normalized_ent = normalize_enterprise_uri(enterprise_uri);
+    let Some(items) = params.get("items").and_then(|v| v.as_array()) else {
+        return json!([]);
+    };
+
+    let values: Vec<Value> = items
+        .iter()
+        .map(|item| {
+            let section = item.get("section").and_then(|s| s.as_str()).unwrap_or("");
+            match section {
+                "github.copilot" => json!({
+                    "enable": {
+                        "*": true,
+                        "sql": true
+                    },
+                    "editor": {
+                        "enableAutoCompletions": true,
+                        "showEditorCompletions": true
+                    }
+                }),
+                "github-enterprise" => normalized_ent
+                    .as_ref()
+                    .map(|ent| json!({ "uri": ent }))
+                    .unwrap_or(Value::Null),
+                "copilot.file.encoding" => json!("utf-8"),
+                "telemetry" => json!({ "telemetryLevel": "off" }),
+                "http" => Value::Null,
+                _ => Value::Null,
+            }
+        })
+        .collect();
+
+    Value::Array(values)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -132,6 +232,8 @@ struct CopilotRuntime {
     enterprise_uri: Option<String>,
     engine_path: Option<String>,
     doc_versions: HashMap<String, i64>,
+    doc_texts: HashMap<String, String>,
+    last_focused_uri: Option<String>,
     last_schema_hash: String,
     opened_uris: HashSet<String>,
     auth_status: String,
@@ -162,6 +264,45 @@ impl CopilotManager {
 
     pub fn managed_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn workspace_dir(&self) -> PathBuf {
+        self.data_dir.join("workspace")
+    }
+
+    pub fn schema_context_uri(&self) -> String {
+        path_to_file_uri(&self.workspace_dir().join("schema-context.sql"))
+    }
+
+    pub fn normalize_doc_uri(&self, raw_uri: &str) -> String {
+        let trimmed = raw_uri.trim();
+        if trimmed.starts_with("file://") {
+            return trimmed.to_string();
+        }
+        let raw_name = trimmed
+            .strip_prefix("inmemory://betterquery/")
+            .unwrap_or(trimmed)
+            .rsplit('/')
+            .next()
+            .unwrap_or("scratch.sql");
+        let sanitized: String = raw_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let file_name = if sanitized.trim_matches('.').is_empty() {
+            "scratch.sql".to_string()
+        } else if sanitized.ends_with(".sql") || sanitized.ends_with(".bqsql") {
+            sanitized
+        } else {
+            format!("{sanitized}.sql")
+        };
+        path_to_file_uri(&self.workspace_dir().join(file_name))
     }
 
     fn detect_node_version() -> Option<String> {
@@ -441,11 +582,7 @@ impl CopilotManager {
         enterprise_uri: Option<String>,
         custom_path: Option<String>,
     ) -> Result<Arc<LspClient>, AppError> {
-        let clean_ent = enterprise_uri
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let clean_ent = normalize_enterprise_uri(enterprise_uri.as_deref());
         let clean_custom = custom_path
             .as_deref()
             .map(str::trim)
@@ -463,6 +600,10 @@ impl CopilotManager {
 
         // Restart cleanly if enterprise URI or custom engine path changed
         self.stop().await;
+
+        let ws_dir = self.workspace_dir();
+        let _ = std::fs::create_dir_all(&ws_dir);
+        let ws_uri = path_to_file_uri(&ws_dir);
 
         let resolved = self
             .resolve_engine(clean_custom.as_deref())
@@ -489,6 +630,9 @@ impl CopilotManager {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(ent) = &clean_ent {
+            cmd.env("GITHUB_ENTERPRISE_URL", ent);
+        }
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -510,16 +654,21 @@ impl CopilotManager {
                     // accumulate strictly in FIFO wire order and complete before final RPC reply.
                     Self::handle_progress_notification(&app_for_notif, &turns_for_notif, &params);
                 }
-                "$/copilot/status" | "statusNotification" => {
+                "$/copilot/status"
+                | "statusNotification"
+                | "didChangeStatus"
+                | "didChangeStatus/v2" => {
                     let status = params
-                        .get("status")
-                        .or_else(|| params.get("kind"))
+                        .get("kind")
+                        .or_else(|| params.get("status"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("Normal")
                         .to_string();
                     let message = params
                         .get("message")
                         .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         .map(str::to_string);
                     let _ = app_for_notif.emit(
                         "copilot://status",
@@ -528,15 +677,35 @@ impl CopilotManager {
                             message: message.clone(),
                         },
                     );
-                    if status.eq_ignore_ascii_case("Error") {
+                    if status.eq_ignore_ascii_case("Error")
+                        || status.eq_ignore_ascii_case("Warning")
+                        || status.eq_ignore_ascii_case("Inactive")
+                    {
                         let runtime_clone = Arc::clone(&runtime_for_notif);
                         tokio::spawn(async move {
                             let mut guard = runtime_clone.lock().await;
                             guard.last_error = message;
                         });
+                    } else if status.eq_ignore_ascii_case("Normal") {
+                        let runtime_clone = Arc::clone(&runtime_for_notif);
+                        tokio::spawn(async move {
+                            let mut guard = runtime_clone.lock().await;
+                            guard.last_error = None;
+                        });
                     }
                 }
                 _ => {}
+            }
+        });
+
+        let ent_for_req = clean_ent.clone();
+        let on_server_request: ServerRequestHandler = Arc::new(move |method, params| {
+            match method.as_str() {
+                "workspace/configuration" => {
+                    build_workspace_configuration_reply(&params, ent_for_req.as_deref())
+                }
+                "window/showMessageRequest" => Value::Null,
+                _ => Value::Null,
             }
         });
 
@@ -550,6 +719,8 @@ impl CopilotManager {
                 guard.client = None;
                 guard.opened_uris.clear();
                 guard.doc_versions.clear();
+                guard.doc_texts.clear();
+                guard.last_focused_uri = None;
                 guard.last_schema_hash.clear();
                 guard.cached_models.clear();
                 guard.last_error = reason.clone();
@@ -564,7 +735,7 @@ impl CopilotManager {
         });
 
         let client = Arc::new(
-            LspClient::from_child(child, on_notification, on_exit)
+            LspClient::from_child(child, on_notification, on_server_request, on_exit)
                 .map_err(AppError::Internal)?,
         );
 
@@ -584,12 +755,17 @@ impl CopilotManager {
         let init_params = json!({
             "processId": std::process::id(),
             "clientInfo": { "name": "BetterQuery", "version": env!("CARGO_PKG_VERSION") },
-            "rootUri": Value::Null,
-            "workspaceFolders": [],
+            "rootUri": ws_uri,
+            "workspaceFolders": [
+                {
+                    "uri": ws_uri,
+                    "name": "betterquery"
+                }
+            ],
             "capabilities": {
                 "workspace": {
                     "configuration": true,
-                    "workspaceFolders": false
+                    "workspaceFolders": true
                 },
                 "window": {
                     "workDoneProgress": true
@@ -617,14 +793,12 @@ impl CopilotManager {
             .await
             .map_err(AppError::Internal)?;
 
-        if let Some(ent) = &clean_ent {
-            let _ = client
-                .send_notification(
-                    "workspace/didChangeConfiguration",
-                    json!({ "settings": { "github-enterprise": { "uri": ent } } }),
-                )
-                .await;
-        }
+        let _ = client
+            .send_notification(
+                "workspace/didChangeConfiguration",
+                json!({ "settings": build_copilot_settings_object(clean_ent.as_deref()) }),
+            )
+            .await;
 
         // Check initial auth status
         let mut auth_status = "NotSignedIn".to_string();
@@ -654,6 +828,8 @@ impl CopilotManager {
             guard.last_error = None;
             guard.opened_uris.clear();
             guard.doc_versions.clear();
+            guard.doc_texts.clear();
+            guard.last_focused_uri = None;
             guard.last_schema_hash.clear();
         }
 
@@ -754,6 +930,8 @@ impl CopilotManager {
             let mut guard = self.runtime.lock().await;
             guard.opened_uris.clear();
             guard.doc_versions.clear();
+            guard.doc_texts.clear();
+            guard.last_focused_uri = None;
             guard.last_schema_hash.clear();
             guard.cached_models.clear();
             guard.client.take()
@@ -1067,18 +1245,24 @@ impl CopilotManager {
         version: i64,
         text: &str,
     ) -> Result<(), AppError> {
-        let already_open = {
+        let (already_open, unchanged, effective_ver) = {
             let mut guard = self.runtime.lock().await;
-            let prev = guard.doc_versions.get(uri).copied().unwrap_or(0);
-            let next_ver = version.max(prev + 1);
-            guard.doc_versions.insert(uri.to_string(), next_ver);
-            !guard.opened_uris.insert(uri.to_string())
+            let is_open = guard.opened_uris.contains(uri);
+            if is_open && guard.doc_texts.get(uri).map(String::as_str) == Some(text) {
+                (true, true, guard.doc_versions.get(uri).copied().unwrap_or(1))
+            } else {
+                let prev = guard.doc_versions.get(uri).copied().unwrap_or(0);
+                let next_ver = version.max(prev + 1);
+                guard.doc_versions.insert(uri.to_string(), next_ver);
+                guard.doc_texts.insert(uri.to_string(), text.to_string());
+                guard.opened_uris.insert(uri.to_string());
+                (is_open, false, next_ver)
+            }
         };
 
-        let effective_ver = {
-            let guard = self.runtime.lock().await;
-            guard.doc_versions.get(uri).copied().unwrap_or(1)
-        };
+        if unchanged {
+            return Ok(());
+        }
 
         if !already_open {
             client
@@ -1125,14 +1309,34 @@ impl CopilotManager {
             .ensure_started(app, params.enterprise_uri, params.custom_path)
             .await?;
 
+        let effective_uri = self.normalize_doc_uri(&params.uri);
+
         self.sync_uri_text(
             &client,
-            &params.uri,
+            &effective_uri,
             &params.language_id,
             params.version,
             &params.text,
         )
         .await?;
+
+        let focus_changed = {
+            let mut guard = self.runtime.lock().await;
+            if guard.last_focused_uri.as_deref() != Some(effective_uri.as_str()) {
+                guard.last_focused_uri = Some(effective_uri.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if focus_changed {
+            let _ = client
+                .send_notification(
+                    "textDocument/didFocus",
+                    json!({ "textDocument": { "uri": effective_uri } }),
+                )
+                .await;
+        }
 
         if params.share_schema_context {
             let ddl = self
@@ -1156,7 +1360,8 @@ impl CopilotManager {
             };
 
             if needs_sync {
-                self.sync_uri_text(&client, VIRTUAL_SCHEMA_URI, "sql", 0, &ddl)
+                let schema_uri = self.schema_context_uri();
+                self.sync_uri_text(&client, &schema_uri, "sql", 1, &ddl)
                     .await?;
             }
         }
@@ -1173,18 +1378,19 @@ impl CopilotManager {
             .ensure_started(app, params.enterprise_uri, params.custom_path)
             .await?;
 
+        let effective_uri = self.normalize_doc_uri(&params.uri);
         let version = {
             let guard = self.runtime.lock().await;
             guard
                 .doc_versions
-                .get(&params.uri)
+                .get(&effective_uri)
                 .copied()
                 .unwrap_or(params.version)
         };
 
         let lsp_params = json!({
             "textDocument": {
-                "uri": params.uri,
+                "uri": effective_uri,
                 "version": version,
             },
             "position": {
@@ -1241,11 +1447,12 @@ impl CopilotManager {
                 )
                 .await;
         } else if let (Some(doc_uri), Some(len)) = (uri, accepted_length) {
+            let effective_uri = self.normalize_doc_uri(&doc_uri);
             let _ = client
                 .send_notification(
                     "textDocument/didPartiallyAcceptCompletion",
                     json!({
-                        "textDocument": { "uri": doc_uri },
+                        "textDocument": { "uri": effective_uri },
                         "acceptedLength": len,
                     }),
                 )
@@ -1670,5 +1877,52 @@ mod tests {
             parsed[0].command_id.as_deref(),
             Some("github.copilot.didAccept")
         );
+    }
+
+    #[test]
+    fn normalizes_enterprise_uri_and_builds_file_uris() {
+        assert_eq!(
+            normalize_enterprise_uri(Some(" company.ghe.com/ ")).as_deref(),
+            Some("https://company.ghe.com")
+        );
+        assert_eq!(
+            normalize_enterprise_uri(Some("https://acme.ghe.com/")).as_deref(),
+            Some("https://acme.ghe.com")
+        );
+        assert_eq!(normalize_enterprise_uri(Some("   ")), None);
+        assert_eq!(normalize_enterprise_uri(None), None);
+
+        assert_eq!(
+            path_to_file_uri(Path::new(r"C:\Users\Alice Smith\queries\my#1.sql")),
+            "file:///C:/Users/Alice%20Smith/queries/my%231.sql"
+        );
+        assert_eq!(
+            path_to_file_uri(Path::new("/home/alice/my queries/test.sql")),
+            "file:///home/alice/my%20queries/test.sql"
+        );
+    }
+
+    #[test]
+    fn builds_workspace_configuration_reply_matching_items_length() {
+        let req = json!({
+            "items": [
+                { "section": "github.copilot" },
+                { "section": "github-enterprise" },
+                { "section": "http" },
+                { "section": "telemetry" },
+                { "section": "copilot.file.encoding" },
+                { "section": "unknown.section" }
+            ]
+        });
+        let reply = build_workspace_configuration_reply(&req, Some("acme.ghe.com/"));
+        let arr = reply.as_array().expect("array reply");
+        assert_eq!(arr.len(), 6);
+        assert_eq!(arr[0]["enable"]["*"], true);
+        assert_eq!(arr[0]["editor"]["enableAutoCompletions"], true);
+        assert_eq!(arr[1]["uri"], "https://acme.ghe.com");
+        assert!(arr[2].is_null());
+        assert_eq!(arr[3]["telemetryLevel"], "off");
+        assert_eq!(arr[4], "utf-8");
+        assert!(arr[5].is_null());
     }
 }

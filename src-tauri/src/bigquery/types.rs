@@ -51,6 +51,10 @@ pub struct QueryExecutionResult {
     pub loaded_rows: usize,
     pub truncated: bool,
     pub applied_row_limit: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_sql: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_results: Vec<QueryExecutionResult>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,7 +130,7 @@ pub struct BqJobResponse {
     pub statistics: Option<BqJobStatistics>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BqJobStatus {
     pub state: Option<String>,
@@ -143,21 +147,24 @@ pub struct BqErrorProto {
     pub message: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BqJobStatistics {
+    pub creation_time: Option<String>,
+    pub start_time: Option<String>,
+    pub end_time: Option<String>,
     pub total_bytes_processed: Option<String>,
     pub session_info: Option<BqSessionInfo>,
     pub query: Option<BqQueryStatistics>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BqSessionInfo {
     pub session_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BqQueryStatistics {
     pub total_bytes_processed: Option<String>,
@@ -168,12 +175,41 @@ pub struct BqQueryStatistics {
     pub referenced_tables: Vec<BqTableReference>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BqTableReference {
     pub project_id: Option<String>,
     pub dataset_id: Option<String>,
     pub table_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BqJobListResponse {
+    #[serde(default)]
+    pub jobs: Vec<BqListedJob>,
+    pub next_page_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BqListedJob {
+    pub job_reference: Option<BqJobReference>,
+    pub status: Option<BqJobStatus>,
+    pub configuration: Option<BqListedJobConfiguration>,
+    pub statistics: Option<BqJobStatistics>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BqListedJobConfiguration {
+    pub query: Option<BqListedQueryConfiguration>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BqListedQueryConfiguration {
+    pub query: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

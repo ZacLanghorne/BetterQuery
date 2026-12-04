@@ -71,9 +71,20 @@ fn load_copilot_runtime_prefs(state: &AppState) -> (Option<String>, Option<Strin
 }
 
 #[tauri::command]
-pub async fn copilot_status(state: State<'_, AppState>) -> Result<CopilotStatusPayload, AppError> {
+pub async fn copilot_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<CopilotStatusPayload, AppError> {
     let (ent, path, _, _) = load_copilot_runtime_prefs(&state);
-    Ok(state.copilot.status(ent, path).await)
+    let enabled = get_settings(&state.db)
+        .map(|s| s.copilot_enabled)
+        .unwrap_or(false);
+    let current = state.copilot.status(ent.clone(), path.clone()).await;
+    if enabled && current.engine_installed && !current.running {
+        let _ = state.copilot.ensure_started(&app, ent.clone(), path.clone()).await;
+        return Ok(state.copilot.status(ent, path).await);
+    }
+    Ok(current)
 }
 
 #[tauri::command]

@@ -287,8 +287,8 @@ export function EditorToolbar() {
             disabled={tab.sessionLocked}
             title={
               tab.sessionLocked
-                ? "Session is active; use End Session in the tab bar to terminate it"
-                : "Toggle BigQuery Session Mode for this tab (persists temp tables across runs)"
+                ? "Session is active across tabs; use End Session in the tab bar to terminate it"
+                : "Toggle BigQuery Session Mode across tabs (persists temp tables across runs and tabs)"
             }
             className={`flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs transition ${
               tab.sessionId
@@ -312,7 +312,7 @@ export function EditorToolbar() {
           <label
             title={
               tab.sessionLocked
-                ? "Location is locked for the duration of this BigQuery session"
+                ? "Location is locked across tabs while a BigQuery session is active"
                 : "Processing location for this tab"
             }
             className="flex items-center text-xs text-zinc-400"

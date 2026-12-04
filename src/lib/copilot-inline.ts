@@ -1,8 +1,45 @@
 import type { CopilotInlineTriggerMode } from "../types/ipc";
 
-export function buildInlineDocumentUri(tabId: string): string {
+function encodeFileUriChars(input: string): string {
+  return input
+    .replace(/%/g, "%25")
+    .replace(/ /g, "%20")
+    .replace(/#/g, "%23")
+    .replace(/\?/g, "%3F");
+}
+
+export function localPathToFileUri(filePath: string): string {
+  const slashPath = filePath.trim().replace(/\\/g, "/");
+  const encoded = encodeFileUriChars(slashPath);
+  if (encoded.startsWith("//")) {
+    return `file:${encoded}`;
+  }
+  if (encoded.startsWith("/")) {
+    return `file://${encoded}`;
+  }
+  return `file:///${encoded}`;
+}
+
+export function buildInlineDocumentUri(
+  tabId: string,
+  filePath?: string | null
+): string {
+  if (filePath?.trim()) {
+    return localPathToFileUri(filePath.trim());
+  }
   const safeId = tabId.replace(/[^A-Za-z0-9._-]/g, "_");
   return `inmemory://betterquery/tab-${safeId}.sql`;
+}
+
+export function isBenignInlineError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    lower.includes("cancel") ||
+    lower.includes("superseded") ||
+    lower.includes("-32800") ||
+    lower.includes("-32801") ||
+    lower.includes("document version mismatch")
+  );
 }
 
 export function shouldRequestInlineCompletion(params: {

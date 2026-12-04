@@ -1,4 +1,5 @@
 import type { ColumnSchema } from "../types/ipc";
+import { classifyDataType, formatTemporalDisplay } from "./cell-formatting";
 
 export interface ProjectedLeafColumn {
   kind: "leaf";
@@ -175,9 +176,9 @@ export function buildProjectedColumnTree(
 }
 
 export function extractCellValue(
-  rowValues: unknown[] | undefined,
+  rowValues: readonly unknown[] | undefined,
   rootColIdx: number,
-  fieldPath: string[]
+  fieldPath: readonly string[]
 ): unknown {
   if (!rowValues) return undefined;
   let current: unknown = rowValues[rootColIdx];
@@ -254,7 +255,7 @@ export function extractRepeatedRecordTable(
 }
 
 export const MIN_RESULT_COLUMN_WIDTH = 90;
-export const MAX_AUTO_RESULT_COLUMN_WIDTH = 340;
+export const MAX_AUTO_RESULT_COLUMN_WIDTH = 360;
 
 export function formatColumnTypeLabel(
   schema: ColumnSchema,
@@ -269,15 +270,83 @@ export function formatColumnTypeLabel(
   return schema.fieldType;
 }
 
+function summarizeObjectPreviewLen(val: unknown): number {
+  try {
+    const raw = JSON.stringify(val);
+    return Math.min(raw.length, 42);
+  } catch {
+    return 0;
+  }
+}
+
+function estimateSingleCellWidth(val: unknown, schema: ColumnSchema): number {
+  if (val === null || val === undefined) {
+    return Math.ceil(4 * 7.4) + 28;
+  }
+
+  if (Array.isArray(val)) {
+    const prefixLen = `ARRAY[${val.length}] `.length;
+    const textLen = prefixLen + summarizeObjectPreviewLen(val);
+    return Math.ceil(textLen * 7.0) + 52;
+  }
+
+  if (typeof val === "object") {
+    const isJson = schema.fieldType.toUpperCase() === "JSON";
+    const prefixLen = isJson
+      ? "JSON ".length
+      : `STRUCT{${Object.keys(val as Record<string, unknown>).length}} `.length;
+    const textLen = prefixLen + summarizeObjectPreviewLen(val);
+    return Math.ceil(textLen * 7.0) + 52;
+  }
+
+  const category = classifyDataType(schema.fieldType);
+  if (
+    category === "timestamp" ||
+    category === "datetime" ||
+    category === "date" ||
+    category === "time"
+  ) {
+    const formatted = formatTemporalDisplay(val, schema.fieldType);
+    const len = formatted.main.length + (formatted.suffix ? formatted.suffix.length + 1 : 0);
+    return Math.ceil(len * 7.4) + 28;
+  }
+
+  const text = String(val);
+  const firstLineLen = text.includes("\n") ? text.indexOf("\n") : text.length;
+  return Math.ceil(Math.min(firstLineLen, 80) * 7.4) + 28;
+}
+
+export function computeMaxSampledValueWidth(
+  rows: readonly unknown[][],
+  rootColIdx: number,
+  fieldPath: readonly string[],
+  schema: ColumnSchema,
+  maxSampleRows = 200
+): number {
+  const limit = Math.min(rows.length, maxSampleRows);
+  let maxWidth = 0;
+  for (let i = 0; i < limit; i++) {
+    const cellValue = extractCellValue(rows[i], rootColIdx, fieldPath);
+    const w = estimateSingleCellWidth(cellValue, schema);
+    if (w >= MAX_AUTO_RESULT_COLUMN_WIDTH) {
+      return MAX_AUTO_RESULT_COLUMN_WIDTH;
+    }
+    if (w > maxWidth) {
+      maxWidth = w;
+    }
+  }
+  return maxWidth;
+}
+
 export function computeDefaultColumnWidth(
   displayName: string,
   typeLabel: string,
-  options?: { expandable?: boolean }
+  options?: { expandable?: boolean; valueWidth?: number }
 ): number {
   const nameWidth =
     Math.ceil(displayName.length * 7.6) + 28 + (options?.expandable ? 20 : 0) + 14;
   const typeWidth = Math.min(Math.ceil(typeLabel.length * 6.0) + 24, 150);
-  const target = Math.max(nameWidth, typeWidth);
+  const target = Math.max(nameWidth, typeWidth, options?.valueWidth ?? 0);
   return Math.max(
     MIN_RESULT_COLUMN_WIDTH,
     Math.min(MAX_AUTO_RESULT_COLUMN_WIDTH, target)

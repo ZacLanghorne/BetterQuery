@@ -1,15 +1,33 @@
 import { describe, expect, it } from "vitest";
 import {
   buildInlineDocumentUri,
+  isBenignInlineError,
+  localPathToFileUri,
   normalizeInlineSuggestionText,
   shouldRequestInlineCompletion,
 } from "./copilot-inline";
 
 describe("copilot-inline helpers", () => {
-  it("builds safe in-memory document URIs", () => {
+  it("builds safe document URIs from saved file paths or in-memory fallbacks", () => {
     expect(buildInlineDocumentUri("tab-123")).toBe(
       "inmemory://betterquery/tab-tab-123.sql"
     );
+    expect(
+      buildInlineDocumentUri("tab-123", "C:\\work\\my queries\\test#1.sql")
+    ).toBe("file:///C:/work/my%20queries/test%231.sql");
+    expect(localPathToFileUri("/home/user/queries/test.sql")).toBe(
+      "file:///home/user/queries/test.sql"
+    );
+  });
+
+  it("distinguishes benign cancellation/version errors from actionable errors", () => {
+    expect(isBenignInlineError("Request was superseded (-32801)")).toBe(true);
+    expect(isBenignInlineError("Document Version Mismatch")).toBe(true);
+    expect(
+      isBenignInlineError(
+        "Copilot completion failed: Document is blocked by repository policy"
+      )
+    ).toBe(false);
   });
 
   it("gates auto vs manual completions and empty scripts", () => {

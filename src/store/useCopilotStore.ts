@@ -118,6 +118,7 @@ interface CopilotStoreState {
   chatOpen: boolean;
   chatWidth: number;
   inlinePaused: boolean;
+  inlineStatusMessage: string | null;
   threadsByTabId: Record<string, CopilotChatThread>;
   pendingDiff: CopilotPendingDiff | null;
 
@@ -133,6 +134,7 @@ interface CopilotStoreState {
   toggleChat: (force?: boolean) => void;
   setChatWidth: (width: number) => void;
   toggleInlinePaused: () => void;
+  setInlineStatusMessage: (message: string | null) => void;
 
   setThreadIncludeScript: (tabId: string, include: boolean) => void;
   setThreadIncludeError: (tabId: string, include: boolean) => void;
@@ -187,6 +189,7 @@ export const useCopilotStore = create<CopilotStoreState>((set, get) => ({
   chatOpen: false,
   chatWidth: readInitialChatWidth(),
   inlinePaused: false,
+  inlineStatusMessage: null,
   threadsByTabId: {},
   pendingDiff: null,
 
@@ -204,16 +207,24 @@ export const useCopilotStore = create<CopilotStoreState>((set, get) => ({
 
     unlisteners.push(
       await listen<CopilotServerStatusEvent>("copilot://status", (e) => {
-        if (e.payload.status === "Stopped") {
+        const lower = e.payload.status.toLowerCase();
+        const msg = e.payload.message?.trim() || null;
+        if (lower === "stopped") {
           set((prev) => ({
             status: prev.status
               ? {
                   ...prev.status,
                   running: false,
-                  error: e.payload.message ?? prev.status.error,
+                  error: msg ?? prev.status.error,
                 }
               : prev.status,
           }));
+        } else if (lower === "inactive" || lower === "warning" || lower === "error") {
+          if (msg) {
+            set({ inlineStatusMessage: msg });
+          }
+        } else if (lower === "normal") {
+          set({ inlineStatusMessage: null });
         }
       })
     );
@@ -390,6 +401,10 @@ export const useCopilotStore = create<CopilotStoreState>((set, get) => ({
 
   toggleInlinePaused: () => {
     set((prev) => ({ inlinePaused: !prev.inlinePaused }));
+  },
+
+  setInlineStatusMessage: (message) => {
+    set({ inlineStatusMessage: message });
   },
 
   setThreadIncludeScript: (tabId, include) => {

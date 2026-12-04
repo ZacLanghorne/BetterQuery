@@ -40,6 +40,7 @@ import { useSettingsStore } from "../../store/useSettingsStore";
 import { useToastStore } from "../../store/useToastStore";
 import { useWorkspaceStore } from "../../store/useWorkspaceStore";
 import type { SearchHit } from "../../types/ipc";
+import { MarkdownProse } from "./MarkdownProse";
 
 interface CopilotChatPanelProps {
   onOpenCopilotSettings: () => void;
@@ -59,10 +60,12 @@ export function CopilotChatPanel({
     chatOpen,
     chatWidth,
     inlinePaused,
+    inlineStatusMessage,
     threadsByTabId,
     setChatWidth,
     toggleChat,
     toggleInlinePaused,
+    setInlineStatusMessage,
     installEngine,
     initiateSignIn,
     confirmSignIn,
@@ -342,14 +345,7 @@ export function CopilotChatPanel({
       <div className="space-y-2 text-xs leading-relaxed">
         {segments.map((seg, i) => {
           if (seg.kind === "prose") {
-            return (
-              <div
-                key={`prose-${i}`}
-                className="whitespace-pre-wrap text-zinc-200 select-text"
-              >
-                {seg.text}
-              </div>
-            );
+            return <MarkdownProse key={`prose-${i}`} text={seg.text} />;
           }
 
           const isSql =
@@ -523,6 +519,23 @@ export function CopilotChatPanel({
             </button>
           </div>
         </div>
+
+        {/* Compact Inline Status Warning (e.g. Enterprise content exclusion or proxy issue) */}
+        {isSignedIn && inlineStatusMessage && (
+          <div className="flex items-start justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+            <span className="min-w-0 break-words">
+              <strong>Inline suggestions:</strong> {inlineStatusMessage}
+            </span>
+            <button
+              type="button"
+              onClick={() => setInlineStatusMessage(null)}
+              title="Dismiss"
+              className="shrink-0 rounded p-0.5 text-amber-300/80 hover:bg-amber-500/20 hover:text-amber-100"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        )}
 
         {/* Setup / Sign-in View vs Active Chat */}
         {!isSignedIn ? (

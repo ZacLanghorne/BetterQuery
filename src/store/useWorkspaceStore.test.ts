@@ -56,6 +56,12 @@ describe("useWorkspaceStore", () => {
       rightTabId: null,
       paneByTabId: {},
       initialized: false,
+      sessionEnabled: false,
+      sessionId: null,
+      sessionLocation: null,
+      sessionLocked: false,
+      sessionAborting: false,
+      sessionExpired: false,
       preferredSessionMode: false,
       preferredLocation: "US",
       pendingGuardConfirmation: null,
@@ -94,21 +100,24 @@ describe("useWorkspaceStore", () => {
     expect(state.tabs[0].rowLimit).toBe(500);
   });
 
-  it("locks location when session begins, inherits session mode across new tabs, and unlocks on endTabSession", async () => {
+  it("persists session mode and active session across existing and newly opened tabs", async () => {
     await useWorkspaceStore.getState().initTabs("p1", "US");
     const tab1Id = useWorkspaceStore.getState().activeTabId;
+    const tab2Id = await useWorkspaceStore.getState().createTab("SELECT 2");
 
     useWorkspaceStore.getState().setTabLocation(tab1Id, "EU");
     useWorkspaceStore.getState().toggleTabSessionMode(tab1Id);
+    // Session mode arms across already-open tabs too
     expect(useWorkspaceStore.getState().tabs[0].sessionEnabled).toBe(true);
+    expect(useWorkspaceStore.getState().tabs[1].sessionEnabled).toBe(true);
 
     // New tab created in the same runtime inherits Session Mode & location
-    const tab2Id = await useWorkspaceStore.getState().createTab("SELECT 2");
-    const tab2 = useWorkspaceStore.getState().tabs.find((t) => t.id === tab2Id)!;
-    expect(tab2.sessionEnabled).toBe(true);
-    expect(tab2.location).toBe("EU");
+    const tab3Id = await useWorkspaceStore.getState().createTab("SELECT 3");
+    const tab3 = useWorkspaceStore.getState().tabs.find((t) => t.id === tab3Id)!;
+    expect(tab3.sessionEnabled).toBe(true);
+    expect(tab3.location).toBe("EU");
 
-    // Execute in tab 1 -> returns sessionId and locks location
+    // Execute in tab 1 -> returns sessionId and propagates session across ALL tabs
     vi.mocked(tauriApi.executeQuery).mockResolvedValueOnce({
       resultId: "res_1",
       jobId: "bq_1",
@@ -131,23 +140,73 @@ describe("useWorkspaceStore", () => {
     });
 
     await useWorkspaceStore.getState().executeQuery(tab1Id);
-    const updatedTab1 = useWorkspaceStore.getState().tabs.find((t) => t.id === tab1Id)!;
-    expect(updatedTab1.sessionId).toBe("sess_xyz_123");
-    expect(updatedTab1.sessionLocked).toBe(true);
+    for (const tid of [tab1Id, tab2Id, tab3Id]) {
+      const t = useWorkspaceStore.getState().tabs.find((x) => x.id === tid)!;
+      expect(t.sessionId).toBe("sess_xyz_123");
+      expect(t.sessionLocked).toBe(true);
+      expect(t.location).toBe("EU");
+    }
 
-    // Attempting to change location while locked is ignored
-    useWorkspaceStore.getState().setTabLocation(tab1Id, "US");
+    // Attempting to change location while locked is ignored on any tab
+    useWorkspaceStore.getState().setTabLocation(tab2Id, "US");
     expect(
-      useWorkspaceStore.getState().tabs.find((t) => t.id === tab1Id)!.location
+      useWorkspaceStore.getState().tabs.find((t) => t.id === tab2Id)!.location
     ).toBe("EU");
 
-    // End session unlocks location and clears sessionId
-    await useWorkspaceStore.getState().endTabSession(tab1Id);
-    const endedTab1 = useWorkspaceStore.getState().tabs.find((t) => t.id === tab1Id)!;
+    // Dry-run and query execution from tab 2 reuse the shared sessionId without creating a new session
+    await useWorkspaceStore.getState().triggerDryRun(tab2Id);
+    expect(tauriApi.dryRunQuery).toHaveBeenLastCalledWith({
+      sql: "SELECT 2",
+      location: "EU",
+      sessionId: "sess_xyz_123",
+    });
+
+    vi.mocked(tauriApi.executeQuery).mockResolvedValueOnce({
+      resultId: "res_2",
+      jobId: "bq_2",
+      billingProjectId: "proj",
+      location: "EU",
+      sessionId: "sess_xyz_123",
+      elapsedMs: 80,
+      totalBytesProcessed: 0,
+      totalBytesBilled: 0,
+      cacheHit: false,
+      estimatedCostUsd: 0,
+      statementType: "SELECT",
+      consoleUrl: "https://console.cloud.google.com",
+      schema: [],
+      rows: [],
+      totalRows: 0,
+      loadedRows: 0,
+      truncated: false,
+      appliedRowLimit: null,
+    });
+    await useWorkspaceStore.getState().executeQuery(tab2Id);
+    expect(tauriApi.executeQuery).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        tabId: tab2Id,
+        location: "EU",
+        createSession: false,
+        sessionId: "sess_xyz_123",
+      })
+    );
+
+    // Closing tab 1 does NOT abort the shared session
+    await useWorkspaceStore.getState().closeTab(tab1Id);
+    expect(tauriApi.abortSession).not.toHaveBeenCalled();
+    expect(
+      useWorkspaceStore.getState().tabs.find((t) => t.id === tab2Id)!.sessionId
+    ).toBe("sess_xyz_123");
+
+    // End session from tab 2 aborts once and clears session state across all remaining tabs
+    await useWorkspaceStore.getState().endTabSession(tab2Id);
+    expect(tauriApi.abortSession).toHaveBeenCalledTimes(1);
     expect(tauriApi.abortSession).toHaveBeenCalledWith("sess_xyz_123", "EU");
-    expect(endedTab1.sessionId).toBeNull();
-    expect(endedTab1.sessionLocked).toBe(false);
-    expect(endedTab1.sessionEnabled).toBe(false);
+    for (const t of useWorkspaceStore.getState().tabs) {
+      expect(t.sessionId).toBeNull();
+      expect(t.sessionLocked).toBe(false);
+      expect(t.sessionEnabled).toBe(false);
+    }
   });
 
   it("executes only the statement under cursor when nothing is highlighted, or selection when highlighted", async () => {
@@ -552,5 +611,92 @@ describe("useWorkspaceStore", () => {
     expect(state.activePane).toBe("right");
     expect(state.rightTabId).toBe(firstId);
     expect(state.leftTabId).toBe(thirdId);
+  });
+
+  it("opens each SELECT child result of a SCRIPT job into its own result tab", async () => {
+    await useWorkspaceStore.getState().initTabs("p1", "US");
+    const tabId = useWorkspaceStore.getState().activeTabId;
+    useWorkspaceStore.getState().setTabSql(tabId, "SELECT 1 AS a;\nSELECT 2 AS b;");
+
+    vi.mocked(tauriApi.executeQuery).mockResolvedValueOnce({
+      resultId: "res_child_1",
+      jobId: "bq_parent",
+      billingProjectId: "proj",
+      location: "US",
+      sessionId: null,
+      elapsedMs: 120,
+      totalBytesProcessed: 0,
+      totalBytesBilled: 0,
+      cacheHit: false,
+      estimatedCostUsd: 0,
+      statementType: "SCRIPT",
+      consoleUrl: "https://console.cloud.google.com",
+      schema: [{ name: "a", fieldType: "INT64", mode: "NULLABLE", fields: [] }],
+      rows: [[1]],
+      totalRows: 2,
+      loadedRows: 1,
+      truncated: false,
+      appliedRowLimit: null,
+      childResults: [
+        {
+          resultId: "res_child_1",
+          jobId: "bq_child_1",
+          billingProjectId: "proj",
+          location: "US",
+          sessionId: null,
+          elapsedMs: 40,
+          totalBytesProcessed: 0,
+          totalBytesBilled: 0,
+          cacheHit: false,
+          estimatedCostUsd: 0,
+          statementType: "SELECT",
+          consoleUrl: "https://console.cloud.google.com",
+          schema: [{ name: "a", fieldType: "INT64", mode: "NULLABLE", fields: [] }],
+          rows: [[1]],
+          totalRows: 1,
+          loadedRows: 1,
+          truncated: false,
+          appliedRowLimit: null,
+          querySql: "SELECT 1 AS a;",
+        },
+        {
+          resultId: "res_child_2",
+          jobId: "bq_child_2",
+          billingProjectId: "proj",
+          location: "US",
+          sessionId: null,
+          elapsedMs: 50,
+          totalBytesProcessed: 0,
+          totalBytesBilled: 0,
+          cacheHit: false,
+          estimatedCostUsd: 0,
+          statementType: "SELECT",
+          consoleUrl: "https://console.cloud.google.com",
+          schema: [{ name: "b", fieldType: "INT64", mode: "NULLABLE", fields: [] }],
+          rows: [[2]],
+          totalRows: 1,
+          loadedRows: 1,
+          truncated: false,
+          appliedRowLimit: null,
+          querySql: "SELECT 2 AS b;",
+        },
+      ],
+    });
+
+    await useWorkspaceStore.getState().executeQuery(tabId, "all");
+    const state = useWorkspaceStore.getState();
+    expect(state.resultTabs).toHaveLength(2);
+    expect(state.resultTabs[0]).toMatchObject({
+      id: "res_child_1",
+      label: "Result 1",
+      sql: "SELECT 1 AS a;",
+    });
+    expect(state.resultTabs[1]).toMatchObject({
+      id: "res_child_2",
+      label: "Result 2",
+      sql: "SELECT 2 AS b;",
+    });
+    expect(state.activeResultTabId).toBe("res_child_1");
+    expect(state.nextResultNumber).toBe(3);
   });
 });

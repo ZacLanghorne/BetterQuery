@@ -49,6 +49,7 @@ import {
   collapseRecordKeyAndDescendants,
   collectAllExpandableKeys,
   computeDefaultColumnWidth,
+  computeMaxSampledValueWidth,
   extractCellValue,
   formatColumnTypeLabel,
   hasAnyExpandableRecord,
@@ -506,10 +507,16 @@ export function VirtualDataGrid({
 
       const leaf = node;
       const badgeLabel = formatColumnTypeLabel(leaf.schema, leaf.expandable);
+      const valueWidth = computeMaxSampledValueWidth(
+        result.rows,
+        leaf.rootColIdx,
+        leaf.fieldPath,
+        leaf.schema
+      );
       const defaultSize = computeDefaultColumnWidth(
         leaf.displayName,
         badgeLabel,
-        { expandable: leaf.expandable }
+        { expandable: leaf.expandable, valueWidth }
       );
 
       return {
@@ -572,6 +579,7 @@ export function VirtualDataGrid({
     expandRecord,
     handleHeaderSort,
     projectedTree,
+    result.rows,
     sortDir,
     sortTarget?.key,
   ]);

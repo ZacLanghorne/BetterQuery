@@ -8,6 +8,7 @@ use tokio::process::{Child, ChildStdin};
 use tokio::sync::{mpsc, oneshot, Mutex};
 
 pub type NotificationHandler = Arc<dyn Fn(String, Value) + Send + Sync>;
+pub type ServerRequestHandler = Arc<dyn Fn(String, Value) -> Value + Send + Sync>;
 type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 
 pub fn encode_lsp_message(payload: &Value) -> Result<Vec<u8>, String> {
@@ -92,6 +93,7 @@ impl LspClient {
     pub fn from_child(
         mut child: Child,
         on_notification: NotificationHandler,
+        on_server_request: ServerRequestHandler,
         on_exit: Arc<dyn Fn(Option<String>) + Send + Sync>,
     ) -> Result<Self, String> {
         let stdin = child
@@ -172,11 +174,8 @@ impl LspClient {
                             }
                             // Server-to-client request: answer immediately so server never stalls
                             (Some(id), Some(req_method)) => {
-                                let reply_result = match req_method.as_str() {
-                                    "workspace/configuration" => json!([]),
-                                    "window/showMessageRequest" => Value::Null,
-                                    _ => Value::Null,
-                                };
+                                let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                                let reply_result = on_server_request(req_method, params);
                                 let _ = reply_tx.send(json!({
                                     "jsonrpc": "2.0",
                                     "id": id,

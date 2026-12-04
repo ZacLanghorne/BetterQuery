@@ -163,6 +163,8 @@ export interface QueryExecutionResult {
   loadedRows: number;
   truncated: boolean;
   appliedRowLimit: number | null;
+  querySql?: string | null;
+  childResults?: QueryExecutionResult[];
 }
 
 export interface SessionAbortResult {

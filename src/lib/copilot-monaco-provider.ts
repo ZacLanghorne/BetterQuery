@@ -7,10 +7,11 @@ import { extractPrefetchableTables } from "./bq-sql-context";
 import { BIGQUERY_LANGUAGE_ID } from "./bq-sql-language";
 import {
   buildInlineDocumentUri,
+  isBenignInlineError,
   normalizeInlineSuggestionText,
   shouldRequestInlineCompletion,
 } from "./copilot-inline";
-import { tauriApi } from "./tauri-api";
+import { normalizeIpcError, tauriApi } from "./tauri-api";
 
 let registered = false;
 const modelTabIdMap = new WeakMap<monaco.editor.ITextModel, string>();
@@ -104,7 +105,8 @@ export function registerCopilotInlineProvider(): void {
         }
 
         const tabId = resolveTabIdForModel(model);
-        const uri = buildInlineDocumentUri(tabId);
+        const tab = useWorkspaceStore.getState().tabs.find((t) => t.id === tabId);
+        const uri = buildInlineDocumentUri(tabId, tab?.filePath);
         const version = model.getVersionId();
         const billingProjectId =
           useAuthStore.getState().profile?.billingProjectId;
@@ -141,6 +143,10 @@ export function registerCopilotInlineProvider(): void {
             tabSize: settings.editorTabSize || 2,
             insertSpaces: true,
           });
+
+          if (useCopilotStore.getState().inlineStatusMessage) {
+            useCopilotStore.getState().setInlineStatusMessage(null);
+          }
 
           if (token.isCancellationRequested) {
             return { items: [] };
@@ -185,14 +191,21 @@ export function registerCopilotInlineProvider(): void {
             items,
             enableForwardStability: true,
           };
-        } catch {
+        } catch (err) {
+          const msg = normalizeIpcError(err).message;
+          if (msg && !isBenignInlineError(msg)) {
+            useCopilotStore.getState().setInlineStatusMessage(msg);
+          }
           return { items: [] };
         }
       },
 
       handlePartialAccept: (_completions, item, acceptedCharacters) => {
+        const ws = useWorkspaceStore.getState();
+        const activeTab = ws.tabs.find((t) => t.id === ws.activeTabId);
         const uri = buildInlineDocumentUri(
-          useWorkspaceStore.getState().activeTabId || "default"
+          ws.activeTabId || "default",
+          activeTab?.filePath
         );
         void tauriApi
           .copilotNotifyAccepted({

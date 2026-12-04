@@ -5,6 +5,7 @@ import {
   collapseRecordKeyAndDescendants,
   collectAllExpandableKeys,
   computeDefaultColumnWidth,
+  computeMaxSampledValueWidth,
   extractCellValue,
   extractRepeatedRecordTable,
   formatColumnTypeLabel,
@@ -175,6 +176,71 @@ describe("result-columns", () => {
     // Extremely long expression names cap cleanly
     expect(
       computeDefaultColumnWidth("a".repeat(120), "STRING")
+    ).toBe(MAX_AUTO_RESULT_COLUMN_WIDTH);
+  });
+
+  it("sizes columns to max(column name, sampled cell values) up to the sensible cap", () => {
+    const schema: ColumnSchema[] = [
+      { name: "id", fieldType: "STRING", mode: "NULLABLE", fields: [] },
+      { name: "very_long_descriptive_column_name", fieldType: "INT64", mode: "NULLABLE", fields: [] },
+      { name: "ts", fieldType: "TIMESTAMP", mode: "NULLABLE", fields: [] },
+      SAMPLE_SCHEMA[1], // nested address record
+      { name: "blob", fieldType: "STRING", mode: "NULLABLE", fields: [] },
+    ];
+    const rows = [
+      [
+        "550e8400-e29b-41d4-a716-446655440000",
+        1,
+        "1700000000.123",
+        { city: "San Francisco", geo: { lat: 37.7749, lng: -122.4194 } },
+        "x".repeat(400),
+      ],
+      [
+        "abc",
+        2,
+        "2026-12-01 10:20:30 UTC",
+        { city: "Paris", geo: { lat: 48.8566, lng: 2.3522 } },
+        "short",
+      ],
+    ];
+
+    // Short column name + 36-char UUID expands to fit UUID instead of clamping to 90px
+    const idValueWidth = computeMaxSampledValueWidth(rows, 0, [], schema[0]);
+    const idColWidth = computeDefaultColumnWidth("id", "STRING", {
+      valueWidth: idValueWidth,
+    });
+    expect(idColWidth).toBeGreaterThanOrEqual(290);
+    expect(idColWidth).toBeLessThan(MAX_AUTO_RESULT_COLUMN_WIDTH);
+
+    // Long column name + short value keeps the column name width
+    const namedValueWidth = computeMaxSampledValueWidth(rows, 1, [], schema[1]);
+    const namedColWidth = computeDefaultColumnWidth(
+      "very_long_descriptive_column_name",
+      "INT64",
+      { valueWidth: namedValueWidth }
+    );
+    expect(namedColWidth).toBe(
+      computeDefaultColumnWidth("very_long_descriptive_column_name", "INT64")
+    );
+
+    // Numeric epoch TIMESTAMP uses formatted UTC length
+    const tsValueWidth = computeMaxSampledValueWidth(rows, 2, [], schema[2]);
+    const tsColWidth = computeDefaultColumnWidth("ts", "TIMESTAMP", {
+      valueWidth: tsValueWidth,
+    });
+    expect(tsColWidth).toBeGreaterThanOrEqual(210);
+
+    // Expanded nested RECORD field measures values along fieldPath
+    const citySchema = schema[3].fields[0];
+    const cityValueWidth = computeMaxSampledValueWidth(rows, 3, ["city"], citySchema);
+    expect(
+      computeDefaultColumnWidth("city", "STRING", { valueWidth: cityValueWidth })
+    ).toBeGreaterThan(computeDefaultColumnWidth("city", "STRING"));
+
+    // Huge string values clamp to MAX_AUTO_RESULT_COLUMN_WIDTH
+    const blobValueWidth = computeMaxSampledValueWidth(rows, 4, [], schema[4]);
+    expect(
+      computeDefaultColumnWidth("blob", "STRING", { valueWidth: blobValueWidth })
     ).toBe(MAX_AUTO_RESULT_COLUMN_WIDTH);
   });
 });

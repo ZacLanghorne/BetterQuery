@@ -98,8 +98,8 @@ export function FavouritesSection() {
 
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
-  // Scoped expansion state independent from ResourceTree below
-  const [collapsedFolders, setCollapsedFolders] = useState<
+  // Scoped expansion state independent from ResourceTree below (folders default to collapsed)
+  const [expandedFolders, setExpandedFolders] = useState<
     Record<string, boolean>
   >({});
   const [expandedNodes, setExpandedNodes] = useState<Record<string, boolean>>(
@@ -181,17 +181,17 @@ export function FavouritesSection() {
 
   const allFoldersCollapsed =
     favouriteFolders.length > 0 &&
-    favouriteFolders.every((f) => Boolean(collapsedFolders[f.id]));
+    favouriteFolders.every((f) => !expandedFolders[f.id]);
 
   const toggleAllFolders = () => {
     if (allFoldersCollapsed) {
-      setCollapsedFolders({});
-    } else {
       const next: Record<string, boolean> = {};
       for (const f of favouriteFolders) {
         next[f.id] = true;
       }
-      setCollapsedFolders(next);
+      setExpandedFolders(next);
+    } else {
+      setExpandedFolders({});
     }
   };
 
@@ -288,7 +288,7 @@ export function FavouritesSection() {
   const startNewFolder = (parentId: string | null, moveFavId: string | null = null) => {
     cancelEditRef.current = false;
     if (parentId) {
-      setCollapsedFolders((prev) => ({ ...prev, [parentId]: false }));
+      setExpandedFolders((prev) => ({ ...prev, [parentId]: true }));
     }
     setPendingMoveFavId(moveFavId);
     setCreatingParentId(parentId);
@@ -310,9 +310,9 @@ export function FavouritesSection() {
 
     try {
       const folder = await createFavouriteFolder(name, parentId);
-      setCollapsedFolders((prev) => ({ ...prev, [folder.id]: false }));
+      setExpandedFolders((prev) => ({ ...prev, [folder.id]: true }));
       if (parentId) {
-        setCollapsedFolders((prev) => ({ ...prev, [parentId]: false }));
+        setExpandedFolders((prev) => ({ ...prev, [parentId]: true }));
       }
       if (moveTarget) {
         await moveFavourite(moveTarget, folder.id);
@@ -398,7 +398,7 @@ export function FavouritesSection() {
       try {
         await moveFavourite(favId, targetFolderId);
         if (targetFolderId) {
-          setCollapsedFolders((prev) => ({ ...prev, [targetFolderId]: false }));
+          setExpandedFolders((prev) => ({ ...prev, [targetFolderId]: true }));
         }
       } catch (err) {
         showToast(String(err), "error");
@@ -418,7 +418,7 @@ export function FavouritesSection() {
       try {
         await moveFavouriteFolder(folderId, targetFolderId);
         if (targetFolderId) {
-          setCollapsedFolders((prev) => ({ ...prev, [targetFolderId]: false }));
+          setExpandedFolders((prev) => ({ ...prev, [targetFolderId]: true }));
         }
       } catch (err) {
         showToast(String(err), "error");
@@ -492,9 +492,9 @@ export function FavouritesSection() {
                   ),
                 onSelect: async () => {
                   await moveFavouriteFolder(folder.id, opt.folder.id);
-                  setCollapsedFolders((prev) => ({
+                  setExpandedFolders((prev) => ({
                     ...prev,
-                    [opt.folder.id]: false,
+                    [opt.folder.id]: true,
                   }));
                 },
               })),
@@ -659,9 +659,9 @@ export function FavouritesSection() {
               ),
             onSelect: async () => {
               await moveFavourite(fav.id, opt.folder.id);
-              setCollapsedFolders((prev) => ({
+              setExpandedFolders((prev) => ({
                 ...prev,
-                [opt.folder.id]: false,
+                [opt.folder.id]: true,
               }));
             },
           })),
@@ -1556,7 +1556,7 @@ export function FavouritesSection() {
     const { folder, children, items, totalItemCount } = node;
     const isFolderCollapsed = isFiltered
       ? false
-      : Boolean(collapsedFolders[folder.id]);
+      : !expandedFolders[folder.id];
     const isFolderEditing = editingFolderId === folder.id;
     const isDropTarget = dragOverTarget === folder.id;
     const paddingLeft = depth * 12 + 8;
@@ -1611,7 +1611,7 @@ export function FavouritesSection() {
           style={{ paddingLeft }}
           onClick={() => {
             if (!isFolderEditing) {
-              setCollapsedFolders((prev) => ({
+              setExpandedFolders((prev) => ({
                 ...prev,
                 [folder.id]: !prev[folder.id],
               }));

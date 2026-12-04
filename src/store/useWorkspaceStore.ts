@@ -113,6 +113,53 @@ export interface ResultTabEntry {
   createdAt: number;
 }
 
+export interface SharedSessionSlice {
+  sessionEnabled: boolean;
+  sessionId: string | null;
+  sessionLocation: string | null;
+  sessionLocked: boolean;
+  sessionAborting: boolean;
+  sessionExpired: boolean;
+}
+
+const EMPTY_SHARED_SESSION: SharedSessionSlice = {
+  sessionEnabled: false,
+  sessionId: null,
+  sessionLocation: null,
+  sessionLocked: false,
+  sessionAborting: false,
+  sessionExpired: false,
+};
+
+function getSharedSessionSlice(state: WorkspaceState): SharedSessionSlice {
+  return {
+    sessionEnabled: state.sessionEnabled,
+    sessionId: state.sessionId,
+    sessionLocation: state.sessionLocation,
+    sessionLocked: state.sessionLocked,
+    sessionAborting: state.sessionAborting,
+    sessionExpired: state.sessionExpired,
+  };
+}
+
+function applySharedSessionToTab(
+  tab: TabRuntimeState,
+  shared: SharedSessionSlice
+): TabRuntimeState {
+  return {
+    ...tab,
+    sessionEnabled: shared.sessionEnabled,
+    sessionId: shared.sessionId,
+    sessionLocked: shared.sessionLocked,
+    sessionAborting: shared.sessionAborting,
+    sessionExpired: shared.sessionExpired,
+    location:
+      shared.sessionLocked && shared.sessionLocation
+        ? shared.sessionLocation
+        : tab.location,
+  };
+}
+
 interface WorkspaceState {
   tabs: TabRuntimeState[];
   activeTabId: string;
@@ -122,7 +169,13 @@ interface WorkspaceState {
   rightTabId: string | null;
   paneByTabId: Record<string, EditorPane>;
   initialized: boolean;
-  // Session Mode preference persists across tabs in memory, not across restarts
+  // Shared workspace session state persists across tabs in memory, not across restarts
+  sessionEnabled: boolean;
+  sessionId: string | null;
+  sessionLocation: string | null;
+  sessionLocked: boolean;
+  sessionAborting: boolean;
+  sessionExpired: boolean;
   preferredSessionMode: boolean;
   preferredLocation: string;
   pendingGuardConfirmation: GuardConfirmationState | null;
@@ -194,28 +247,43 @@ interface WorkspaceState {
 
 const saveTimers = new Map<string, number>();
 
-function appendResultTabState(
+function appendResultTabsState(
   prev: WorkspaceState,
   sourceTabId: string,
-  sql: string,
-  result: QueryExecutionResult
+  fallbackSql: string,
+  results: QueryExecutionResult[]
 ): Pick<
   WorkspaceState,
   "resultTabs" | "activeResultTabId" | "resultsPanelView" | "nextResultNumber"
 > {
+  if (results.length === 0) {
+    return {
+      resultTabs: prev.resultTabs,
+      activeResultTabId: prev.activeResultTabId,
+      resultsPanelView: "results",
+      nextResultNumber: prev.nextResultNumber,
+    };
+  }
   const configuredMax = useSettingsStore.getState().settings.maxResultTabs;
   const maxTabs = Math.max(5, Math.min(50, configuredMax || 20));
-  const num = prev.nextResultNumber;
-  const entry: ResultTabEntry = {
-    id: result.resultId,
-    number: num,
-    label: `Result ${num}`,
-    sourceTabId,
-    sql,
-    result,
-    createdAt: Date.now(),
-  };
-  const nextTabs = [...prev.resultTabs, entry];
+  let num = prev.nextResultNumber;
+  const now = Date.now();
+  const newEntries: ResultTabEntry[] = results.map((result, idx) => {
+    const sql = result.querySql?.trim() ? result.querySql : fallbackSql;
+    const entry: ResultTabEntry = {
+      id: result.resultId,
+      number: num,
+      label: `Result ${num}`,
+      sourceTabId,
+      sql,
+      result,
+      createdAt: now + idx,
+    };
+    num += 1;
+    return entry;
+  });
+
+  const nextTabs = [...prev.resultTabs, ...newEntries];
   while (nextTabs.length > maxTabs) {
     const dropped = nextTabs.shift();
     if (dropped) {
@@ -224,9 +292,9 @@ function appendResultTabState(
   }
   return {
     resultTabs: nextTabs,
-    activeResultTabId: entry.id,
+    activeResultTabId: newEntries[0].id,
     resultsPanelView: "results",
-    nextResultNumber: num + 1,
+    nextResultNumber: num,
   };
 }
 
@@ -306,8 +374,13 @@ function makeTabId(): string {
 
 function toRuntimeTab(
   persisted: WorkspaceTab,
-  sessionEnabled = false
+  shared: Partial<SharedSessionSlice> = EMPTY_SHARED_SESSION
 ): TabRuntimeState {
+  const sessionLocked = Boolean(shared.sessionLocked && shared.sessionId);
+  const location =
+    sessionLocked && shared.sessionLocation
+      ? shared.sessionLocation
+      : persisted.location || "US";
   return {
     id: persisted.id,
     profileId: persisted.profileId,
@@ -317,16 +390,16 @@ function toRuntimeTab(
     filePath: persisted.filePath ?? null,
     fileModifiedAt: null,
     sortOrder: persisted.sortOrder,
-    location: persisted.location || "US",
+    location,
     maxBytesBilled: persisted.maxBytesBilled,
     rowLimit: persisted.rowLimit ?? null,
     selectionSql: "",
     cursorOffset: 0,
-    sessionEnabled,
-    sessionId: null,
-    sessionLocked: false,
-    sessionAborting: false,
-    sessionExpired: false,
+    sessionEnabled: Boolean(shared.sessionEnabled),
+    sessionId: shared.sessionId ?? null,
+    sessionLocked,
+    sessionAborting: Boolean(shared.sessionAborting),
+    sessionExpired: Boolean(shared.sessionExpired),
     running: false,
     cancelling: false,
     runError: null,
@@ -411,6 +484,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   rightTabId: null,
   paneByTabId: {},
   initialized: false,
+  ...EMPTY_SHARED_SESSION,
   preferredSessionMode: false,
   preferredLocation: "US",
   pendingGuardConfirmation: null,
@@ -428,7 +502,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         // Sessions never persist across restarts
         const runtime = await Promise.all(
           loaded.map(async (t) => {
-            const rt = toRuntimeTab(t, false);
+            const rt = toRuntimeTab(t, EMPTY_SHARED_SESSION);
             if (rt.filePath) {
               try {
                 const disk = await tauriApi.fsReadFile(rt.filePath);
@@ -453,6 +527,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           tabs: runtime,
           ...splitPatch(reconciled),
           initialized: true,
+          ...EMPTY_SHARED_SESSION,
           preferredSessionMode: false,
           preferredLocation: loc,
         });
@@ -476,7 +551,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       isActive: true,
       updatedAt: Math.floor(Date.now() / 1000),
     };
-    const initialRuntime = toRuntimeTab(initialPersisted, false);
+    const initialRuntime = toRuntimeTab(initialPersisted, EMPTY_SHARED_SESSION);
     const initialSplit = createInitialSplitState(firstId);
     set({
       tabs: [initialRuntime],
@@ -487,6 +562,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       rightTabId: initialSplit.rightTabId,
       paneByTabId: initialSplit.paneByTabId,
       initialized: true,
+      ...EMPTY_SHARED_SESSION,
       preferredSessionMode: false,
       preferredLocation: loc,
     });
@@ -502,7 +578,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const nextNumber = state.tabs.length + 1;
     const id = makeTabId();
     const profileId = state.tabs[0]?.profileId ?? null;
-    const location = state.preferredLocation || "US";
+    const location =
+      state.sessionLocked && state.sessionLocation
+        ? state.sessionLocation
+        : state.preferredLocation || "US";
     const tabTitle = title ?? `Query ${nextNumber}`;
 
     const persisted: WorkspaceTab = {
@@ -519,7 +598,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       updatedAt: Math.floor(Date.now() / 1000),
     };
 
-    const runtime = toRuntimeTab(persisted, state.preferredSessionMode);
+    const runtime = toRuntimeTab(persisted, getSharedSessionSlice(state));
     set((prev) => {
       const nextTabs = [...prev.tabs, runtime];
       const reconciled = reconcileNewTab(
@@ -553,7 +632,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         : 0;
     const id = makeTabId();
     const profileId = state.tabs[0]?.profileId ?? null;
-    const location = state.preferredLocation || "US";
+    const location =
+      state.sessionLocked && state.sessionLocation
+        ? state.sessionLocation
+        : state.preferredLocation || "US";
 
     const persisted: WorkspaceTab = {
       id,
@@ -570,7 +652,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     };
 
     const runtime: TabRuntimeState = {
-      ...toRuntimeTab(persisted, state.preferredSessionMode),
+      ...toRuntimeTab(persisted, getSharedSessionSlice(state)),
       savedSql: fileData.content,
       fileModifiedAt: fileData.modifiedAt,
     };
@@ -758,9 +840,6 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     if (target.running) {
       void tauriApi.cancelQuery(tabId).catch(() => {});
     }
-    if (target.sessionId) {
-      void tauriApi.abortSession(target.sessionId, target.location).catch(() => {});
-    }
 
     const remaining = state.tabs.filter((t) => t.id !== tabId);
     if (remaining.length === 0) {
@@ -841,8 +920,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     );
     set({
       ...splitPatch(reconciled),
-      preferredLocation: target.location,
-      preferredSessionMode: target.sessionEnabled,
+      preferredLocation:
+        state.sessionLocked && state.sessionLocation
+          ? state.sessionLocation
+          : target.location,
     });
     void tauriApi.tabsSetActive(tabId).catch(() => {});
   },
@@ -859,8 +940,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       ...splitPatch(reconciled),
       ...(target
         ? {
-            preferredLocation: target.location,
-            preferredSessionMode: target.sessionEnabled,
+            preferredLocation:
+              state.sessionLocked && state.sessionLocation
+                ? state.sessionLocation
+                : target.location,
           }
         : {}),
     });
@@ -896,8 +979,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     );
     set({
       ...splitPatch(reconciled),
-      preferredLocation: target.location,
-      preferredSessionMode: target.sessionEnabled,
+      preferredLocation:
+        state.sessionLocked && state.sessionLocation
+          ? state.sessionLocation
+          : target.location,
     });
     if (reconciled.activeTabId) {
       void tauriApi.tabsSetActive(reconciled.activeTabId).catch(() => {});
@@ -917,8 +1002,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       ...splitPatch(reconciled),
       ...(target
         ? {
-            preferredLocation: target.location,
-            preferredSessionMode: target.sessionEnabled,
+            preferredLocation:
+              state.sessionLocked && state.sessionLocation
+                ? state.sessionLocation
+                : target.location,
           }
         : {}),
     });
@@ -966,8 +1053,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   setTabLocation: (tabId, location) => {
-    const tab = get().tabs.find((t) => t.id === tabId);
-    if (!tab || tab.sessionLocked) return;
+    const state = get();
+    const tab = state.tabs.find((t) => t.id === tabId);
+    if (!tab || state.sessionLocked || tab.sessionLocked) return;
     set((prev) => ({
       preferredLocation: location,
       tabs: prev.tabs.map((t) =>
@@ -1005,64 +1093,75 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   toggleTabSessionMode: (tabId) => {
-    const tab = get().tabs.find((t) => t.id === tabId);
-    if (!tab || tab.sessionLocked) return;
-    const nextEnabled = !tab.sessionEnabled;
-    set((prev) => ({
-      preferredSessionMode: nextEnabled,
-      tabs: prev.tabs.map((t) =>
-        t.id === tabId ? { ...t, sessionEnabled: nextEnabled } : t
-      ),
-    }));
+    const state = get();
+    const tab = state.tabs.find((t) => t.id === tabId);
+    if (state.sessionLocked || tab?.sessionLocked) return;
+    const nextEnabled = !state.sessionEnabled;
+    set((prev) => {
+      const nextShared: SharedSessionSlice = {
+        ...getSharedSessionSlice(prev),
+        sessionEnabled: nextEnabled,
+      };
+      return {
+        sessionEnabled: nextEnabled,
+        preferredSessionMode: nextEnabled,
+        tabs: prev.tabs.map((t) => applySharedSessionToTab(t, nextShared)),
+      };
+    });
   },
 
   endTabSession: async (tabId) => {
-    const tab = get().tabs.find((t) => t.id === tabId);
-    if (!tab || !tab.sessionId) return;
+    const state = get();
+    const tab = state.tabs.find((t) => t.id === tabId);
+    const sid = state.sessionId ?? tab?.sessionId;
+    if (!sid) return;
+    const loc =
+      state.sessionLocation ?? tab?.location ?? state.preferredLocation ?? "US";
 
-    set((prev) => ({
-      tabs: prev.tabs.map((t) =>
-        t.id === tabId ? { ...t, sessionAborting: true } : t
-      ),
-    }));
+    set((prev) => {
+      const abortingShared: SharedSessionSlice = {
+        ...getSharedSessionSlice(prev),
+        sessionAborting: true,
+      };
+      return {
+        sessionAborting: true,
+        tabs: prev.tabs.map((t) => applySharedSessionToTab(t, abortingShared)),
+      };
+    });
 
     try {
-      await tauriApi.abortSession(tab.sessionId, tab.location);
+      await tauriApi.abortSession(sid, loc);
     } catch {
-      // Even if remote abort fails (e.g. expired), allow user to reset tab session state
+      // Even if remote abort fails (e.g. expired), allow user to reset session state
     } finally {
       set((prev) => ({
+        ...EMPTY_SHARED_SESSION,
         preferredSessionMode: false,
         tabs: prev.tabs.map((t) =>
-          t.id === tabId
-            ? {
-                ...t,
-                sessionEnabled: false,
-                sessionId: null,
-                sessionLocked: false,
-                sessionAborting: false,
-                sessionExpired: false,
-              }
-            : t
+          applySharedSessionToTab(t, EMPTY_SHARED_SESSION)
         ),
       }));
     }
   },
 
   resetExpiredSession: (tabId) => {
-    set((prev) => ({
-      tabs: prev.tabs.map((t) =>
-        t.id === tabId
-          ? {
-              ...t,
-              sessionId: null,
-              sessionLocked: false,
-              sessionExpired: false,
-              runError: null,
-            }
-          : t
-      ),
-    }));
+    set((prev) => {
+      const nextShared: SharedSessionSlice = {
+        sessionEnabled: prev.sessionEnabled,
+        sessionId: null,
+        sessionLocation: null,
+        sessionLocked: false,
+        sessionAborting: false,
+        sessionExpired: false,
+      };
+      return {
+        ...nextShared,
+        tabs: prev.tabs.map((t) => {
+          const synced = applySharedSessionToTab(t, nextShared);
+          return t.id === tabId ? { ...synced, runError: null } : synced;
+        }),
+      };
+    });
   },
 
   triggerDryRun: async (tabId, sqlOverride) => {
@@ -1099,10 +1198,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }));
 
     try {
+      const latestState = get();
       const resp = await tauriApi.dryRunQuery({
         sql: targetSql,
-        location: tab.location,
-        sessionId: tab.sessionId,
+        location:
+          latestState.sessionLocked && latestState.sessionLocation
+            ? latestState.sessionLocation
+            : tab.location,
+        sessionId: latestState.sessionId ?? tab.sessionId,
       });
       const current = get().tabs.find((t) => t.id === tabId);
       if (!current || current.dryRunSeq !== seq) return;
@@ -1196,7 +1299,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         ? options.overrideRowLimit
         : tab.rowLimit;
 
+    const preRunState = get();
+    const activeSessionId = preRunState.sessionId ?? tab.sessionId;
+    const effectiveLocation =
+      preRunState.sessionLocked && preRunState.sessionLocation
+        ? preRunState.sessionLocation
+        : tab.location;
+    const shouldCreateSession =
+      (preRunState.sessionEnabled || tab.sessionEnabled) && !activeSessionId;
+
     set((prev) => ({
+      sessionExpired: false,
       tabs: prev.tabs.map((t) =>
         t.id === tabId
           ? {
@@ -1206,7 +1319,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
               runError: null,
               sessionExpired: false,
             }
-          : t
+          : t.sessionExpired
+            ? { ...t, sessionExpired: false }
+            : t
       ),
     }));
 
@@ -1214,38 +1329,60 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       const res = await tauriApi.executeQuery({
         tabId,
         sql: sqlToRun,
-        location: tab.location,
+        location: effectiveLocation,
         maxBytesBilled: maxBytesPayload,
         rowLimit: rowLimitPayload,
-        createSession: tab.sessionEnabled && !tab.sessionId,
-        sessionId: tab.sessionId,
+        createSession: shouldCreateSession,
+        sessionId: activeSessionId,
       });
 
-      const resolvedSessionId = res.sessionId ?? tab.sessionId;
+      const resolvedSessionId = res.sessionId ?? activeSessionId;
       const locked = Boolean(resolvedSessionId);
-      set((prev) => ({
-        ...appendResultTabState(prev, tabId, sqlToRun, res),
-        tabs: prev.tabs.map((t) =>
-          t.id === tabId
-            ? {
-                ...t,
-                running: false,
-                cancelling: false,
-                runError: null,
-                result: res,
-                sessionId: resolvedSessionId,
-                sessionLocked: locked,
-                location: res.location ?? t.location,
-              }
-            : t
-        ),
-      }));
+      const resultsToOpen =
+        res.childResults && res.childResults.length > 0 ? res.childResults : [res];
+      const primaryResult = resultsToOpen[0];
+      set((prev) => {
+        const nextSessionLocation = locked
+          ? (res.location ?? prev.sessionLocation ?? effectiveLocation)
+          : prev.sessionLocation;
+        const nextShared: SharedSessionSlice = {
+          sessionEnabled: prev.sessionEnabled || locked,
+          sessionId: resolvedSessionId,
+          sessionLocation: nextSessionLocation,
+          sessionLocked: locked,
+          sessionAborting: false,
+          sessionExpired: false,
+        };
+        return {
+          ...appendResultTabsState(prev, tabId, sqlToRun, resultsToOpen),
+          ...nextShared,
+          preferredSessionMode: nextShared.sessionEnabled,
+          preferredLocation:
+            locked && nextSessionLocation
+              ? nextSessionLocation
+              : prev.preferredLocation,
+          tabs: prev.tabs.map((t) => {
+            const synced = applySharedSessionToTab(t, nextShared);
+            return t.id === tabId
+              ? {
+                  ...synced,
+                  running: false,
+                  cancelling: false,
+                  runError: null,
+                  result: primaryResult,
+                  location: res.location ?? synced.location,
+                }
+              : synced;
+          }),
+        };
+      });
       return res;
     } catch (err) {
       const normalized = normalizeIpcError(err);
       const expired = isSessionExpiredMessage(normalized.message);
       set((prev) => ({
         resultsPanelView: "results",
+        ...(expired ? { sessionExpired: true } : {}),
         tabs: prev.tabs.map((t) =>
           t.id === tabId
             ? {
@@ -1255,7 +1392,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
                 runError: normalized.message,
                 sessionExpired: expired,
               }
-            : t
+            : expired
+              ? { ...t, sessionExpired: true }
+              : t
         ),
       }));
       return null;
@@ -1299,7 +1438,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   setTabPreviewResult: (tabId, result, sql = "") => {
     set((prev) => ({
-      ...appendResultTabState(prev, tabId, sql, result),
+      ...appendResultTabsState(prev, tabId, sql, [result]),
       tabs: prev.tabs.map((t) =>
         t.id === tabId
           ? {
