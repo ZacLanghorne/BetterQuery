@@ -12,6 +12,7 @@ import type {
   CopilotInstallStatusEvent,
   CopilotModelInfo,
   CopilotProgressEvent,
+  CopilotQuotaPayload,
   CopilotServerStatusEvent,
   CopilotSignInInitiateResult,
   CopilotStatusPayload,
@@ -114,6 +115,8 @@ interface CopilotStoreState {
   authError: string | null;
   models: CopilotModelInfo[];
   modelsLoading: boolean;
+  quota: CopilotQuotaPayload | null;
+  quotaLoading: boolean;
 
   chatOpen: boolean;
   chatWidth: number;
@@ -129,6 +132,7 @@ interface CopilotStoreState {
   confirmSignIn: () => Promise<boolean>;
   signOut: () => Promise<void>;
   loadModels: () => Promise<CopilotModelInfo[]>;
+  loadQuota: () => Promise<CopilotQuotaPayload | null>;
   stopEngine: () => Promise<void>;
 
   toggleChat: (force?: boolean) => void;
@@ -185,6 +189,8 @@ export const useCopilotStore = create<CopilotStoreState>((set, get) => ({
   authError: null,
   models: [],
   modelsLoading: false,
+  quota: null,
+  quotaLoading: false,
 
   chatOpen: false,
   chatWidth: readInitialChatWidth(),
@@ -269,6 +275,12 @@ export const useCopilotStore = create<CopilotStoreState>((set, get) => ({
       })
     );
 
+    unlisteners.push(
+      await listen<CopilotQuotaPayload>("copilot://quota", (e) => {
+        set({ quota: e.payload, quotaLoading: false });
+      })
+    );
+
     void get().refreshStatus();
 
     return () => {
@@ -283,6 +295,9 @@ export const useCopilotStore = create<CopilotStoreState>((set, get) => ({
     try {
       const status = await tauriApi.copilotStatus();
       set({ status, statusLoading: false });
+      if (status.authStatus === "OK" && !get().quota) {
+        void get().loadQuota();
+      }
       return status;
     } catch {
       set({ statusLoading: false });
@@ -319,6 +334,7 @@ export const useCopilotStore = create<CopilotStoreState>((set, get) => ({
         set({ pendingDeviceAuth: null });
         await get().refreshStatus();
         void get().loadModels();
+        void get().loadQuota();
       } else {
         set({ pendingDeviceAuth: res });
       }
@@ -347,6 +363,7 @@ export const useCopilotStore = create<CopilotStoreState>((set, get) => ({
       });
       if (ok) {
         void get().loadModels();
+        void get().loadQuota();
       }
       return ok;
     } catch (err) {
@@ -361,7 +378,7 @@ export const useCopilotStore = create<CopilotStoreState>((set, get) => ({
   signOut: async () => {
     try {
       const status = await tauriApi.copilotSignOut();
-      set({ status, pendingDeviceAuth: null, models: [] });
+      set({ status, pendingDeviceAuth: null, models: [], quota: null });
     } catch {
       // ignore
     }
@@ -376,6 +393,18 @@ export const useCopilotStore = create<CopilotStoreState>((set, get) => ({
     } catch {
       set({ modelsLoading: false });
       return [];
+    }
+  },
+
+  loadQuota: async () => {
+    set({ quotaLoading: true });
+    try {
+      const quota = await tauriApi.copilotQuota();
+      set({ quota, quotaLoading: false });
+      return quota;
+    } catch {
+      set({ quotaLoading: false });
+      return null;
     }
   },
 

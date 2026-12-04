@@ -83,6 +83,9 @@ export function applyThemeToDocument(pref: string): EffectiveTheme {
     root.classList.remove("dark", "dark-modern", "light");
     root.classList.add(effective);
   }
+  if (typeof tauriApi?.setWindowTheme === "function") {
+    void Promise.resolve(tauriApi.setWindowTheme(effective)).catch(() => {});
+  }
   return effective;
 }
 

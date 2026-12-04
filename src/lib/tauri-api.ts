@@ -14,6 +14,7 @@ import type {
   CopilotChatSendResult,
   CopilotInlineItem,
   CopilotModelInfo,
+  CopilotQuotaPayload,
   CopilotSignInInitiateResult,
   CopilotStatusPayload,
   DiscoveredProject,
@@ -89,6 +90,7 @@ export const tauriApi = {
       limit,
       search: search ?? null,
     }),
+  setWindowTheme: (theme: string) => invoke<void>("window_set_theme", { theme }),
 
   dryRunQuery: (request: {
     sql: string;
@@ -373,4 +375,5 @@ export const tauriApi = {
     invoke<void>("copilot_chat_cancel", { tabId }),
   copilotChatDestroy: (conversationId: string) =>
     invoke<void>("copilot_chat_destroy", { conversationId }),
+  copilotQuota: () => invoke<CopilotQuotaPayload | null>("copilot_quota"),
 };

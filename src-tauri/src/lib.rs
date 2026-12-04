@@ -8,6 +8,7 @@ pub mod fs_workspace;
 pub mod indexer;
 pub mod results;
 pub mod state;
+pub mod window_theme;
 
 use crate::auth::AuthManager;
 use crate::bigquery::BigQueryClient;
@@ -38,6 +39,12 @@ pub fn run() {
             let db_path = data_dir.join("state.db");
             let db = Database::open_file(&db_path)?;
             let copilot = Arc::new(CopilotManager::new(data_dir));
+            let initial_theme = crate::db::workspace_repo::get_settings(&db)
+                .map(|s| s.theme)
+                .unwrap_or_else(|_| "dark".to_string());
+            if let Some(main_win) = app.get_webview_window("main") {
+                window_theme::apply_window_theme(&main_win, &initial_theme);
+            }
 
             app.manage(AppState {
                 db,
@@ -65,6 +72,7 @@ pub fn run() {
             commands::workspace::tab_delete,
             commands::workspace::tabs_set_active,
             commands::workspace::history_list,
+            commands::workspace::window_set_theme,
             commands::query::query_dry_run,
             commands::query::query_execute,
             commands::query::query_cancel,
@@ -128,6 +136,7 @@ pub fn run() {
             commands::copilot::copilot_chat_send,
             commands::copilot::copilot_chat_cancel,
             commands::copilot::copilot_chat_destroy,
+            commands::copilot::copilot_quota,
         ])
         .run(tauri::generate_context!())
         .expect("error while running BetterQuery");

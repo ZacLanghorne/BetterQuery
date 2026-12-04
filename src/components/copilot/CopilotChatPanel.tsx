@@ -29,6 +29,7 @@ import {
   type CopilotSqlProposal,
   splitMarkdownSegments,
 } from "../../lib/copilot-chat-parser";
+import { summarizeCopilotQuota } from "../../lib/copilot-quota";
 import { formatBytes, formatCostUsd } from "../../lib/format";
 import { tauriApi } from "../../lib/tauri-api";
 import { useAuthStore } from "../../store/useAuthStore";
@@ -57,6 +58,8 @@ export function CopilotChatPanel({
     confirmingSignIn,
     authError,
     models,
+    quota,
+    quotaLoading,
     chatOpen,
     chatWidth,
     inlinePaused,
@@ -70,6 +73,7 @@ export function CopilotChatPanel({
     initiateSignIn,
     confirmSignIn,
     loadModels,
+    loadQuota,
     setThreadIncludeScript,
     setThreadIncludeError,
     toggleAutoTableExcluded,
@@ -135,15 +139,16 @@ export function CopilotChatPanel({
     };
   }, [setChatWidth]);
 
-  // Auto-load models once panel is opened & signed in
+  // Auto-load models & quota once panel is opened & signed in
   useEffect(() => {
-    if (
-      chatOpen &&
-      settings.copilotEnabled &&
-      status?.authStatus === "OK" &&
-      models.length === 0
-    ) {
+    if (!chatOpen || !settings.copilotEnabled || status?.authStatus !== "OK") {
+      return;
+    }
+    if (models.length === 0) {
       void loadModels();
+    }
+    if (!quota && !quotaLoading) {
+      void loadQuota();
     }
   }, [
     chatOpen,
@@ -151,6 +156,9 @@ export function CopilotChatPanel({
     status?.authStatus,
     models.length,
     loadModels,
+    quota,
+    quotaLoading,
+    loadQuota,
   ]);
 
   // Scroll smoothly on new messages
@@ -181,6 +189,7 @@ export function CopilotChatPanel({
     () => buildChatModelPickerState(models),
     [models]
   );
+  const quotaSummary = useMemo(() => summarizeCopilotQuota(quota), [quota]);
 
   if (!chatOpen) return null;
 
@@ -946,9 +955,50 @@ export function CopilotChatPanel({
                   )}
                 </div>
 
-                <div className="flex items-center justify-between text-[10px] text-zinc-500">
-                  <span>Metadata only · Table row data is never sent</span>
-                  {status?.username && <span>@{status.username}</span>}
+                <div className="flex items-center justify-between gap-2 text-[10px] text-zinc-500">
+                  <span className="truncate">Metadata only · Table row data is never sent</span>
+                  <div className="flex shrink-0 items-center gap-2">
+                    {quotaSummary && (
+                      <button
+                        type="button"
+                        onClick={() => void loadQuota()}
+                        disabled={quotaLoading}
+                        title={quotaSummary.tooltip}
+                        className="flex items-center gap-1.5 rounded px-1 py-0.5 text-zinc-400 transition hover:bg-zinc-900 hover:text-zinc-200 disabled:opacity-60"
+                      >
+                        {quotaSummary.percentUsed !== null && (
+                          <span className="h-1.5 w-8 overflow-hidden rounded-full bg-zinc-800">
+                            <span
+                              style={{
+                                width: `${Math.min(100, Math.max(0, quotaSummary.percentUsed))}%`,
+                              }}
+                              className={`block h-full transition-all ${
+                                quotaSummary.tone === "danger"
+                                  ? "bg-rose-400"
+                                  : quotaSummary.tone === "warn"
+                                    ? "bg-amber-400"
+                                    : "bg-emerald-400"
+                              }`}
+                            />
+                          </span>
+                        )}
+                        <span
+                          className={
+                            quotaSummary.tone === "danger"
+                              ? "text-rose-300"
+                              : quotaSummary.tone === "warn"
+                                ? "text-amber-300"
+                                : "text-zinc-400"
+                          }
+                        >
+                          {quotaSummary.compactText}
+                        </span>
+                      </button>
+                    )}
+                    {status?.username && (
+                      <span className="truncate">@{status.username}</span>
+                    )}
+                  </div>
                 </div>
               </div>
             )}

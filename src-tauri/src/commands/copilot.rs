@@ -1,6 +1,7 @@
 use crate::copilot::{
     ChatSendParams, CopilotChatSendResult, CopilotInlineItem, CopilotModelInfo,
-    CopilotSignInInitiateResult, CopilotStatusPayload, InlineCompleteParams, SyncDocParams,
+    CopilotQuotaPayload, CopilotSignInInitiateResult, CopilotStatusPayload, InlineCompleteParams,
+    SyncDocParams,
 };
 use crate::db::workspace_repo::get_settings;
 use crate::error::AppError;
@@ -265,4 +266,13 @@ pub async fn copilot_chat_destroy(
 ) -> Result<(), AppError> {
     state.copilot.chat_destroy(&conversation_id).await;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn copilot_quota(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<CopilotQuotaPayload>, AppError> {
+    let (ent, path, _, _) = load_copilot_runtime_prefs(&state);
+    state.copilot.check_quota(&app, ent, path).await
 }

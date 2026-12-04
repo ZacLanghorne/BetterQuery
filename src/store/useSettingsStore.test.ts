@@ -10,6 +10,7 @@ vi.mock("../lib/tauri-api", () => ({
   tauriApi: {
     getSettings: vi.fn(),
     updateSettings: vi.fn(),
+    setWindowTheme: vi.fn().mockResolvedValue(undefined),
   },
 }));
 
@@ -38,17 +39,21 @@ describe("useSettingsStore theme handling", () => {
     await useSettingsStore.getState().cycleTheme();
     expect(useSettingsStore.getState().settings.theme).toBe("dark-modern");
     expect(useSettingsStore.getState().effectiveTheme).toBe("dark-modern");
+    expect(tauriApi.setWindowTheme).toHaveBeenLastCalledWith("dark-modern");
 
     await useSettingsStore.getState().cycleTheme();
     expect(useSettingsStore.getState().settings.theme).toBe("light");
     expect(useSettingsStore.getState().effectiveTheme).toBe("light");
+    expect(tauriApi.setWindowTheme).toHaveBeenLastCalledWith("light");
 
     await useSettingsStore.getState().cycleTheme();
     expect(useSettingsStore.getState().settings.theme).toBe("system");
     expect(useSettingsStore.getState().effectiveTheme).toBe("dark");
+    expect(tauriApi.setWindowTheme).toHaveBeenLastCalledWith("dark");
 
     await useSettingsStore.getState().cycleTheme();
     expect(useSettingsStore.getState().settings.theme).toBe("dark");
     expect(useSettingsStore.getState().effectiveTheme).toBe("dark");
+    expect(tauriApi.setWindowTheme).toHaveBeenLastCalledWith("dark");
   });
 });

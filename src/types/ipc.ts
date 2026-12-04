@@ -532,3 +532,23 @@ export interface CopilotServerStatusEvent {
   status: string;
   message: string | null;
 }
+
+export interface CopilotQuotaBucket {
+  percentRemaining: number;
+  percentUsed: number;
+  unlimited: boolean;
+  overagePermitted: boolean;
+  overageCount: number | null;
+  entitlement: number | null;
+  used: number | null;
+  quotaRemaining: number | null;
+}
+
+export interface CopilotQuotaPayload {
+  copilotPlan: string | null;
+  resetDate: string | null;
+  tokenBasedBilling: boolean;
+  premiumInteractions: CopilotQuotaBucket | null;
+  chat: CopilotQuotaBucket | null;
+  completions: CopilotQuotaBucket | null;
+}

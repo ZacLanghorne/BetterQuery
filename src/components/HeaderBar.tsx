@@ -11,6 +11,7 @@ import {
   Sparkles,
   Sun,
 } from "lucide-react";
+import { summarizeCopilotQuota } from "../lib/copilot-quota";
 import { useAuthStore } from "../store/useAuthStore";
 import { useCopilotStore } from "../store/useCopilotStore";
 import { useExplorerStore } from "../store/useExplorerStore";
@@ -36,11 +37,14 @@ export function HeaderBar({
   const { setQuickSearchOpen } = useExplorerStore();
   const {
     status: copilotStatus,
+    quota: copilotQuota,
     chatOpen,
     toggleChat,
     inlinePaused,
     threadsByTabId,
   } = useCopilotStore();
+
+  const quotaSummary = summarizeCopilotQuota(copilotQuota);
 
   const anyCopilotStreaming = Object.values(threadsByTabId).some(
     (t) => t.sending
@@ -158,7 +162,7 @@ export function HeaderBar({
               : copilotSignedIn
                 ? inlinePaused
                   ? "GitHub Copilot (inline paused) · Ctrl+Shift+I"
-                  : `GitHub Copilot Ready${copilotStatus?.username ? ` (${copilotStatus.username})` : ""} · Ctrl+Shift+I`
+                  : `GitHub Copilot Ready${copilotStatus?.username ? ` (${copilotStatus.username})` : ""}${quotaSummary ? ` · ${quotaSummary.compactText}` : ""} · Ctrl+Shift+I`
                 : "GitHub Copilot · Ctrl+Shift+I"
           }
           className={`relative rounded-md border p-1.5 transition ${

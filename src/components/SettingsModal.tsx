@@ -25,6 +25,7 @@ import {
   parseCustomFormatterConfig,
 } from "../lib/bq-sql-formatter";
 import { buildChatModelPickerState } from "../lib/copilot-chat-parser";
+import { summarizeCopilotQuota } from "../lib/copilot-quota";
 import { useCopilotStore } from "../store/useCopilotStore";
 import {
   type CopilotInlineTriggerMode,
@@ -228,12 +229,15 @@ export function SettingsModal({
     confirmingSignIn,
     authError: copilotAuthError,
     models: copilotModels,
+    quota: copilotQuota,
+    quotaLoading: copilotQuotaLoading,
     refreshStatus: refreshCopilotStatus,
     installEngine: installCopilotEngine,
     initiateSignIn: initiateCopilotSignIn,
     confirmSignIn: confirmCopilotSignIn,
     signOut: signOutCopilot,
     loadModels: loadCopilotModels,
+    loadQuota: loadCopilotQuota,
     stopEngine: stopCopilotEngine,
   } = useCopilotStore();
 
@@ -300,9 +304,17 @@ export function SettingsModal({
     void refreshCopilotStatus().then((st) => {
       if (st?.authStatus === "OK") {
         void loadCopilotModels();
+        void loadCopilotQuota();
       }
     });
-  }, [openModal, initialCategory, settings, refreshCopilotStatus, loadCopilotModels]);
+  }, [
+    openModal,
+    initialCategory,
+    settings,
+    refreshCopilotStatus,
+    loadCopilotModels,
+    loadCopilotQuota,
+  ]);
 
   useEffect(() => {
     if (!openModal) return;
@@ -325,6 +337,11 @@ export function SettingsModal({
         formatterOptionsFromSettings(draft)
       ),
     [draft]
+  );
+
+  const copilotQuotaSummary = useMemo(
+    () => summarizeCopilotQuota(copilotQuota),
+    [copilotQuota]
   );
 
   if (!openModal) return null;
@@ -1293,25 +1310,90 @@ export function SettingsModal({
                     {copilotStatus?.engineInstalled && (
                       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-3">
                         {copilotStatus.authStatus === "OK" ? (
-                          <>
-                            <div className="flex items-center gap-2 text-emerald-300">
-                              <span className="h-2 w-2 rounded-full bg-emerald-400" />
-                              <span>
-                                Signed in
-                                {copilotStatus.username
-                                  ? ` as ${copilotStatus.username}`
-                                  : ""}
-                              </span>
+                          <div className="w-full space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 text-emerald-300">
+                                <span className="h-2 w-2 rounded-full bg-emerald-400" />
+                                <span>
+                                  Signed in
+                                  {copilotStatus.username
+                                    ? ` as ${copilotStatus.username}`
+                                    : ""}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={copilotQuotaLoading}
+                                  onClick={() => void loadCopilotQuota()}
+                                  title="Refresh Copilot credits & quota"
+                                  className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+                                >
+                                  <RefreshCw
+                                    className={`h-3 w-3 ${copilotQuotaLoading ? "animate-spin" : ""}`}
+                                  />
+                                  <span>Quota</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void signOutCopilot()}
+                                  className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800"
+                                >
+                                  <LogOut className="h-3 w-3" />
+                                  <span>Sign Out</span>
+                                </button>
+                              </div>
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => void signOutCopilot()}
-                              className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800"
-                            >
-                              <LogOut className="h-3 w-3" />
-                              <span>Sign Out</span>
-                            </button>
-                          </>
+
+                            {copilotQuotaSummary && (
+                              <div className="space-y-1.5 rounded border border-zinc-800 bg-zinc-950/70 p-2.5">
+                                <div className="flex items-center justify-between text-[11px]">
+                                  <span className="font-medium text-zinc-200">
+                                    Copilot Quota
+                                    {copilotQuota?.copilotPlan
+                                      ? ` (${copilotQuota.copilotPlan})`
+                                      : ""}
+                                  </span>
+                                  {copilotQuotaSummary.resetDateLabel && (
+                                    <span className="text-[10px] text-zinc-500">
+                                      {copilotQuotaSummary.resetDateLabel}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+                                  {copilotQuotaSummary.buckets.map((b) => (
+                                    <div
+                                      key={b.label}
+                                      className="rounded border border-zinc-800/80 bg-zinc-900/60 px-2 py-1.5"
+                                    >
+                                      <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                                        <span>{b.label}</span>
+                                        <span className="font-mono-code text-zinc-200">
+                                          {b.detail}
+                                        </span>
+                                      </div>
+                                      {!b.unlimited && b.percentUsed !== null && (
+                                        <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-zinc-800">
+                                          <div
+                                            style={{
+                                              width: `${Math.min(100, Math.max(0, b.percentUsed))}%`,
+                                            }}
+                                            className={`h-full transition-all ${
+                                              b.percentUsed >= 90
+                                                ? "bg-rose-400"
+                                                : b.percentUsed >= 70
+                                                  ? "bg-amber-400"
+                                                  : "bg-emerald-400"
+                                            }`}
+                                          />
+                                        </div>
+                                      )}
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+                          </div>
                         ) : pendingDeviceAuth?.userCode ? (
                           <div className="w-full space-y-2 rounded border border-sky-500/30 bg-sky-500/10 p-2.5">
                             <div className="text-[11px] text-sky-200">

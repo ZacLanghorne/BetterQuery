@@ -52,3 +52,9 @@ pub async fn history_list(
 ) -> Result<Vec<QueryHistoryEntry>, AppError> {
     list_query_history(&state.db, limit.unwrap_or(100), search.as_deref())
 }
+
+#[tauri::command]
+pub fn window_set_theme(window: tauri::WebviewWindow, theme: String) -> Result<(), AppError> {
+    crate::window_theme::apply_window_theme(&window, &theme);
+    Ok(())
+}

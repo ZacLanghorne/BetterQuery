@@ -206,6 +206,141 @@ struct CopilotServerStatusEvent {
     message: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CopilotQuotaBucket {
+    pub percent_remaining: f64,
+    pub percent_used: f64,
+    pub unlimited: bool,
+    pub overage_permitted: bool,
+    pub overage_count: Option<f64>,
+    pub entitlement: Option<f64>,
+    pub used: Option<f64>,
+    pub quota_remaining: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CopilotQuotaPayload {
+    pub copilot_plan: Option<String>,
+    pub reset_date: Option<String>,
+    pub token_based_billing: bool,
+    pub premium_interactions: Option<CopilotQuotaBucket>,
+    pub chat: Option<CopilotQuotaBucket>,
+    pub completions: Option<CopilotQuotaBucket>,
+}
+
+fn parse_quota_bucket(val: Option<&Value>) -> Option<CopilotQuotaBucket> {
+    let obj = val?.as_object()?;
+    let unlimited = obj.get("unlimited").and_then(|v| v.as_bool()).unwrap_or(false);
+    let raw_remaining = obj
+        .get("percentRemaining")
+        .or_else(|| obj.get("percent_remaining"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(if unlimited { 100.0 } else { 0.0 });
+    let percent_remaining = raw_remaining.clamp(0.0, 100.0);
+    let percent_used = if unlimited {
+        0.0
+    } else {
+        (100.0 - percent_remaining).clamp(0.0, 100.0)
+    };
+    let overage_permitted = obj
+        .get("overagePermitted")
+        .or_else(|| obj.get("overageEnabled"))
+        .or_else(|| obj.get("overage_permitted"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let overage_count = obj
+        .get("overageCount")
+        .or_else(|| obj.get("overageUsed"))
+        .or_else(|| obj.get("overage_count"))
+        .and_then(|v| v.as_f64());
+    let entitlement = obj
+        .get("entitlement")
+        .or_else(|| obj.get("quota"))
+        .and_then(|v| v.as_f64());
+    let quota_remaining = obj
+        .get("quotaRemaining")
+        .or_else(|| obj.get("quota_remaining"))
+        .and_then(|v| v.as_f64());
+    let explicit_used = obj
+        .get("used")
+        .or_else(|| obj.get("creditsUsed"))
+        .or_else(|| obj.get("credits_used"))
+        .and_then(|v| v.as_f64());
+    let used = explicit_used.or_else(|| match (entitlement, quota_remaining) {
+        (Some(ent), Some(rem)) => Some((ent - rem).max(0.0)),
+        _ => None,
+    });
+
+    Some(CopilotQuotaBucket {
+        percent_remaining,
+        percent_used,
+        unlimited,
+        overage_permitted,
+        overage_count,
+        entitlement,
+        used,
+        quota_remaining,
+    })
+}
+
+pub fn parse_copilot_quota(val: &Value) -> Option<CopilotQuotaPayload> {
+    let obj = val.as_object()?;
+    let premium_interactions = parse_quota_bucket(
+        obj.get("premiumInteractions")
+            .or_else(|| obj.get("premium_interactions")),
+    );
+    let chat = parse_quota_bucket(obj.get("chat"));
+    let completions = parse_quota_bucket(obj.get("completions"));
+
+    if premium_interactions.is_none() && chat.is_none() && completions.is_none() {
+        return None;
+    }
+
+    let copilot_plan = obj
+        .get("copilotPlan")
+        .or_else(|| obj.get("copilot_plan"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let reset_date = obj
+        .get("resetDateUtc")
+        .or_else(|| obj.get("resetDate"))
+        .or_else(|| {
+            premium_interactions
+                .as_ref()
+                .and(obj.get("premium_interactions"))
+                .and_then(|b| b.get("resetDate"))
+        })
+        .or_else(|| obj.get("chat").and_then(|b| b.get("resetDate")))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let token_based_billing = obj
+        .get("tokenBasedBillingEnabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| {
+            premium_interactions
+                .as_ref()
+                .and_then(|p| p.entitlement)
+                .is_some()
+        });
+
+    Some(CopilotQuotaPayload {
+        copilot_plan,
+        reset_date,
+        token_based_billing,
+        premium_interactions,
+        chat,
+        completions,
+    })
+}
+
 #[derive(Debug, Clone)]
 enum EngineCommand {
     DirectBinary(PathBuf),
@@ -240,6 +375,7 @@ struct CopilotRuntime {
     username: Option<String>,
     last_error: Option<String>,
     cached_models: Vec<CopilotModelInfo>,
+    cached_quota: Option<CopilotQuotaPayload>,
 }
 
 pub struct CopilotManager {
@@ -694,6 +830,16 @@ impl CopilotManager {
                         });
                     }
                 }
+                "copilot/quotaChange" => {
+                    if let Some(quota) = parse_copilot_quota(&params) {
+                        let _ = app_for_notif.emit("copilot://quota", quota.clone());
+                        let runtime_clone = Arc::clone(&runtime_for_notif);
+                        tokio::spawn(async move {
+                            let mut guard = runtime_clone.lock().await;
+                            guard.cached_quota = Some(quota);
+                        });
+                    }
+                }
                 _ => {}
             }
         });
@@ -723,6 +869,7 @@ impl CopilotManager {
                 guard.last_focused_uri = None;
                 guard.last_schema_hash.clear();
                 guard.cached_models.clear();
+                guard.cached_quota = None;
                 guard.last_error = reason.clone();
                 let _ = app_c.emit(
                     "copilot://status",
@@ -934,6 +1081,7 @@ impl CopilotManager {
             guard.last_focused_uri = None;
             guard.last_schema_hash.clear();
             guard.cached_models.clear();
+            guard.cached_quota = None;
             guard.client.take()
         };
         if let Some(c) = client {
@@ -1049,6 +1197,7 @@ impl CopilotManager {
             guard.auth_status = "NotSignedIn".to_string();
             guard.username = None;
             guard.cached_models.clear();
+            guard.cached_quota = None;
         }
         Ok(self.status(enterprise_uri, custom_path).await)
     }
@@ -1133,6 +1282,36 @@ impl CopilotManager {
             .ensure_started(app, enterprise_uri, custom_path)
             .await?;
         self.fetch_models_with_client(&client).await
+    }
+
+    pub async fn check_quota(
+        &self,
+        app: &AppHandle,
+        enterprise_uri: Option<String>,
+        custom_path: Option<String>,
+    ) -> Result<Option<CopilotQuotaPayload>, AppError> {
+        let client = self
+            .ensure_started(app, enterprise_uri, custom_path)
+            .await?;
+
+        match client
+            .send_request("checkQuota", json!({}), Duration::from_secs(10))
+            .await
+        {
+            Ok(res) => {
+                if let Some(quota) = parse_copilot_quota(&res) {
+                    {
+                        let mut guard = self.runtime.lock().await;
+                        guard.cached_quota = Some(quota.clone());
+                    }
+                    let _ = app.emit("copilot://quota", quota.clone());
+                    Ok(Some(quota))
+                } else {
+                    Ok(self.runtime.lock().await.cached_quota.clone())
+                }
+            }
+            Err(_) => Ok(self.runtime.lock().await.cached_quota.clone()),
+        }
     }
 
     pub async fn build_schema_context(
@@ -1924,5 +2103,49 @@ mod tests {
         assert_eq!(arr[3]["telemetryLevel"], "off");
         assert_eq!(arr[4], "utf-8");
         assert!(arr[5].is_null());
+    }
+
+    #[test]
+    fn parses_check_quota_and_quota_change_payloads() {
+        let check_quota_res = json!({
+            "chat": { "percentRemaining": 100.0, "unlimited": true, "overagePermitted": false },
+            "completions": { "percentRemaining": 100.0, "unlimited": true, "overagePermitted": false },
+            "premiumInteractions": {
+                "percentRemaining": 72.5,
+                "unlimited": false,
+                "overagePermitted": false,
+                "entitlement": 1000.0,
+                "quotaRemaining": 725.0
+            },
+            "resetDateUtc": "2026-12-31T23:59:59Z",
+            "copilotPlan": "enterprise",
+            "tokenBasedBillingEnabled": true
+        });
+        let parsed = parse_copilot_quota(&check_quota_res).expect("parse checkQuota");
+        assert_eq!(parsed.copilot_plan.as_deref(), Some("enterprise"));
+        assert!(parsed.token_based_billing);
+        let prem = parsed.premium_interactions.expect("premium bucket");
+        assert!((prem.percent_remaining - 72.5).abs() < 0.01);
+        assert!((prem.percent_used - 27.5).abs() < 0.01);
+        assert_eq!(prem.used, Some(275.0));
+
+        let quota_change_notif = json!({
+            "copilotPlan": "individual",
+            "premium_interactions": {
+                "percentRemaining": 40.0,
+                "unlimited": false,
+                "overageEnabled": true,
+                "overageUsed": 5.0,
+                "quota": 300.0,
+                "used": 180.0,
+                "resetDate": "2027-01-01"
+            }
+        });
+        let parsed_notif = parse_copilot_quota(&quota_change_notif).expect("parse notification");
+        let prem_notif = parsed_notif.premium_interactions.expect("premium");
+        assert!((prem_notif.percent_used - 60.0).abs() < 0.01);
+        assert!(prem_notif.overage_permitted);
+        assert_eq!(prem_notif.overage_count, Some(5.0));
+        assert_eq!(parsed_notif.reset_date.as_deref(), Some("2027-01-01"));
     }
 }
