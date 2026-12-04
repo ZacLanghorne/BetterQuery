@@ -15,7 +15,7 @@ import {
   TableProperties,
   Wand2,
 } from "lucide-react";
-import * as monaco from "monaco-editor";
+import * as monaco from "../../lib/monaco";
 import { useEffect, useRef, useState } from "react";
 import { registerBigQueryCompletionProvider } from "../../lib/bq-autocomplete";
 import { AUTO_CAP_TRIGGERS, findAutoCapitalizeEdit } from "../../lib/bq-auto-capitalize";
@@ -29,6 +29,7 @@ import {
   parseRestrictedColumnErrors,
 } from "../../lib/bq-error-utils";
 import {
+  prewarmCopilotTabDocument,
   registerCopilotInlineProvider,
   registerCopilotModelTab,
 } from "../../lib/copilot-monaco-provider";
@@ -916,6 +917,7 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
       if (model.getLanguageId() === BIGQUERY_LANGUAGE_ID) {
         triggerSchemaPrefetch(model.getValue());
       }
+      prewarmCopilotTabDocument(activeTab.id, activeTab.filePath, model);
       if (isFocusedPaneRef.current) {
         instance.focus();
       }

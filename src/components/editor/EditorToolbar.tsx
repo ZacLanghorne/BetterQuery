@@ -1,5 +1,6 @@
 import {
   AlertCircle,
+  AtSign,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -9,24 +10,33 @@ import {
   Link2,
   Loader2,
   Lock,
+  MoreHorizontal,
   Play,
+  Plus,
   RefreshCw,
   RotateCw,
   Save,
   SaveAll,
   ShieldAlert,
-  ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Star,
+  Trash2,
   X,
+  Zap,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   collectDryRunErrorText,
   getUniqueRestrictedColumnNames,
   parseRestrictedColumnErrors,
 } from "../../lib/bq-error-utils";
+import {
+  BQ_QUERY_PARAM_TYPES,
+  defaultValueForParamType,
+  findUnconfiguredQueryParams,
+} from "../../lib/bq-query-params";
 import { openSaveQueryFavouriteModal } from "../explorer/SaveQueryFavouriteModal";
 import {
   getStatementAtOffset,
@@ -38,6 +48,7 @@ import {
   buildGuardSelectorState,
   buildRowLimitSelectorState,
 } from "../../lib/toolbar-options";
+import { useAuthStore } from "../../store/useAuthStore";
 import { useCopilotStore } from "../../store/useCopilotStore";
 import { useFilesStore } from "../../store/useFilesStore";
 import { useSettingsStore } from "../../store/useSettingsStore";
@@ -67,6 +78,8 @@ export function EditorToolbar() {
     setTabLocation,
     setTabMaxBytesBilled,
     setTabRowLimit,
+    setTabUseQueryCache,
+    setTabQueryParameters,
     toggleTabSessionMode,
     executeQuery,
     cancelQuery,
@@ -75,6 +88,7 @@ export function EditorToolbar() {
     saveTabAs,
     reloadTabFromDisk,
   } = useWorkspaceStore();
+  const { profile } = useAuthStore();
   const { settings } = useSettingsStore();
   const { rootPath, refreshAllOpenDirs } = useFilesStore();
   const { showToast } = useToastStore();
@@ -86,8 +100,43 @@ export function EditorToolbar() {
   const [restrictedStripDismissed, setRestrictedStripDismissed] =
     useState(false);
   const [copiedDryRun, setCopiedDryRun] = useState(false);
+  const [paramsOpen, setParamsOpen] = useState(false);
+  const [optionsOpen, setOptionsOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const optionsRef = useRef<HTMLDivElement | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!optionsOpen && !moreMenuOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      const target = event.target as Node;
+      if (optionsOpen && optionsRef.current && !optionsRef.current.contains(target)) {
+        setOptionsOpen(false);
+      }
+      if (moreMenuOpen && moreMenuRef.current && !moreMenuRef.current.contains(target)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setOptionsOpen(false);
+        setMoreMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [optionsOpen, moreMenuOpen]);
 
   const tab = tabs.find((t) => t.id === activeTabId);
+
+  const unconfiguredParams = useMemo(() => {
+    if (!tab) return [];
+    return findUnconfiguredQueryParams(tab.sql, tab.queryParameters);
+  }, [tab]);
 
   const stmtInfo = useMemo(() => {
     if (!tab) return { count: 0, active: null };
@@ -159,6 +208,39 @@ export function EditorToolbar() {
     tab.dryRun.totalBytesProcessed > effectiveLimit;
 
   const dirty = isTabDirty(tab);
+  const defaultLocation = profile?.defaultLocation?.trim() || "US";
+  const locationOverridden = tab.location !== defaultLocation;
+  const rowLimitOverridden = tab.rowLimit !== null;
+  const guardOverridden = tab.maxBytesBilled !== null;
+  const cacheDisabled = !tab.useQueryCache;
+
+  const overrideChips: { key: string; label: string; amber?: boolean }[] = [];
+  if (locationOverridden) {
+    overrideChips.push({ key: "loc", label: tab.location });
+  }
+  if (cacheDisabled) {
+    overrideChips.push({ key: "cache", label: "No Cache", amber: true });
+  }
+  if (rowLimitOverridden) {
+    overrideChips.push({
+      key: "limit",
+      label:
+        tab.rowLimit! < 0
+          ? "No Limit"
+          : `${tab.rowLimit!.toLocaleString()} rows`,
+    });
+  }
+  if (guardOverridden) {
+    overrideChips.push({
+      key: "guard",
+      label:
+        tab.maxBytesBilled! < 0
+          ? "Guard Off"
+          : `Guard ${formatBytes(tab.maxBytesBilled!)}`,
+      amber: tab.maxBytesBilled! < 0,
+    });
+  }
+  const hasAnyOverrides = overrideChips.length > 0;
 
   const handleSave = async () => {
     const savedPath = await saveTab(tab.id, rootPath);
@@ -218,7 +300,7 @@ export function EditorToolbar() {
 
           <div className="h-4 w-px bg-zinc-800" />
 
-          {/* Save / Save As / Reload */}
+          {/* Compact File & Favourites Actions */}
           <button
             type="button"
             onClick={() => void handleSave()}
@@ -227,25 +309,16 @@ export function EditorToolbar() {
                 ? `Save to ${tab.filePath} (Ctrl+S)`
                 : "Save script to file (Ctrl+S)"
             }
-            className={`flex h-7 items-center gap-1 rounded-md border px-2 text-xs transition ${
+            className={`relative flex h-7 w-7 items-center justify-center rounded-md border transition ${
               dirty || !tab.filePath
                 ? "border-sky-500/40 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20"
                 : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-200"
             }`}
           >
             <Save className="h-3.5 w-3.5" />
-            {(dirty || !tab.filePath) && (
-              <span className="hidden sm:inline">{dirty ? "Save*" : "Save"}</span>
+            {dirty && (
+              <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-amber-400 ring-1 ring-zinc-950" />
             )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void handleSaveAs()}
-            title="Save As... (Ctrl+Shift+S)"
-            className="flex h-7 w-7 items-center justify-center rounded-md border border-zinc-800 bg-zinc-900 text-zinc-400 transition hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-200"
-          >
-            <SaveAll className="h-3.5 w-3.5" />
           </button>
 
           <button
@@ -267,20 +340,57 @@ export function EditorToolbar() {
             <Star className="h-3.5 w-3.5" />
           </button>
 
-          {tab.filePath && (
+          <div ref={moreMenuRef} className="relative">
             <button
               type="button"
-              onClick={() => void reloadTabFromDisk(tab.id)}
-              title="Reload file content from disk"
-              className="flex h-7 w-7 items-center justify-center rounded-md border border-zinc-800 bg-zinc-900 text-zinc-400 transition hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-200"
+              onClick={() => setMoreMenuOpen((v) => !v)}
+              title="More file actions"
+              aria-label="More file actions"
+              className={`flex h-7 w-7 items-center justify-center rounded-md border transition ${
+                moreMenuOpen
+                  ? "border-zinc-700 bg-zinc-800 text-zinc-100"
+                  : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-200"
+              }`}
             >
-              <RefreshCw className="h-3.5 w-3.5" />
+              <MoreHorizontal className="h-3.5 w-3.5" />
             </button>
-          )}
+
+            {moreMenuOpen && (
+              <div className="absolute top-full left-0 z-40 mt-1 w-48 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950 py-1 text-xs shadow-xl">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    void handleSaveAs();
+                  }}
+                  className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-zinc-200 hover:bg-zinc-900"
+                >
+                  <span className="flex items-center gap-2">
+                    <SaveAll className="h-3.5 w-3.5 text-zinc-400" />
+                    <span>Save As...</span>
+                  </span>
+                  <span className="text-[10px] text-zinc-500">Ctrl+Shift+S</span>
+                </button>
+                {tab.filePath && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      void reloadTabFromDisk(tab.id);
+                    }}
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-zinc-200 hover:bg-zinc-900"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5 text-zinc-400" />
+                    <span>Reload from Disk</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
 
           <div className="h-4 w-px bg-zinc-800" />
 
-          {/* Session Mode Toggle */}
+          {/* Compact Session Mode Toggle */}
           <button
             type="button"
             onClick={() => toggleTabSessionMode(tab.id)}
@@ -288,9 +398,11 @@ export function EditorToolbar() {
             title={
               tab.sessionLocked
                 ? "Session is active across tabs; use End Session in the tab bar to terminate it"
-                : "Toggle BigQuery Session Mode across tabs (persists temp tables across runs and tabs)"
+                : tab.sessionEnabled
+                  ? "Session Mode armed (first query creates a session across tabs)"
+                  : "Toggle BigQuery Session Mode across tabs (persists temp tables across runs and tabs)"
             }
-            className={`flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs transition ${
+            className={`flex h-7 items-center gap-1.5 rounded-md border px-2 text-xs transition ${
               tab.sessionId
                 ? "border-violet-500/50 bg-violet-500/15 text-violet-200"
                 : tab.sessionEnabled
@@ -299,100 +411,220 @@ export function EditorToolbar() {
             } disabled:cursor-not-allowed`}
           >
             <Link2 className="h-3.5 w-3.5" />
-            <span>
-              {tab.sessionId
-                ? "Session Active"
-                : tab.sessionEnabled
-                  ? "Session On"
-                  : "Session Off"}
-            </span>
+            <span>Session</span>
+            {tab.sessionId && (
+              <span className="h-1.5 w-1.5 rounded-full bg-violet-400" />
+            )}
+            {tab.sessionLocked && (
+              <Lock className="h-3 w-3 text-violet-400" />
+            )}
           </button>
 
-          {/* Location Selector */}
-          <label
-            title={
-              tab.sessionLocked
-                ? "Location is locked across tabs while a BigQuery session is active"
-                : "Processing location for this tab"
-            }
-            className="flex items-center text-xs text-zinc-400"
+          {/* Compact Named Query Parameters Toggle (@param) */}
+          <button
+            type="button"
+            onClick={() => setParamsOpen((v) => !v)}
+            title="Configure BigQuery named query parameters (@param)"
+            className={`flex h-7 items-center gap-1 rounded-md border px-2 text-xs transition ${
+              paramsOpen || tab.queryParameters.length > 0
+                ? "border-sky-500/40 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20"
+                : unconfiguredParams.length > 0
+                  ? "border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20"
+                  : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+            }`}
           >
-            <div className="relative flex items-center">
-              <select
-                value={tab.location}
-                disabled={tab.sessionLocked}
-                onChange={(e) => {
-                  setTabLocation(tab.id, e.target.value);
-                  void triggerDryRun(tab.id);
-                }}
-                className="h-7 rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+            <AtSign className="h-3.5 w-3.5" />
+            {(paramsOpen ||
+              tab.queryParameters.length > 0 ||
+              unconfiguredParams.length > 0) && <span>Params</span>}
+            {(tab.queryParameters.length > 0 ||
+              unconfiguredParams.length > 0) && (
+              <span
+                className={`rounded px-1 py-0.2 text-[10px] font-medium ${
+                  unconfiguredParams.length > 0
+                    ? "bg-amber-500/20 text-amber-300"
+                    : "bg-sky-500/20 text-sky-200"
+                }`}
               >
-                {LOCATIONS.map((loc) => (
-                  <option key={loc} value={loc}>
-                    {loc}
-                  </option>
-                ))}
-              </select>
-              {tab.sessionLocked && (
-                <Lock className="ml-1 h-3 w-3 text-violet-400" />
-              )}
-            </div>
-          </label>
+                {tab.queryParameters.length}
+                {unconfiguredParams.length > 0
+                  ? ` +${unconfiguredParams.length}`
+                  : ""}
+              </span>
+            )}
+          </button>
 
-          {/* maximumBytesBilled Guard Selector */}
-          <label
-            title="maximumBytesBilled safety guard for this tab"
-            className="flex items-center gap-1 text-xs text-zinc-400"
-          >
-            <ShieldCheck
-              className={`h-3.5 w-3.5 ${
-                effectiveLimit !== null ? "text-emerald-400" : "text-zinc-500"
+          {/* Consolidated Tab Execution Options Popover (Location, Row Limit, Guard, Cache) */}
+          <div ref={optionsRef} className="relative flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setOptionsOpen((v) => !v)}
+              title="Tab execution options: location, row limit, bytes billed guard, and query cache"
+              className={`flex h-7 items-center gap-1.5 rounded-md border px-2 text-xs transition ${
+                optionsOpen || hasAnyOverrides
+                  ? "border-sky-500/40 bg-sky-500/10 text-sky-200 hover:bg-sky-500/20"
+                  : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-200"
               }`}
-            />
-            <select
-              value={guardSelector.selectedValue}
-              onChange={(e) => {
-                const v = e.target.value;
-                if (v === "default") {
-                  setTabMaxBytesBilled(tab.id, null);
-                } else {
-                  setTabMaxBytesBilled(tab.id, Number.parseInt(v, 10));
-                }
-              }}
-              className="h-7 rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
             >
-              {guardSelector.options.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              <span>Options</span>
+              {overrideChips.map((chip) => (
+                <span
+                  key={chip.key}
+                  className={`rounded px-1.5 py-0.2 text-[10px] font-medium ${
+                    chip.amber
+                      ? "bg-amber-500/20 text-amber-300"
+                      : "bg-zinc-800 text-zinc-200"
+                  }`}
+                >
+                  {chip.label}
+                </span>
               ))}
-            </select>
-          </label>
+              <ChevronDown className="h-3 w-3 opacity-70" />
+            </button>
 
-          {/* Default Row Limit Selector */}
-          <label
-            title="Default row limit appended to queries without an explicit LIMIT"
-            className="flex items-center text-xs text-zinc-400"
-          >
-            <select
-              value={rowLimitSelector.selectedValue}
-              onChange={(e) => {
-                const v = e.target.value;
-                if (v === "default") {
-                  setTabRowLimit(tab.id, null);
-                } else {
-                  setTabRowLimit(tab.id, Number.parseInt(v, 10));
-                }
-              }}
-              className="h-7 rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
-            >
-              {rowLimitSelector.options.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          </label>
+            {optionsOpen && (
+              <div className="absolute top-full left-0 z-40 mt-1.5 w-72 space-y-3 rounded-lg border border-zinc-800 bg-zinc-950 p-3 text-xs shadow-2xl">
+                <div className="flex items-center justify-between border-b border-zinc-800 pb-2">
+                  <span className="font-semibold text-zinc-100">
+                    Tab Execution Options
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setOptionsOpen(false)}
+                    className="rounded p-0.5 text-zinc-500 hover:bg-zinc-900 hover:text-zinc-200"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                {/* Location */}
+                <div>
+                  <label className="mb-1 flex items-center justify-between text-[11px] font-medium text-zinc-300">
+                    <span>Processing Location</span>
+                    {tab.sessionLocked && (
+                      <span className="inline-flex items-center gap-1 text-[10px] text-violet-300">
+                        <Lock className="h-2.5 w-2.5" />
+                        Session locked
+                      </span>
+                    )}
+                  </label>
+                  <select
+                    value={tab.location}
+                    disabled={tab.sessionLocked}
+                    onChange={(e) => {
+                      setTabLocation(tab.id, e.target.value);
+                      void triggerDryRun(tab.id);
+                    }}
+                    className="w-full rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    {LOCATIONS.map((loc) => (
+                      <option key={loc} value={loc}>
+                        {loc}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* Row Limit */}
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-zinc-300">
+                    Default Row Limit
+                  </label>
+                  <select
+                    value={rowLimitSelector.selectedValue}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      if (v === "default") {
+                        setTabRowLimit(tab.id, null);
+                      } else {
+                        setTabRowLimit(tab.id, Number.parseInt(v, 10));
+                      }
+                    }}
+                    className="w-full rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+                  >
+                    {rowLimitSelector.options.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* maximumBytesBilled Guard */}
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-zinc-300">
+                    Bytes Billed Guard
+                  </label>
+                  <select
+                    value={guardSelector.selectedValue}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      if (v === "default") {
+                        setTabMaxBytesBilled(tab.id, null);
+                      } else {
+                        setTabMaxBytesBilled(tab.id, Number.parseInt(v, 10));
+                      }
+                    }}
+                    className="w-full rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+                  >
+                    {guardSelector.options.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="mt-1 text-[10px] text-zinc-500">
+                    Global default configured in Settings → Query Execution.
+                  </p>
+                </div>
+
+                {/* Query Cache Toggle */}
+                <div className="flex items-center justify-between gap-2 rounded-md border border-zinc-800 bg-zinc-900/50 px-2.5 py-2">
+                  <div>
+                    <div className="text-[11px] font-medium text-zinc-200">
+                      BigQuery Result Cache
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      Disable to benchmark uncached runtime.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setTabUseQueryCache(tab.id, !tab.useQueryCache)
+                    }
+                    className={`flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium transition ${
+                      tab.useQueryCache
+                        ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
+                        : "border-amber-500/45 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
+                    }`}
+                  >
+                    <Zap className="h-3 w-3" />
+                    <span>{tab.useQueryCache ? "On" : "Off"}</span>
+                  </button>
+                </div>
+
+                {hasAnyOverrides && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTabMaxBytesBilled(tab.id, null);
+                      setTabRowLimit(tab.id, null);
+                      setTabUseQueryCache(tab.id, true);
+                      if (!tab.sessionLocked && tab.location !== defaultLocation) {
+                        setTabLocation(tab.id, defaultLocation);
+                        void triggerDryRun(tab.id);
+                      }
+                    }}
+                    className="w-full rounded border border-zinc-800 bg-zinc-900 py-1.5 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
+                  >
+                    Reset Tab Overrides
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Clickable Live Dry Run Cost & Diagnostic Badge */}
@@ -487,6 +719,190 @@ export function EditorToolbar() {
           )}
         </div>
       </div>
+
+      {paramsOpen && (
+        <div className="space-y-2 border-t border-zinc-800 bg-zinc-950/80 px-3 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-medium text-zinc-200">
+                Named Query Parameters
+              </span>
+              <span className="text-[11px] text-zinc-500">
+                Use <code>@name</code> in SQL. For <code>ARRAY&lt;T&gt;</code>, separate values with commas or pass a JSON array.
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() =>
+                  setTabQueryParameters(tab.id, [
+                    ...tab.queryParameters,
+                    { name: "", paramType: "STRING", value: "" },
+                  ])
+                }
+                className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800"
+              >
+                <Plus className="h-3 w-3 text-sky-400" />
+                Add Parameter
+              </button>
+              <button
+                type="button"
+                onClick={() => void triggerDryRun(tab.id)}
+                className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 px-2 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25"
+              >
+                <RotateCw className="h-3 w-3" />
+                Apply &amp; Re-validate
+              </button>
+              <button
+                type="button"
+                onClick={() => setParamsOpen(false)}
+                title="Close parameters panel"
+                className="rounded p-1 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {unconfiguredParams.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-amber-300">
+                Detected in SQL:
+              </span>
+              {unconfiguredParams.map((paramName) => (
+                <button
+                  key={paramName}
+                  type="button"
+                  onClick={() =>
+                    setTabQueryParameters(tab.id, [
+                      ...tab.queryParameters,
+                      {
+                        name: paramName,
+                        paramType: "STRING",
+                        value: defaultValueForParamType("STRING"),
+                      },
+                    ])
+                  }
+                  className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 font-mono-code text-[11px] text-amber-200 hover:bg-amber-500/20"
+                >
+                  <Plus className="h-2.5 w-2.5" />@{paramName}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {tab.queryParameters.length === 0 ? (
+            <div className="text-[11px] text-zinc-500">
+              No query parameters configured on this tab.
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              {tab.queryParameters.map((param, idx) => (
+                <div
+                  key={idx}
+                  className="flex flex-wrap items-center gap-2 sm:flex-nowrap"
+                >
+                  <div className="relative w-40 shrink-0">
+                    <span className="pointer-events-none absolute top-1.5 left-2 font-mono-code text-xs text-zinc-500">
+                      @
+                    </span>
+                    <input
+                      type="text"
+                      value={param.name}
+                      onChange={(e) => {
+                        const next = tab.queryParameters.map((item, i) =>
+                          i === idx ? { ...item, name: e.target.value } : item
+                        );
+                        setTabQueryParameters(tab.id, next);
+                      }}
+                      placeholder="param_name"
+                      className="w-full rounded border border-zinc-800 bg-zinc-900 py-1 pr-2 pl-6 font-mono-code text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-sky-500 focus:outline-none"
+                    />
+                  </div>
+
+                  <select
+                    value={param.paramType}
+                    onChange={(e) => {
+                      const nextType = e.target.value;
+                      const next = tab.queryParameters.map((item, i) =>
+                        i === idx
+                          ? {
+                              ...item,
+                              paramType: nextType,
+                              value:
+                                item.value === ""
+                                  ? defaultValueForParamType(nextType)
+                                  : item.value,
+                            }
+                          : item
+                      );
+                      setTabQueryParameters(tab.id, next);
+                    }}
+                    className="w-36 shrink-0 rounded border border-zinc-800 bg-zinc-900 px-2 py-1 font-mono-code text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
+                  >
+                    {BQ_QUERY_PARAM_TYPES.map((t) => (
+                      <option key={t} value={t}>
+                        {t}
+                      </option>
+                    ))}
+                  </select>
+
+                  {param.paramType.toUpperCase() === "BOOL" ? (
+                    <select
+                      value={
+                        param.value.toLowerCase() === "false" ? "false" : "true"
+                      }
+                      onChange={(e) => {
+                        const next = tab.queryParameters.map((item, i) =>
+                          i === idx ? { ...item, value: e.target.value } : item
+                        );
+                        setTabQueryParameters(tab.id, next);
+                      }}
+                      className="min-w-0 flex-1 rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1 font-mono-code text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+                    >
+                      <option value="true">true</option>
+                      <option value="false">false</option>
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      value={param.value}
+                      onChange={(e) => {
+                        const next = tab.queryParameters.map((item, i) =>
+                          i === idx ? { ...item, value: e.target.value } : item
+                        );
+                        setTabQueryParameters(tab.id, next);
+                      }}
+                      placeholder={
+                        param.paramType.startsWith("ARRAY<")
+                          ? "value1, value2"
+                          : param.paramType === "DATE"
+                            ? "YYYY-MM-DD"
+                            : "Parameter value"
+                      }
+                      className="min-w-0 flex-1 rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1 font-mono-code text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-sky-500 focus:outline-none"
+                    />
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setTabQueryParameters(
+                        tab.id,
+                        tab.queryParameters.filter((_, i) => i !== idx)
+                      )
+                    }
+                    title="Remove parameter"
+                    className="rounded p-1 text-zinc-500 hover:bg-zinc-900 hover:text-rose-400"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {tab.dryRunStatus === "error" &&
         dryRunErrorText &&

@@ -23,7 +23,12 @@ import {
   type ReconciledSplitResult,
   type SplitTabState,
 } from "../lib/split-tabs";
-import type { DryRunResponse, QueryExecutionResult, WorkspaceTab } from "../types/ipc";
+import type {
+  DryRunResponse,
+  QueryExecutionResult,
+  QueryParameterInput,
+  WorkspaceTab,
+} from "../types/ipc";
 import {
   formatterOptionsFromSettings,
   useSettingsStore,
@@ -62,6 +67,8 @@ export interface TabRuntimeState {
   maxBytesBilled: number | null;
   rowLimit: number | null;
   // Ephemeral runtime-only session & execution state (never persisted across restarts)
+  useQueryCache: boolean;
+  queryParameters: QueryParameterInput[];
   selectionSql: string;
   cursorOffset: number;
   sessionEnabled: boolean;
@@ -180,6 +187,7 @@ interface WorkspaceState {
   preferredLocation: string;
   pendingGuardConfirmation: GuardConfirmationState | null;
   pendingCloseDirtyTabId: string | null;
+  pendingAppClose: boolean;
   resultTabs: ResultTabEntry[];
   activeResultTabId: string | null;
   resultsPanelView: "results" | "history";
@@ -199,6 +207,10 @@ interface WorkspaceState {
   unlinkDeletedPath: (deletedPath: string, isDir: boolean) => void;
   requestCloseTab: (tabId: string) => Promise<void>;
   confirmCloseDirtyTab: (action: "save" | "discard" | "cancel") => Promise<void>;
+  requestAppClose: () => boolean;
+  confirmAppClose: (
+    action: "save_all" | "discard_all" | "cancel"
+  ) => Promise<boolean>;
   duplicateTab: (tabId: string) => Promise<string | null>;
   closeOtherTabs: (tabId: string) => Promise<void>;
   closeTabsToRight: (tabId: string) => Promise<void>;
@@ -215,6 +227,11 @@ interface WorkspaceState {
   setTabLocation: (tabId: string, location: string) => void;
   setTabMaxBytesBilled: (tabId: string, maxBytesBilled: number | null) => void;
   setTabRowLimit: (tabId: string, rowLimit: number | null) => void;
+  setTabUseQueryCache: (tabId: string, useQueryCache: boolean) => void;
+  setTabQueryParameters: (
+    tabId: string,
+    queryParameters: QueryParameterInput[]
+  ) => void;
   toggleTabSessionMode: (tabId: string) => void;
   endTabSession: (tabId: string) => Promise<void>;
   resetExpiredSession: (tabId: string) => void;
@@ -393,6 +410,8 @@ function toRuntimeTab(
     location,
     maxBytesBilled: persisted.maxBytesBilled,
     rowLimit: persisted.rowLimit ?? null,
+    useQueryCache: true,
+    queryParameters: [],
     selectionSql: "",
     cursorOffset: 0,
     sessionEnabled: Boolean(shared.sessionEnabled),
@@ -489,6 +508,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   preferredLocation: "US",
   pendingGuardConfirmation: null,
   pendingCloseDirtyTabId: null,
+  pendingAppClose: false,
   resultTabs: [],
   activeResultTabId: null,
   resultsPanelView: "results",
@@ -803,6 +823,34 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     await get().closeTab(tabId);
   },
 
+  requestAppClose: () => {
+    const confirmClose =
+      useSettingsStore.getState().settings.confirmCloseDirtyTab;
+    if (!confirmClose) return false;
+    const hasDirty = get().tabs.some(isTabDirty);
+    if (!hasDirty) return false;
+    set({ pendingAppClose: true });
+    return true;
+  },
+
+  confirmAppClose: async (action) => {
+    if (action === "cancel") {
+      set({ pendingAppClose: false });
+      return false;
+    }
+    if (action === "save_all") {
+      const dirtyTabs = get().tabs.filter(isTabDirty);
+      for (const tab of dirtyTabs) {
+        const saved = await get().saveTab(tab.id);
+        if (!saved) {
+          return false;
+        }
+      }
+    }
+    set({ pendingAppClose: false });
+    return true;
+  },
+
   duplicateTab: async (tabId) => {
     const state = get();
     const tab = state.tabs.find((t) => t.id === tabId);
@@ -1092,6 +1140,22 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }
   },
 
+  setTabUseQueryCache: (tabId, useQueryCache) => {
+    set((prev) => ({
+      tabs: prev.tabs.map((t) =>
+        t.id === tabId ? { ...t, useQueryCache } : t
+      ),
+    }));
+  },
+
+  setTabQueryParameters: (tabId, queryParameters) => {
+    set((prev) => ({
+      tabs: prev.tabs.map((t) =>
+        t.id === tabId ? { ...t, queryParameters } : t
+      ),
+    }));
+  },
+
   toggleTabSessionMode: (tabId) => {
     const state = get();
     const tab = state.tabs.find((t) => t.id === tabId);
@@ -1199,6 +1263,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
     try {
       const latestState = get();
+      const activeParams = tab.queryParameters.filter(
+        (p) => p.name.trim().length > 0
+      );
       const resp = await tauriApi.dryRunQuery({
         sql: targetSql,
         location:
@@ -1206,6 +1273,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             ? latestState.sessionLocation
             : tab.location,
         sessionId: latestState.sessionId ?? tab.sessionId,
+        ...(activeParams.length > 0 ? { queryParameters: activeParams } : {}),
       });
       const current = get().tabs.find((t) => t.id === tabId);
       if (!current || current.dryRunSeq !== seq) return;
@@ -1326,6 +1394,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }));
 
     try {
+      const activeParams = tab.queryParameters.filter(
+        (p) => p.name.trim().length > 0
+      );
       const res = await tauriApi.executeQuery({
         tabId,
         sql: sqlToRun,
@@ -1334,6 +1405,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         rowLimit: rowLimitPayload,
         createSession: shouldCreateSession,
         sessionId: activeSessionId,
+        useQueryCache: tab.useQueryCache,
+        ...(activeParams.length > 0 ? { queryParameters: activeParams } : {}),
       });
 
       const resolvedSessionId = res.sessionId ?? activeSessionId;

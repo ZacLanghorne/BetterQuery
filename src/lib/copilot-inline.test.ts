@@ -4,6 +4,7 @@ import {
   isBenignInlineError,
   localPathToFileUri,
   normalizeInlineSuggestionText,
+  resolveInlineDebounceMs,
   shouldRequestInlineCompletion,
 } from "./copilot-inline";
 
@@ -86,5 +87,15 @@ describe("copilot-inline helpers", () => {
     expect(normalizeInlineSuggestionText("SELECT *\nFROM t", ";")).toBe(
       "SELECT *\nFROM t"
     );
+  });
+
+  it("clamps inline debounce to 0..2000 ms with 0ms default", () => {
+    expect(resolveInlineDebounceMs(undefined)).toBe(0);
+    expect(resolveInlineDebounceMs(null)).toBe(0);
+    expect(resolveInlineDebounceMs(Number.NaN)).toBe(0);
+    expect(resolveInlineDebounceMs(0)).toBe(0);
+    expect(resolveInlineDebounceMs(-50)).toBe(0);
+    expect(resolveInlineDebounceMs(120)).toBe(120);
+    expect(resolveInlineDebounceMs(5000)).toBe(2000);
   });
 });

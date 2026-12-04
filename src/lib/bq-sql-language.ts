@@ -1,5 +1,6 @@
-import * as monaco from "monaco-editor";
+import * as monaco from "./monaco";
 import editorWorker from "monaco-editor/esm/vs/editor/editor.worker.js?worker";
+import jsonWorker from "monaco-editor/esm/vs/language/json/json.worker.js?worker";
 import type { EffectiveTheme } from "../store/useSettingsStore";
 
 let initialized = false;
@@ -25,7 +26,10 @@ export function ensureMonacoBigQuerySetup(): void {
   initialized = true;
 
   self.MonacoEnvironment = {
-    getWorker() {
+    getWorker(_moduleId: string, label: string) {
+      if (label === "json") {
+        return new jsonWorker();
+      }
       return new editorWorker();
     },
   };

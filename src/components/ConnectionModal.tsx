@@ -1,13 +1,16 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   CheckCircle2,
+  Copy,
   FileKey,
   FolderOpen,
   FolderPlus,
   LogIn,
   LogOut,
+  Plus,
   RefreshCw,
   ShieldAlert,
+  Trash2,
   X,
 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -35,6 +38,7 @@ interface ConnectionModalProps {
 export function ConnectionModal({ openModal, onClose }: ConnectionModalProps) {
   const {
     profile,
+    profiles,
     adcStatus,
     oauthDefaults,
     testing,
@@ -43,12 +47,16 @@ export function ConnectionModal({ openModal, onClose }: ConnectionModalProps) {
     testError,
     refreshAdcStatus,
     saveProfile,
+    switchProfile,
+    createProfile,
+    deleteProfile,
     testConnection,
     oauthSignIn,
     oauthSignOut,
   } = useAuthStore();
   const { activeTabId, setTabLocation } = useWorkspaceStore();
 
+  const [profileName, setProfileName] = useState("Default");
   const [authType, setAuthType] = useState<AuthType>("adc");
   const [billingProjectId, setBillingProjectId] = useState("");
   const [defaultLocation, setDefaultLocation] = useState("US");
@@ -61,6 +69,7 @@ export function ConnectionModal({ openModal, onClose }: ConnectionModalProps) {
 
   useEffect(() => {
     if (!openModal || !profile) return;
+    setProfileName(profile.name || "Default");
     setAuthType(profile.authType);
     setBillingProjectId(profile.billingProjectId);
     setDefaultLocation(profile.defaultLocation || "US");
@@ -81,6 +90,7 @@ export function ConnectionModal({ openModal, onClose }: ConnectionModalProps) {
 
     return {
       ...profile,
+      name: profileName.trim() || "Default",
       authType,
       billingProjectId: billingProjectId.trim(),
       defaultLocation: defaultLocation.trim() || "US",
@@ -90,6 +100,52 @@ export function ConnectionModal({ openModal, onClose }: ConnectionModalProps) {
       visibleProjects,
       isActive: true,
     };
+  };
+
+  const handleSwitchProfile = async (nextId: string) => {
+    if (!nextId || nextId === profile.id) return;
+    setSaveError(null);
+    try {
+      const switched = await switchProfile(nextId);
+      if (activeTabId) {
+        setTabLocation(activeTabId, switched.defaultLocation || "US");
+      }
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCreateProfile = async () => {
+    setSaveError(null);
+    try {
+      await createProfile();
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDuplicateProfile = async () => {
+    setSaveError(null);
+    try {
+      const draft = buildDraftProfile();
+      await createProfile({
+        ...draft,
+        name: `${draft.name} Copy`,
+        oauthAccountEmail: null,
+      });
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDeleteProfile = async () => {
+    if (profiles.length <= 1) return;
+    setSaveError(null);
+    try {
+      await deleteProfile(profile.id);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleBrowseKeyFile = async () => {
@@ -163,6 +219,81 @@ export function ConnectionModal({ openModal, onClose }: ConnectionModalProps) {
         </div>
 
         <div className="space-y-4 overflow-y-auto p-5 text-xs">
+          {/* Connection Profile Selector & Actions */}
+          <div className="space-y-2.5 rounded-lg border border-zinc-800 bg-zinc-900/40 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium text-zinc-200">
+                Connection Profile ({profiles.length || 1})
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleCreateProfile()}
+                  title="Create a new connection profile (e.g. Dev, Staging, Prod)"
+                  className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:border-zinc-600 hover:bg-zinc-800"
+                >
+                  <Plus className="h-3 w-3 text-sky-400" />
+                  New
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDuplicateProfile()}
+                  title="Duplicate current profile settings"
+                  className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:border-zinc-600 hover:bg-zinc-800"
+                >
+                  <Copy className="h-3 w-3 text-zinc-400" />
+                  Duplicate
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteProfile()}
+                  disabled={profiles.length <= 1}
+                  title={
+                    profiles.length <= 1
+                      ? "Cannot delete the last remaining profile"
+                      : "Delete active profile"
+                  }
+                  className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] font-medium text-rose-300 hover:border-rose-500/40 hover:bg-rose-500/10 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  Delete
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-[11px] text-zinc-400">
+                  Switch Active Profile
+                </label>
+                <select
+                  value={profile.id}
+                  onChange={(e) => void handleSwitchProfile(e.target.value)}
+                  className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+                >
+                  {(profiles.length > 0 ? profiles : [profile]).map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name || "Default"} —{" "}
+                      {p.billingProjectId.trim() || "unconfigured"}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-zinc-400">
+                  Profile Name
+                </label>
+                <input
+                  type="text"
+                  value={profileName}
+                  onChange={(e) => setProfileName(e.target.value)}
+                  placeholder="Dev / Staging / Prod"
+                  className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-sky-500 focus:outline-none"
+                />
+              </div>
+            </div>
+          </div>
+
           <div>
             <label className="mb-1.5 block font-medium text-zinc-300">
               Authentication Method

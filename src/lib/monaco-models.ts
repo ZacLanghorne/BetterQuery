@@ -1,4 +1,4 @@
-import * as monaco from "monaco-editor";
+import * as monaco from "./monaco";
 
 const tabModels = new Map<string, monaco.editor.ITextModel>();
 const tabViewStates = new Map<

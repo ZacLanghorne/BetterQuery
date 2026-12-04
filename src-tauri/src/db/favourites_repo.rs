@@ -3,7 +3,28 @@ use crate::error::AppError;
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FavouritesExportBundle {
+    pub schema_version: u32,
+    pub exported_at: i64,
+    #[serde(default)]
+    pub folders: Vec<FavouriteFolder>,
+    #[serde(default)]
+    pub favourites: Vec<FavouriteItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FavouritesImportSummary {
+    pub folders_imported: usize,
+    pub folders_reused: usize,
+    pub favourites_imported: usize,
+    pub favourites_skipped: usize,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -536,6 +557,202 @@ pub fn delete_favourite_folder(db: &Database, id: &str) -> Result<(), AppError> 
     })
 }
 
+pub fn export_favourites_bundle(db: &Database) -> Result<FavouritesExportBundle, AppError> {
+    let folders = list_favourite_folders(db)?;
+    let favourites = list_favourites(db)?;
+    Ok(FavouritesExportBundle {
+        schema_version: 1,
+        exported_at: Utc::now().timestamp(),
+        folders,
+        favourites,
+    })
+}
+
+pub fn import_favourites_bundle(
+    db: &Database,
+    bundle: FavouritesExportBundle,
+) -> Result<FavouritesImportSummary, AppError> {
+    if bundle.schema_version != 1 {
+        return Err(AppError::Config(format!(
+            "Unsupported favourites export schema version: {}",
+            bundle.schema_version
+        )));
+    }
+
+    let now = Utc::now().timestamp();
+    let incoming_ids: std::collections::HashSet<String> =
+        bundle.folders.iter().map(|f| f.id.clone()).collect();
+
+    db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let mut summary = FavouritesImportSummary::default();
+        let mut folder_id_map: HashMap<String, String> = HashMap::new();
+        let mut pending = bundle.folders.clone();
+
+        // Topologically insert/reuse folders (parents before children). Any cycle or missing
+        // parent breaks cleanly by promoting remaining folders to root level.
+        while !pending.is_empty() {
+            let mut next_pending = Vec::new();
+            let mut progressed = false;
+
+            for folder in pending {
+                let can_resolve_parent = match folder.parent_id.as_deref() {
+                    None => true,
+                    Some(pid) => folder_id_map.contains_key(pid) || !incoming_ids.contains(pid),
+                };
+
+                if !can_resolve_parent {
+                    next_pending.push(folder);
+                    continue;
+                }
+
+                progressed = true;
+                let trimmed_name = folder.name.trim();
+                if trimmed_name.is_empty() {
+                    continue;
+                }
+
+                let resolved_parent = folder
+                    .parent_id
+                    .as_deref()
+                    .and_then(|pid| folder_id_map.get(pid).cloned());
+
+                let existing_id: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM favourite_folders
+                         WHERE LOWER(name) = LOWER(?1) AND parent_id IS ?2
+                         LIMIT 1",
+                        params![trimmed_name, resolved_parent],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+
+                if let Some(id) = existing_id {
+                    folder_id_map.insert(folder.id, id);
+                    summary.folders_reused += 1;
+                } else {
+                    let next_order: i64 = tx.query_row(
+                        "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM favourite_folders",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    let new_id = Uuid::new_v4().to_string();
+                    tx.execute(
+                        "INSERT INTO favourite_folders (id, name, parent_id, sort_order, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![new_id, trimmed_name, resolved_parent, next_order, now],
+                    )?;
+                    folder_id_map.insert(folder.id, new_id);
+                    summary.folders_imported += 1;
+                }
+            }
+
+            if !progressed {
+                // Break any cycle in exported folder parent references
+                for folder in &mut next_pending {
+                    if let Some(ref pid) = folder.parent_id {
+                        if !folder_id_map.contains_key(pid) {
+                            folder.parent_id = None;
+                        }
+                    }
+                }
+            }
+
+            pending = next_pending;
+        }
+
+        for item in bundle.favourites {
+            let resolved_folder = item
+                .folder_id
+                .as_deref()
+                .and_then(|fid| folder_id_map.get(fid).cloned());
+
+            if item.kind == "query" {
+                let label = item.label.as_deref().map(str::trim).unwrap_or("");
+                let sql_text = item.sql_text.as_deref().unwrap_or("");
+                if label.is_empty() || sql_text.trim().is_empty() {
+                    summary.favourites_skipped += 1;
+                    continue;
+                }
+                let trigger = normalize_trigger(item.trigger.as_deref()).unwrap_or(None);
+                let duplicate: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM favourites
+                         WHERE kind = 'query' AND label IS ?1 AND sql_text IS ?2 AND folder_id IS ?3
+                         LIMIT 1",
+                        params![label, sql_text, resolved_folder],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if duplicate.is_some() {
+                    summary.favourites_skipped += 1;
+                    continue;
+                }
+                let new_id = Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO favourites (id, kind, project_id, dataset_id, resource_name, label, folder_id, sql_text, trigger, created_at)
+                     VALUES (?1, 'query', '', NULL, NULL, ?2, ?3, ?4, ?5, ?6)",
+                    params![new_id, label, resolved_folder, sql_text, trigger, now],
+                )?;
+                summary.favourites_imported += 1;
+            } else if matches!(
+                item.kind.as_str(),
+                "project" | "dataset" | "table" | "view" | "routine"
+            ) {
+                let proj = item.project_id.trim();
+                if proj.is_empty() {
+                    summary.favourites_skipped += 1;
+                    continue;
+                }
+                let ds = item
+                    .dataset_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let res = item
+                    .resource_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let label = item
+                    .label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+
+                let duplicate: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM favourites
+                         WHERE kind = ?1 AND project_id = ?2 AND dataset_id IS ?3 AND resource_name IS ?4
+                         LIMIT 1",
+                        params![item.kind, proj, ds, res],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if duplicate.is_some() {
+                    summary.favourites_skipped += 1;
+                    continue;
+                }
+                let new_id = Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO favourites (id, kind, project_id, dataset_id, resource_name, label, folder_id, sql_text, trigger, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8)",
+                    params![new_id, item.kind, proj, ds, res, label, resolved_folder, now],
+                )?;
+                summary.favourites_imported += 1;
+            } else {
+                summary.favourites_skipped += 1;
+            }
+        }
+
+        tx.commit()?;
+        Ok(summary)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -813,5 +1030,103 @@ mod tests {
         // Move leaf back to root
         let moved = move_favourite_folder(&db, &leaf_f.id, None).expect("move to root");
         assert_eq!(moved.parent_id, None);
+    }
+
+    #[test]
+    fn exports_and_imports_favourites_preserving_folders_and_deduping() {
+        let src = Database::open_in_memory().expect("src db");
+        let root_f = create_favourite_folder(&src, "Finance", None).expect("root");
+        let child_f =
+            create_favourite_folder(&src, "Daily", Some(root_f.id.clone())).expect("child");
+        create_query_favourite(
+            &src,
+            CreateQueryFavouriteInput {
+                label: "Daily KPIs".into(),
+                sql_text: "SELECT 1;".into(),
+                folder_id: Some(child_f.id.clone()),
+                trigger: Some("kpi".into()),
+            },
+        )
+        .expect("query");
+        toggle_favourite(
+            &src,
+            ToggleFavouriteInput {
+                kind: "table".into(),
+                project_id: "proj-a".into(),
+                dataset_id: Some("analytics".into()),
+                resource_name: Some("orders".into()),
+                label: Some("Orders".into()),
+                folder_id: Some(root_f.id),
+            },
+        )
+        .expect("table fav");
+
+        let bundle = export_favourites_bundle(&src).expect("export");
+        assert_eq!(bundle.schema_version, 1);
+        assert_eq!(bundle.folders.len(), 2);
+        assert_eq!(bundle.favourites.len(), 2);
+
+        let dst = Database::open_in_memory().expect("dst db");
+        let first_import = import_favourites_bundle(&dst, bundle.clone()).expect("import 1");
+        assert_eq!(
+            first_import,
+            FavouritesImportSummary {
+                folders_imported: 2,
+                folders_reused: 0,
+                favourites_imported: 2,
+                favourites_skipped: 0,
+            }
+        );
+
+        let dst_folders = list_favourite_folders(&dst).expect("dst folders");
+        let dst_root = dst_folders.iter().find(|f| f.name == "Finance").unwrap();
+        let dst_child = dst_folders.iter().find(|f| f.name == "Daily").unwrap();
+        assert_eq!(dst_child.parent_id.as_deref(), Some(dst_root.id.as_str()));
+
+        let dst_favs = list_favourites(&dst).expect("dst favs");
+        let q = dst_favs.iter().find(|f| f.kind == "query").unwrap();
+        assert_eq!(q.folder_id.as_deref(), Some(dst_child.id.as_str()));
+        assert_eq!(q.trigger.as_deref(), Some("kpi"));
+
+        // Re-importing the exact same bundle reuses folders and skips duplicates
+        let second_import = import_favourites_bundle(&dst, bundle).expect("import 2");
+        assert_eq!(
+            second_import,
+            FavouritesImportSummary {
+                folders_imported: 0,
+                folders_reused: 2,
+                favourites_imported: 0,
+                favourites_skipped: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn import_handles_cyclic_folder_parents_safely() {
+        let db = Database::open_in_memory().expect("db");
+        let bundle = FavouritesExportBundle {
+            schema_version: 1,
+            exported_at: 100,
+            folders: vec![
+                FavouriteFolder {
+                    id: "f1".into(),
+                    name: "A".into(),
+                    parent_id: Some("f2".into()),
+                    sort_order: 0,
+                    created_at: 100,
+                },
+                FavouriteFolder {
+                    id: "f2".into(),
+                    name: "B".into(),
+                    parent_id: Some("f1".into()),
+                    sort_order: 1,
+                    created_at: 100,
+                },
+            ],
+            favourites: vec![],
+        };
+        let summary = import_favourites_bundle(&db, bundle).expect("cycle broken safely");
+        assert_eq!(summary.folders_imported, 2);
+        assert_eq!(list_favourite_folders(&db).unwrap().len(), 2);
     }
 }

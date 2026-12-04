@@ -51,6 +51,9 @@ export interface CopilotChatMessage {
   createdAt: number;
   streaming?: boolean;
   contextBadges?: string[];
+  modelName?: string | null;
+  creditsUsed?: number | null;
+  billingMultiplier?: number | null;
   proposals: CopilotSqlProposal[];
   dryRunByProposalId: Record<string, CopilotProposalDryRun>;
 }
@@ -651,6 +654,14 @@ export const useCopilotStore = create<CopilotStoreState>((set, get) => ({
         modelId: resolvedModelId,
       });
 
+      const usedModel = resolvedModelId
+        ? get().models.find((m) => m.id === resolvedModelId)
+        : undefined;
+      const modelName = res.modelName ?? usedModel?.name ?? resolvedModelId ?? null;
+      const billingMultiplier =
+        res.billingMultiplier ?? usedModel?.billingMultiplier ?? null;
+      const creditsUsed = res.creditsUsed ?? null;
+
       const finalText =
         res.reply.trim() ||
         get()
@@ -681,6 +692,9 @@ export const useCopilotStore = create<CopilotStoreState>((set, get) => ({
                       ...m,
                       content: finalText,
                       streaming: false,
+                      modelName,
+                      creditsUsed,
+                      billingMultiplier,
                       proposals,
                     }
                   : m

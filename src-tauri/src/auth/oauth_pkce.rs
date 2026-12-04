@@ -1,6 +1,6 @@
 use crate::auth::{
-    keyring_store, parse_oauth_error, profile_auth_signature, resolve_oauth_client_config,
-    CachedToken, BIGQUERY_SCOPE,
+    keyring_store, parse_oauth_error, profile_auth_signature,
+    resolve_oauth_client_config_with_keyring, CachedToken, BIGQUERY_SCOPE,
 };
 use crate::db::workspace_repo::ConnectionProfile;
 use crate::error::AppError;
@@ -87,7 +87,7 @@ pub async fn run_browser_oauth_login<F>(
 where
     F: FnOnce(&str) -> Result<(), AppError>,
 {
-    let cfg = resolve_oauth_client_config(profile);
+    let cfg = resolve_oauth_client_config_with_keyring(profile);
     let (verifier, challenge) = generate_pkce_pair();
 
     let mut state_bytes = [0_u8; 16];
@@ -214,7 +214,7 @@ pub async fn refresh_oauth_token(
         )
     })?;
 
-    let cfg = resolve_oauth_client_config(profile);
+    let cfg = resolve_oauth_client_config_with_keyring(profile);
     let mut form: Vec<(&str, &str)> = vec![
         ("client_id", cfg.client_id.as_str()),
         ("refresh_token", refresh_token.as_str()),

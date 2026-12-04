@@ -234,6 +234,25 @@ impl LspClient {
             .await;
     }
 
+    /// Cancels an active in-flight request tracked under `cancel_key` and immediately
+    /// unblocks its waiting channel so stale inline completions exit without waiting.
+    pub async fn cancel_by_key(&self, cancel_key: &str) {
+        let id_opt = {
+            let mut guard = self.active_cancellable.lock().await;
+            guard.remove(cancel_key)
+        };
+        if let Some(id) = id_opt {
+            self.cancel_request(id).await;
+            let tx_opt = {
+                let mut guard = self.pending.lock().await;
+                guard.remove(&id)
+            };
+            if let Some(tx) = tx_opt {
+                let _ = tx.send(Err("Request cancelled (-32800)".to_string()));
+            }
+        }
+    }
+
     pub async fn send_request(
         &self,
         method: &str,

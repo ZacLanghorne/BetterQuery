@@ -496,6 +496,16 @@ export interface CopilotModelInfo {
   preview: boolean;
   isChatDefault?: boolean;
   isChatFallback?: boolean;
+  billingMultiplier?: number | null;
+  isPremium?: boolean | null;
+}
+
+export interface CopilotSelectedCompletionInfo {
+  text: string;
+  startLine: number;
+  startCharacter: number;
+  endLine: number;
+  endCharacter: number;
 }
 
 export interface CopilotInlineItem {
@@ -512,6 +522,9 @@ export interface CopilotChatSendResult {
   conversationId: string;
   turnId: string;
   reply: string;
+  modelName?: string | null;
+  creditsUsed?: number | null;
+  billingMultiplier?: number | null;
 }
 
 export interface CopilotProgressEvent {
@@ -551,4 +564,37 @@ export interface CopilotQuotaPayload {
   premiumInteractions: CopilotQuotaBucket | null;
   chat: CopilotQuotaBucket | null;
   completions: CopilotQuotaBucket | null;
+}
+
+export interface QueryParameterInput {
+  name: string;
+  paramType: string;
+  value: string;
+}
+
+export interface AppAboutInfo {
+  version: string;
+  platform: string;
+  arch: string;
+  repositoryUrl: string;
+  releasesUrl: string;
+  issuesUrl: string;
+  privacyPolicyUrl: string;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseUrl: string;
+  releaseName: string | null;
+  publishedAt: string | null;
+  releaseNotes: string | null;
+}
+
+export interface FavouritesImportSummary {
+  foldersImported: number;
+  foldersReused: number;
+  favouritesImported: number;
+  favouritesSkipped: number;
 }

@@ -44,7 +44,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   copilotEnabled: false,
   copilotInlineEnabled: true,
   copilotInlineTriggerMode: "auto",
-  copilotInlineDebounceMs: 400,
+  copilotInlineDebounceMs: 0,
   copilotChatModel: null,
   copilotShareSchemaContext: true,
   copilotIncludeViewDefinitions: true,

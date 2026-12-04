@@ -1,4 +1,4 @@
-import * as monaco from "monaco-editor";
+import * as monaco from "./monaco";
 import { useAuthStore } from "../store/useAuthStore";
 import { useCopilotStore } from "../store/useCopilotStore";
 import { useSettingsStore } from "../store/useSettingsStore";
@@ -9,11 +9,13 @@ import {
   buildInlineDocumentUri,
   isBenignInlineError,
   normalizeInlineSuggestionText,
+  resolveInlineDebounceMs,
   shouldRequestInlineCompletion,
 } from "./copilot-inline";
 import { normalizeIpcError, tauriApi } from "./tauri-api";
 
 let registered = false;
+let nextInlineSeq = 1;
 const modelTabIdMap = new WeakMap<monaco.editor.ITextModel, string>();
 
 export function registerCopilotModelTab(
@@ -21,6 +23,54 @@ export function registerCopilotModelTab(
   tabId: string
 ): void {
   modelTabIdMap.set(model, tabId);
+}
+
+function collectCopilotSchemaTables(
+  sql: string,
+  shareSchemaContext: boolean
+): [string, string, string][] {
+  if (!shareSchemaContext) return [];
+  const billingProjectId = useAuthStore.getState().profile?.billingProjectId;
+  return extractPrefetchableTables(sql, billingProjectId).map((t) => [
+    t.projectId,
+    t.datasetId,
+    t.tableName,
+  ]);
+}
+
+/**
+ * Pre-warms the Copilot language server (`didOpen`, `didFocus`, and schema context)
+ * when switching tabs or opening a model so the first inline completion has zero cold-start delay.
+ */
+export function prewarmCopilotTabDocument(
+  tabId: string,
+  filePath: string | null | undefined,
+  model: monaco.editor.ITextModel
+): void {
+  const settings = useSettingsStore.getState().settings;
+  const copilotState = useCopilotStore.getState();
+  if (
+    !settings.copilotEnabled ||
+    !settings.copilotInlineEnabled ||
+    copilotState.status?.authStatus !== "OK"
+  ) {
+    return;
+  }
+  const sql = model.getValue();
+  const uri = buildInlineDocumentUri(tabId, filePath);
+  const schemaTables = collectCopilotSchemaTables(
+    sql,
+    settings.copilotShareSchemaContext
+  );
+  void tauriApi
+    .copilotSyncDocument({
+      uri,
+      languageId: "sql",
+      version: model.getVersionId(),
+      text: sql,
+      schemaTables,
+    })
+    .catch(() => {});
 }
 
 function resolveTabIdForModel(model: monaco.editor.ITextModel): string {
@@ -94,13 +144,12 @@ export function registerCopilotInlineProvider(): void {
         }
 
         if (!explicit) {
-          const delayMs = Math.max(
-            150,
-            Math.min(2000, settings.copilotInlineDebounceMs || 400)
-          );
-          const proceeded = await waitWithCancellation(delayMs, token);
-          if (!proceeded || token.isCancellationRequested) {
-            return { items: [] };
+          const delayMs = resolveInlineDebounceMs(settings.copilotInlineDebounceMs);
+          if (delayMs > 0) {
+            const proceeded = await waitWithCancellation(delayMs, token);
+            if (!proceeded || token.isCancellationRequested) {
+              return { items: [] };
+            }
           }
         }
 
@@ -108,40 +157,42 @@ export function registerCopilotInlineProvider(): void {
         const tab = useWorkspaceStore.getState().tabs.find((t) => t.id === tabId);
         const uri = buildInlineDocumentUri(tabId, tab?.filePath);
         const version = model.getVersionId();
-        const billingProjectId =
-          useAuthStore.getState().profile?.billingProjectId;
-
-        const schemaTables: [string, string, string][] =
+        const schemaTables = collectCopilotSchemaTables(
+          fullSql,
           settings.copilotShareSchemaContext
-            ? extractPrefetchableTables(fullSql, billingProjectId).map((t) => [
-                t.projectId,
-                t.datasetId,
-                t.tableName,
-              ])
-            : [];
+        );
+
+        const sel = context.selectedSuggestionInfo;
+        const selectedCompletionInfo = sel
+          ? {
+              text: sel.text,
+              startLine: Math.max(0, sel.range.startLineNumber - 1),
+              startCharacter: Math.max(0, sel.range.startColumn - 1),
+              endLine: Math.max(0, sel.range.endLineNumber - 1),
+              endCharacter: Math.max(0, sel.range.endColumn - 1),
+            }
+          : null;
+
+        const requestSeq = nextInlineSeq++;
+        const cancelSub = token.onCancellationRequested(() => {
+          void tauriApi.copilotInlineCancel(tabId, requestSeq).catch(() => {});
+        });
 
         try {
-          await tauriApi.copilotSyncDocument({
+          const rawItems = await tauriApi.copilotInlineComplete({
+            tabId,
+            requestSeq,
             uri,
             languageId: "sql",
             version,
             text: fullSql,
             schemaTables,
-          });
-
-          if (token.isCancellationRequested) {
-            return { items: [] };
-          }
-
-          const rawItems = await tauriApi.copilotInlineComplete({
-            tabId,
-            uri,
-            version,
             line: position.lineNumber - 1,
             character: position.column - 1,
             triggerKind: explicit ? 1 : 2,
             tabSize: settings.editorTabSize || 2,
             insertSpaces: true,
+            selectedCompletionInfo,
           });
 
           if (useCopilotStore.getState().inlineStatusMessage) {
@@ -152,30 +203,36 @@ export function registerCopilotInlineProvider(): void {
             return { items: [] };
           }
 
+          const lineCount = model.getLineCount();
           const items: monaco.languages.InlineCompletion[] = [];
           for (const raw of rawItems) {
-            const normalizedText = normalizeInlineSuggestionText(
-              raw.insertText,
-              lineSuffix
-            );
+            const replacesLineSuffix =
+              raw.endLine > position.lineNumber - 1 ||
+              (raw.endLine === position.lineNumber - 1 &&
+                raw.endCharacter > position.column - 1);
+            const normalizedText = replacesLineSuffix
+              ? raw.insertText
+              : normalizeInlineSuggestionText(raw.insertText, lineSuffix);
             if (!normalizedText) continue;
 
-            const startLine = Math.max(
+            const startLine = Math.max(1, Math.min(lineCount, raw.startLine + 1));
+            const endLine = Math.max(startLine, Math.min(lineCount, raw.endLine + 1));
+            const startColumn = Math.max(
               1,
-              Math.min(model.getLineCount(), raw.startLine + 1)
+              Math.min(model.getLineMaxColumn(startLine), raw.startCharacter + 1)
             );
-            const endLine = Math.max(
-              startLine,
-              Math.min(model.getLineCount(), raw.endLine + 1)
+            const endColumn = Math.max(
+              startLine === endLine ? startColumn : 1,
+              Math.min(model.getLineMaxColumn(endLine), raw.endCharacter + 1)
             );
 
             items.push({
               insertText: normalizedText,
               range: new monaco.Range(
                 startLine,
-                raw.startCharacter + 1,
+                startColumn,
                 endLine,
-                raw.endCharacter + 1
+                endColumn
               ),
               command: raw.commandId
                 ? {
@@ -197,6 +254,8 @@ export function registerCopilotInlineProvider(): void {
             useCopilotStore.getState().setInlineStatusMessage(msg);
           }
           return { items: [] };
+        } finally {
+          cancelSub.dispose();
         }
       },
 

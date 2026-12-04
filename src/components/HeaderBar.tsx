@@ -1,4 +1,6 @@
 import {
+  Check,
+  ChevronDown,
   Code2,
   Database,
   Keyboard,
@@ -11,11 +13,14 @@ import {
   Sparkles,
   Sun,
 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { summarizeCopilotQuota } from "../lib/copilot-quota";
 import { useAuthStore } from "../store/useAuthStore";
 import { useCopilotStore } from "../store/useCopilotStore";
 import { useExplorerStore } from "../store/useExplorerStore";
 import { useSettingsStore } from "../store/useSettingsStore";
+import { useToastStore } from "../store/useToastStore";
+import { useWorkspaceStore } from "../store/useWorkspaceStore";
 
 interface HeaderBarProps {
   sidebarOpen: boolean;
@@ -32,9 +37,11 @@ export function HeaderBar({
   onOpenSettings,
   onOpenShortcuts,
 }: HeaderBarProps) {
-  const { profile, adcStatus } = useAuthStore();
+  const { profile, profiles, adcStatus, switchProfile } = useAuthStore();
   const { settings, cycleTheme } = useSettingsStore();
   const { setQuickSearchOpen } = useExplorerStore();
+  const { showToast } = useToastStore();
+  const { activeTabId, setTabLocation } = useWorkspaceStore();
   const {
     status: copilotStatus,
     quota: copilotQuota,
@@ -43,6 +50,32 @@ export function HeaderBar({
     inlinePaused,
     threadsByTabId,
   } = useCopilotStore();
+
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const profileMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!profileMenuOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        profileMenuRef.current &&
+        !profileMenuRef.current.contains(event.target as Node)
+      ) {
+        setProfileMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setProfileMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [profileMenuOpen]);
 
   const quotaSummary = summarizeCopilotQuota(copilotQuota);
 
@@ -120,23 +153,115 @@ export function HeaderBar({
 
         <div className="h-4 w-px bg-zinc-800" />
 
-        <button
-          type="button"
-          onClick={onOpenConnection}
-          className="flex items-center gap-2 rounded-md border border-zinc-800 bg-zinc-900/70 px-2.5 py-1 text-xs text-zinc-200 transition hover:border-zinc-700 hover:bg-zinc-900"
-        >
-          <span
-            className={`h-2 w-2 rounded-full ${
-              authHealthy ? "bg-emerald-400" : "bg-amber-400"
+        <div ref={profileMenuRef} className="relative flex items-center">
+          <button
+            type="button"
+            onClick={onOpenConnection}
+            className={`flex items-center gap-2 border border-zinc-800 bg-zinc-900/70 px-2.5 py-1 text-xs text-zinc-200 transition hover:border-zinc-700 hover:bg-zinc-900 ${
+              profiles.length > 1 ? "rounded-l-md border-r-0" : "rounded-md"
             }`}
-          />
-          <KeyRound className="h-3.5 w-3.5 text-zinc-400" />
-          <span className="font-medium">
-            {billingProject ? billingProject : "Set Billing Project"}
-          </span>
-          <span className="text-zinc-500">·</span>
-          <span className="max-w-44 truncate text-zinc-400">{authLabel}</span>
-        </button>
+          >
+            <span
+              className={`h-2 w-2 rounded-full ${
+                authHealthy ? "bg-emerald-400" : "bg-amber-400"
+              }`}
+            />
+            <KeyRound className="h-3.5 w-3.5 text-zinc-400" />
+            {(profiles.length > 1 ||
+              (profile?.name && profile.name !== "Default")) && (
+              <span className="rounded bg-sky-500/15 px-1.5 py-0.2 text-[10px] font-medium text-sky-300 ring-1 ring-sky-500/30">
+                {profile?.name}
+              </span>
+            )}
+            <span className="font-medium">
+              {billingProject ? billingProject : "Set Billing Project"}
+            </span>
+            <span className="text-zinc-500">·</span>
+            <span className="max-w-44 truncate text-zinc-400">{authLabel}</span>
+          </button>
+
+          {profiles.length > 1 && (
+            <button
+              type="button"
+              onClick={() => setProfileMenuOpen((v) => !v)}
+              title="Quick switch connection profile"
+              aria-label="Switch connection profile"
+              className="flex h-[26px] items-center rounded-r-md border border-zinc-800 bg-zinc-900/70 px-1.5 text-zinc-400 transition hover:border-zinc-700 hover:bg-zinc-900 hover:text-zinc-100"
+            >
+              <ChevronDown className="h-3.5 w-3.5" />
+            </button>
+          )}
+
+          {profileMenuOpen && profiles.length > 1 && (
+            <div className="absolute top-full left-0 z-40 mt-1.5 w-64 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950 py-1 shadow-xl">
+              <div className="px-2.5 py-1 text-[10px] font-semibold tracking-wider text-zinc-500 uppercase">
+                Connection Profiles
+              </div>
+              <div className="max-h-60 overflow-y-auto">
+                {profiles.map((p) => {
+                  const isCurrent = p.id === profile?.id;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => {
+                        setProfileMenuOpen(false);
+                        if (isCurrent) return;
+                        void switchProfile(p.id)
+                          .then((switched) => {
+                            if (activeTabId) {
+                              setTabLocation(
+                                activeTabId,
+                                switched.defaultLocation || "US"
+                              );
+                            }
+                            showToast(
+                              `Switched profile to "${switched.name}"`,
+                              "success"
+                            );
+                          })
+                          .catch((err) => {
+                            showToast(
+                              err instanceof Error ? err.message : String(err),
+                              "error"
+                            );
+                          });
+                      }}
+                      className={`flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs transition ${
+                        isCurrent
+                          ? "bg-sky-500/10 text-sky-200"
+                          : "text-zinc-300 hover:bg-zinc-900"
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-medium">{p.name}</div>
+                        <div className="truncate font-mono-code text-[10px] text-zinc-500">
+                          {p.billingProjectId.trim() || "No billing project"} ·{" "}
+                          {p.defaultLocation}
+                        </div>
+                      </div>
+                      {isCurrent && (
+                        <Check className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="mt-1 border-t border-zinc-800 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setProfileMenuOpen(false);
+                    onOpenConnection();
+                  }}
+                  className="w-full px-2.5 py-1.5 text-left text-xs text-sky-400 hover:bg-zinc-900"
+                >
+                  Manage Profiles...
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
       </div>
 
       <div className="flex items-center gap-2">

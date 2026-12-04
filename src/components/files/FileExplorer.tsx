@@ -9,6 +9,7 @@ import {
   FilePlus,
   FileText,
   Folder,
+  FolderInput,
   FolderOpen,
   FolderPlus,
   FolderX,
@@ -100,6 +101,25 @@ export function FileExplorer() {
     isDir: boolean;
   } | null>(null);
   const [dragOverDir, setDragOverDir] = useState<string | null>(null);
+  const [pathBarOpen, setPathBarOpen] = useState(false);
+  const [directPathInput, setDirectPathInput] = useState("");
+
+  const handleOpenDirectPath = async () => {
+    let cleaned = directPathInput.trim();
+    if (
+      cleaned.length >= 2 &&
+      ((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+        (cleaned.startsWith("'") && cleaned.endsWith("'")))
+    ) {
+      cleaned = cleaned.slice(1, -1).trim();
+    }
+    if (!cleaned) return;
+    await openFolder(cleaned, true);
+    if (!useFilesStore.getState().error) {
+      setDirectPathInput("");
+      setPathBarOpen(false);
+    }
+  };
 
   const activeTab = tabs.find((t) => t.id === activeTabId);
 
@@ -259,6 +279,40 @@ export function FileExplorer() {
             <span>Open SQL File...</span>
           </button>
         </div>
+
+        {error && (
+          <div className="mt-3 rounded-md border border-rose-500/35 bg-rose-500/10 px-2.5 py-2 text-[11px] text-rose-300">
+            {error}
+          </div>
+        )}
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void handleOpenDirectPath();
+          }}
+          className="mt-4 space-y-1.5 border-t border-zinc-800/80 pt-3"
+        >
+          <label className="block text-[11px] font-medium text-zinc-400">
+            Or open path directly (local or UNC)
+          </label>
+          <div className="flex items-center gap-1.5">
+            <input
+              type="text"
+              value={directPathInput}
+              onChange={(e) => setDirectPathInput(e.target.value)}
+              placeholder="\\server\share\folder or Z:\sql"
+              className="min-w-0 flex-1 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono-code text-[11px] text-zinc-100 placeholder:text-zinc-600 focus:border-sky-500 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={!directPathInput.trim()}
+              className="shrink-0 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
+            >
+              Open
+            </button>
+          </div>
+        </form>
 
         {recent.length > 0 && (
           <div className="mt-5">
@@ -725,6 +779,18 @@ export function FileExplorer() {
           </button>
           <button
             type="button"
+            onClick={() => setPathBarOpen((v) => !v)}
+            title="Open folder by path (local or network UNC)"
+            className={`rounded p-1 transition ${
+              pathBarOpen
+                ? "bg-zinc-900 text-sky-400"
+                : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100"
+            }`}
+          >
+            <FolderInput className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
             onClick={() => void closeFolder()}
             title="Close Folder"
             className="rounded p-1 text-zinc-400 hover:bg-zinc-900 hover:text-rose-400"
@@ -733,6 +799,38 @@ export function FileExplorer() {
           </button>
         </div>
       </div>
+
+      {pathBarOpen && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void handleOpenDirectPath();
+          }}
+          className="flex items-center gap-1.5 border-b border-zinc-800 bg-zinc-900/50 p-2"
+        >
+          <input
+            type="text"
+            autoFocus
+            value={directPathInput}
+            onChange={(e) => setDirectPathInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.stopPropagation();
+                setPathBarOpen(false);
+              }
+            }}
+            placeholder="\\server\share\folder or Z:\sql"
+            className="min-w-0 flex-1 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono-code text-[11px] text-zinc-100 placeholder:text-zinc-600 focus:border-sky-500 focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={!directPathInput.trim()}
+            className="shrink-0 rounded bg-sky-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-sky-500 disabled:opacity-40"
+          >
+            Open
+          </button>
+        </form>
+      )}
 
       {/* Filter Input */}
       <div className="border-b border-zinc-800 p-2">

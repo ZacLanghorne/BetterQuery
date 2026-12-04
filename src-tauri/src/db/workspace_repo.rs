@@ -91,7 +91,7 @@ fn default_copilot_trigger_mode() -> String {
 }
 
 fn default_copilot_debounce_ms() -> u32 {
-    400
+    0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,7 +209,7 @@ impl Default for AppSettings {
             copilot_enabled: false,
             copilot_inline_enabled: true,
             copilot_inline_trigger_mode: "auto".to_string(),
-            copilot_inline_debounce_ms: 400,
+            copilot_inline_debounce_ms: 0,
             copilot_chat_model: None,
             copilot_share_schema_context: true,
             copilot_include_view_definitions: true,
@@ -330,6 +330,11 @@ pub fn save_profile(
     if profile.id.trim().is_empty() {
         profile.id = Uuid::new_v4().to_string();
     }
+    if profile.name.trim().is_empty() {
+        profile.name = "Default".to_string();
+    } else {
+        profile.name = profile.name.trim().to_string();
+    }
     if profile.created_at == 0 {
         profile.created_at = profile.updated_at;
     }
@@ -343,6 +348,118 @@ pub fn save_profile(
         }
         insert_or_update_profile(conn, &profile)?;
         Ok(profile)
+    })
+}
+
+pub fn list_profiles(db: &Database) -> Result<Vec<ConnectionProfile>, AppError> {
+    let _ = get_or_create_active_profile(db)?;
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, name, auth_type, service_account_path, oauth_client_id, oauth_client_secret,
+                    oauth_account_email, billing_project_id, default_location, visible_projects_json,
+                    is_active, created_at, updated_at
+             FROM profiles
+             ORDER BY is_active DESC, created_at ASC, updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], row_to_profile)?;
+        let mut list = Vec::new();
+        for item in rows {
+            list.push(item?);
+        }
+        Ok(list)
+    })
+}
+
+pub fn set_active_profile(
+    db: &Database,
+    profile_id: &str,
+) -> Result<ConnectionProfile, AppError> {
+    let now = Utc::now().timestamp();
+    db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let exists: Option<String> = tx
+            .query_row(
+                "SELECT id FROM profiles WHERE id = ?1",
+                params![profile_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(AppError::Config(format!(
+                "Connection profile not found: {profile_id}"
+            )));
+        }
+
+        tx.execute("UPDATE profiles SET is_active = 0", [])?;
+        tx.execute(
+            "UPDATE profiles SET is_active = 1, updated_at = ?2 WHERE id = ?1",
+            params![profile_id, now],
+        )?;
+        let active: ConnectionProfile = tx.query_row(
+            "SELECT id, name, auth_type, service_account_path, oauth_client_id, oauth_client_secret,
+                    oauth_account_email, billing_project_id, default_location, visible_projects_json,
+                    is_active, created_at, updated_at
+             FROM profiles
+             WHERE id = ?1",
+            params![profile_id],
+            row_to_profile,
+        )?;
+        tx.commit()?;
+        Ok(active)
+    })
+}
+
+pub fn delete_profile(db: &Database, profile_id: &str) -> Result<ConnectionProfile, AppError> {
+    let now = Utc::now().timestamp();
+    db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let total: i64 = tx.query_row("SELECT COUNT(*) FROM profiles", [], |r| r.get(0))?;
+        if total <= 1 {
+            return Err(AppError::Config(
+                "Cannot delete the last remaining connection profile.".to_string(),
+            ));
+        }
+
+        let target_active: Option<i64> = tx
+            .query_row(
+                "SELECT is_active FROM profiles WHERE id = ?1",
+                params![profile_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(was_active_int) = target_active else {
+            return Err(AppError::Config(format!(
+                "Connection profile not found: {profile_id}"
+            )));
+        };
+
+        tx.execute("DELETE FROM profiles WHERE id = ?1", params![profile_id])?;
+
+        if was_active_int != 0 {
+            let next_id: String = tx.query_row(
+                "SELECT id FROM profiles ORDER BY created_at ASC, updated_at DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?;
+            tx.execute("UPDATE profiles SET is_active = 0", [])?;
+            tx.execute(
+                "UPDATE profiles SET is_active = 1, updated_at = ?2 WHERE id = ?1",
+                params![next_id, now],
+            )?;
+        }
+
+        let active: ConnectionProfile = tx.query_row(
+            "SELECT id, name, auth_type, service_account_path, oauth_client_id, oauth_client_secret,
+                    oauth_account_email, billing_project_id, default_location, visible_projects_json,
+                    is_active, created_at, updated_at
+             FROM profiles
+             ORDER BY is_active DESC, created_at ASC
+             LIMIT 1",
+            [],
+            row_to_profile,
+        )?;
+        tx.commit()?;
+        Ok(active)
     })
 }
 
@@ -788,5 +905,51 @@ mod tests {
         let found = list_query_history(&db, 50, Some("users")).expect("search history");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].session_id.as_deref(), Some("sess_1"));
+    }
+
+    #[test]
+    fn multiple_profiles_switch_and_delete_work() {
+        let db = Database::open_in_memory().expect("db");
+        let dev = get_or_create_active_profile(&db).expect("default profile");
+        assert_eq!(list_profiles(&db).expect("list").len(), 1);
+
+        let prod = save_profile(
+            &db,
+            ConnectionProfile {
+                id: String::new(),
+                name: "Prod".to_string(),
+                auth_type: AuthType::Adc,
+                service_account_path: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
+                oauth_account_email: None,
+                billing_project_id: "analytics-prod".to_string(),
+                default_location: "EU".to_string(),
+                visible_projects: vec!["analytics-prod".to_string()],
+                is_active: true,
+                created_at: 0,
+                updated_at: 0,
+            },
+        )
+        .expect("save prod");
+
+        let all = list_profiles(&db).expect("list all");
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].id, prod.id);
+        assert!(all[0].is_active);
+
+        let switched = set_active_profile(&db, &dev.id).expect("switch to dev");
+        assert_eq!(switched.id, dev.id);
+        assert!(switched.is_active);
+        assert_eq!(get_or_create_active_profile(&db).unwrap().id, dev.id);
+
+        // Deleting active profile promotes remaining profile
+        let remaining_active = delete_profile(&db, &dev.id).expect("delete active dev");
+        assert_eq!(remaining_active.id, prod.id);
+        assert!(remaining_active.is_active);
+
+        // Deleting last remaining profile is rejected
+        let err = delete_profile(&db, &prod.id).expect_err("cannot delete last profile");
+        assert!(err.to_string().contains("last remaining"));
     }
 }

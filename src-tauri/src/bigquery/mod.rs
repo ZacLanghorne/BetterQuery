@@ -16,6 +16,41 @@ use tokio::time::sleep;
 
 pub const BQ_API_BASE: &str = "https://bigquery.googleapis.com/bigquery/v2";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetryDecision {
+    RefreshTokenAndRetry,
+    BackoffAndRetry,
+    ReturnResponse,
+}
+
+pub(crate) fn decide_http_retry(
+    status: StatusCode,
+    idempotent: bool,
+    refreshed_on_401: bool,
+    attempt: usize,
+    max_attempts: usize,
+) -> RetryDecision {
+    if status == StatusCode::UNAUTHORIZED && !refreshed_on_401 {
+        return RetryDecision::RefreshTokenAndRetry;
+    }
+
+    if idempotent
+        && matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS
+                | StatusCode::INTERNAL_SERVER_ERROR
+                | StatusCode::BAD_GATEWAY
+                | StatusCode::SERVICE_UNAVAILABLE
+                | StatusCode::GATEWAY_TIMEOUT
+        )
+        && attempt + 1 < max_attempts
+    {
+        return RetryDecision::BackoffAndRetry;
+    }
+
+    RetryDecision::ReturnResponse
+}
+
 pub struct BigQueryClient {
     http: reqwest::Client,
     auth: Arc<AuthManager>,
@@ -61,7 +96,8 @@ impl BigQueryClient {
         let mut refreshed_on_401 = false;
         let max_attempts = if idempotent { 4 } else { 1 };
 
-        for attempt in 0..max_attempts {
+        let mut attempt = 0_usize;
+        loop {
             let token = self.auth.access_token(profile).await?;
             let mut req = self
                 .http
@@ -78,6 +114,7 @@ impl BigQueryClient {
                 Err(err) if idempotent && attempt + 1 < max_attempts => {
                     let backoff_ms = 250 * (1_u64 << attempt);
                     sleep(Duration::from_millis(backoff_ms)).await;
+                    attempt += 1;
                     let _ = err;
                     continue;
                 }
@@ -87,31 +124,57 @@ impl BigQueryClient {
             let status = resp.status();
             let text = resp.text().await?;
 
-            if status == StatusCode::UNAUTHORIZED && !refreshed_on_401 {
-                refreshed_on_401 = true;
-                self.auth.invalidate_token().await;
-                continue;
+            match decide_http_retry(status, idempotent, refreshed_on_401, attempt, max_attempts) {
+                RetryDecision::RefreshTokenAndRetry => {
+                    refreshed_on_401 = true;
+                    self.auth.invalidate_token().await;
+                    continue;
+                }
+                RetryDecision::BackoffAndRetry => {
+                    let backoff_ms = 250 * (1_u64 << attempt);
+                    sleep(Duration::from_millis(backoff_ms)).await;
+                    attempt += 1;
+                    continue;
+                }
+                RetryDecision::ReturnResponse => return Ok((status, text)),
             }
-
-            if idempotent
-                && matches!(
-                    status,
-                    StatusCode::TOO_MANY_REQUESTS
-                        | StatusCode::INTERNAL_SERVER_ERROR
-                        | StatusCode::BAD_GATEWAY
-                        | StatusCode::SERVICE_UNAVAILABLE
-                        | StatusCode::GATEWAY_TIMEOUT
-                )
-                && attempt + 1 < max_attempts
-            {
-                let backoff_ms = 250 * (1_u64 << attempt);
-                sleep(Duration::from_millis(backoff_ms)).await;
-                continue;
-            }
-
-            return Ok((status, text));
         }
+    }
+}
 
-        Err(AppError::Network("Exhausted BigQuery retry attempts".to_string()))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_idempotent_401_refreshes_once_even_with_single_attempt_budget() {
+        assert_eq!(
+            decide_http_retry(StatusCode::UNAUTHORIZED, false, false, 0, 1),
+            RetryDecision::RefreshTokenAndRetry
+        );
+        assert_eq!(
+            decide_http_retry(StatusCode::UNAUTHORIZED, false, true, 0, 1),
+            RetryDecision::ReturnResponse
+        );
+        assert_eq!(
+            decide_http_retry(StatusCode::INTERNAL_SERVER_ERROR, false, false, 0, 1),
+            RetryDecision::ReturnResponse
+        );
+    }
+
+    #[test]
+    fn idempotent_transient_errors_backoff_until_max_attempts() {
+        assert_eq!(
+            decide_http_retry(StatusCode::TOO_MANY_REQUESTS, true, false, 0, 4),
+            RetryDecision::BackoffAndRetry
+        );
+        assert_eq!(
+            decide_http_retry(StatusCode::SERVICE_UNAVAILABLE, true, false, 3, 4),
+            RetryDecision::ReturnResponse
+        );
+        assert_eq!(
+            decide_http_retry(StatusCode::BAD_REQUEST, true, false, 0, 4),
+            RetryDecision::ReturnResponse
+        );
     }
 }

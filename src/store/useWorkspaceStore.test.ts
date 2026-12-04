@@ -66,6 +66,7 @@ describe("useWorkspaceStore", () => {
       preferredLocation: "US",
       pendingGuardConfirmation: null,
       pendingCloseDirtyTabId: null,
+      pendingAppClose: false,
       resultTabs: [],
       activeResultTabId: null,
       resultsPanelView: "results",
@@ -698,5 +699,117 @@ describe("useWorkspaceStore", () => {
     });
     expect(state.activeResultTabId).toBe("res_child_1");
     expect(state.nextResultNumber).toBe(3);
+  });
+
+  it("prompts on app close when disk-backed tabs are dirty and supports cancel, discard_all, and save_all", async () => {
+    vi.mocked(tauriApi.fsReadFile).mockResolvedValue({
+      path: "C:\\sql\\dirty.sql",
+      name: "dirty.sql",
+      content: "SELECT 1;",
+      modifiedAt: 100,
+      sizeBytes: 9,
+    });
+    vi.mocked(tauriApi.fsWriteFile).mockResolvedValue({
+      path: "C:\\sql\\dirty.sql",
+      name: "dirty.sql",
+      modifiedAt: 200,
+      sizeBytes: 12,
+    });
+
+    await useWorkspaceStore.getState().initTabs("p1", "US");
+    const tabId = await useWorkspaceStore.getState().openFileInTab("C:\\sql\\dirty.sql");
+
+    // Clean tab does not block window close
+    expect(useWorkspaceStore.getState().requestAppClose()).toBe(false);
+    expect(useWorkspaceStore.getState().pendingAppClose).toBe(false);
+
+    // Dirty tab blocks window close
+    useWorkspaceStore.getState().setTabSql(tabId, "SELECT 999;");
+    expect(useWorkspaceStore.getState().requestAppClose()).toBe(true);
+    expect(useWorkspaceStore.getState().pendingAppClose).toBe(true);
+
+    // Cancel leaves dirty state intact
+    await expect(useWorkspaceStore.getState().confirmAppClose("cancel")).resolves.toBe(
+      false
+    );
+    expect(useWorkspaceStore.getState().pendingAppClose).toBe(false);
+    expect(isTabDirty(useWorkspaceStore.getState().tabs.find((t) => t.id === tabId)!)).toBe(
+      true
+    );
+
+    // Save all writes file and allows window close
+    expect(useWorkspaceStore.getState().requestAppClose()).toBe(true);
+    await expect(useWorkspaceStore.getState().confirmAppClose("save_all")).resolves.toBe(
+      true
+    );
+    expect(tauriApi.fsWriteFile).toHaveBeenCalledWith(
+      "C:\\sql\\dirty.sql",
+      "SELECT 999;"
+    );
+    expect(useWorkspaceStore.getState().pendingAppClose).toBe(false);
+
+    // Discard all clears modal and allows window close without saving
+    useWorkspaceStore.getState().setTabSql(tabId, "SELECT 42;");
+    expect(useWorkspaceStore.getState().requestAppClose()).toBe(true);
+    await expect(useWorkspaceStore.getState().confirmAppClose("discard_all")).resolves.toBe(
+      true
+    );
+    expect(useWorkspaceStore.getState().pendingAppClose).toBe(false);
+  });
+
+  it("forwards per-tab useQueryCache and named queryParameters on dryRun and executeQuery", async () => {
+    await useWorkspaceStore.getState().initTabs("p1", "US");
+    const tabId = useWorkspaceStore.getState().activeTabId;
+    useWorkspaceStore
+      .getState()
+      .setTabSql(tabId, "SELECT @min_score AS s WHERE region = @region");
+    useWorkspaceStore.getState().setTabUseQueryCache(tabId, false);
+    useWorkspaceStore.getState().setTabQueryParameters(tabId, [
+      { name: "min_score", paramType: "INT64", value: "10" },
+      { name: "region", paramType: "STRING", value: "EU" },
+    ]);
+
+    await useWorkspaceStore.getState().triggerDryRun(tabId);
+    expect(tauriApi.dryRunQuery).toHaveBeenLastCalledWith({
+      sql: "SELECT @min_score AS s WHERE region = @region",
+      location: "US",
+      sessionId: null,
+      queryParameters: [
+        { name: "min_score", paramType: "INT64", value: "10" },
+        { name: "region", paramType: "STRING", value: "EU" },
+      ],
+    });
+
+    vi.mocked(tauriApi.executeQuery).mockResolvedValueOnce({
+      resultId: "res_params",
+      jobId: "bq_params",
+      billingProjectId: "proj",
+      location: "US",
+      sessionId: null,
+      elapsedMs: 12,
+      totalBytesProcessed: 0,
+      totalBytesBilled: 0,
+      cacheHit: false,
+      estimatedCostUsd: 0,
+      statementType: "SELECT",
+      consoleUrl: "https://console.cloud.google.com",
+      schema: [],
+      rows: [],
+      totalRows: 0,
+      loadedRows: 0,
+      truncated: false,
+      appliedRowLimit: null,
+    });
+
+    await useWorkspaceStore.getState().executeQuery(tabId);
+    expect(tauriApi.executeQuery).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        useQueryCache: false,
+        queryParameters: [
+          { name: "min_score", paramType: "INT64", value: "10" },
+          { name: "region", paramType: "STRING", value: "EU" },
+        ],
+      })
+    );
   });
 });

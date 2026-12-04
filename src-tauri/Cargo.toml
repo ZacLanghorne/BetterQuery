@@ -1,6 +1,6 @@
 [package]
 name = "betterquery"
-version = "0.2.0"
+version = "1.0.0"
 description = "Fast, high-ergonomics Windows desktop IDE for Google BigQuery"
 authors = ["BetterQuery Contributors"]
 license = "MIT"
@@ -35,3 +35,8 @@ keyring = { version = "3", features = ["windows-native"] }
 sha2 = "0.10"
 base64 = "0.22"
 rand = "0.8"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

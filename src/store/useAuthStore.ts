@@ -9,6 +9,7 @@ import type {
 
 interface AuthState {
   profile: ConnectionProfile | null;
+  profiles: ConnectionProfile[];
   adcStatus: AdcStatus | null;
   oauthDefaults: OAuthClientConfig | null;
   loading: boolean;
@@ -19,13 +20,26 @@ interface AuthState {
   init: () => Promise<void>;
   refreshAdcStatus: () => Promise<void>;
   saveProfile: (profile: ConnectionProfile) => Promise<ConnectionProfile>;
+  switchProfile: (profileId: string) => Promise<ConnectionProfile>;
+  createProfile: (base?: Partial<ConnectionProfile>) => Promise<ConnectionProfile>;
+  deleteProfile: (profileId: string) => Promise<ConnectionProfile>;
   testConnection: (profileOverride?: ConnectionProfile) => Promise<void>;
   oauthSignIn: (profileOverride?: ConnectionProfile) => Promise<ConnectionProfile>;
   oauthSignOut: () => Promise<ConnectionProfile>;
 }
 
-export const useAuthStore = create<AuthState>((set) => ({
+function nextDefaultProfileName(existing: ConnectionProfile[]): string {
+  const taken = new Set(existing.map((p) => p.name.trim().toLowerCase()));
+  let idx = existing.length + 1;
+  while (taken.has(`profile ${idx}`)) {
+    idx += 1;
+  }
+  return `Profile ${idx}`;
+}
+
+export const useAuthStore = create<AuthState>((set, get) => ({
   profile: null,
+  profiles: [],
   adcStatus: null,
   oauthDefaults: null,
   loading: true,
@@ -37,12 +51,13 @@ export const useAuthStore = create<AuthState>((set) => ({
   init: async () => {
     set({ loading: true });
     try {
-      const [profile, adcStatus, oauthDefaults] = await Promise.all([
+      const [profile, profiles, adcStatus, oauthDefaults] = await Promise.all([
         tauriApi.getActiveProfile(),
+        tauriApi.profilesList(),
         tauriApi.detectAdc(),
         tauriApi.getOAuthDefaults(),
       ]);
-      set({ profile, adcStatus, oauthDefaults, loading: false });
+      set({ profile, profiles, adcStatus, oauthDefaults, loading: false });
     } catch {
       set({ loading: false });
     }
@@ -55,9 +70,86 @@ export const useAuthStore = create<AuthState>((set) => ({
 
   saveProfile: async (profile) => {
     const saved = await tauriApi.saveProfile(profile);
-    const oauthDefaults = await tauriApi.getOAuthDefaults();
-    set({ profile: saved, oauthDefaults, testResult: null, testError: null });
+    const [profiles, oauthDefaults] = await Promise.all([
+      tauriApi.profilesList(),
+      tauriApi.getOAuthDefaults(),
+    ]);
+    set({
+      profile: saved,
+      profiles,
+      oauthDefaults,
+      testResult: null,
+      testError: null,
+    });
     return saved;
+  },
+
+  switchProfile: async (profileId) => {
+    const active = await tauriApi.profileSetActive(profileId);
+    const [profiles, oauthDefaults] = await Promise.all([
+      tauriApi.profilesList(),
+      tauriApi.getOAuthDefaults(),
+    ]);
+    set({
+      profile: active,
+      profiles,
+      oauthDefaults,
+      testResult: null,
+      testError: null,
+    });
+    return active;
+  },
+
+  createProfile: async (base) => {
+    const existing = get().profiles;
+    const now = Math.floor(Date.now() / 1000);
+    const draft: ConnectionProfile = {
+      id:
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `profile-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      name: base?.name?.trim() || nextDefaultProfileName(existing),
+      authType: base?.authType ?? "adc",
+      serviceAccountPath: base?.serviceAccountPath ?? null,
+      oauthClientId: base?.oauthClientId ?? null,
+      oauthClientSecret: base?.oauthClientSecret ?? null,
+      oauthAccountEmail: base?.oauthAccountEmail ?? null,
+      billingProjectId: base?.billingProjectId ?? "",
+      defaultLocation: base?.defaultLocation ?? "US",
+      visibleProjects: base?.visibleProjects ?? ["bigquery-public-data"],
+      isActive: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const saved = await tauriApi.saveProfile(draft);
+    const [profiles, oauthDefaults] = await Promise.all([
+      tauriApi.profilesList(),
+      tauriApi.getOAuthDefaults(),
+    ]);
+    set({
+      profile: saved,
+      profiles,
+      oauthDefaults,
+      testResult: null,
+      testError: null,
+    });
+    return saved;
+  },
+
+  deleteProfile: async (profileId) => {
+    const nextActive = await tauriApi.profileDelete(profileId);
+    const [profiles, oauthDefaults] = await Promise.all([
+      tauriApi.profilesList(),
+      tauriApi.getOAuthDefaults(),
+    ]);
+    set({
+      profile: nextActive,
+      profiles,
+      oauthDefaults,
+      testResult: null,
+      testError: null,
+    });
+    return nextActive;
   },
 
   testConnection: async (profileOverride) => {
@@ -75,9 +167,13 @@ export const useAuthStore = create<AuthState>((set) => ({
     set({ oauthSigningIn: true, testResult: null, testError: null });
     try {
       const updated = await tauriApi.oauthSignIn(profileOverride);
-      const oauthDefaults = await tauriApi.getOAuthDefaults();
+      const [profiles, oauthDefaults] = await Promise.all([
+        tauriApi.profilesList(),
+        tauriApi.getOAuthDefaults(),
+      ]);
       set({
         profile: updated,
+        profiles,
         oauthDefaults,
         oauthSigningIn: false,
         testError: null,
@@ -92,7 +188,8 @@ export const useAuthStore = create<AuthState>((set) => ({
 
   oauthSignOut: async () => {
     const updated = await tauriApi.oauthSignOut();
-    set({ profile: updated, testResult: null, testError: null });
+    const profiles = await tauriApi.profilesList();
+    set({ profile: updated, profiles, testResult: null, testError: null });
     return updated;
   },
 }));

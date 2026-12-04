@@ -1415,7 +1415,7 @@ async fn build_table_inspector_detail(
         if !profile.billing_project_id.trim().is_empty() && !view_use_legacy_sql.unwrap_or(false)
         {
             if let Ok(dry) =
-                jobs::dry_run(client, profile, q, tbl.location.as_deref(), None, 6.25).await
+                jobs::dry_run(client, profile, q, tbl.location.as_deref(), None, &[], 6.25).await
             {
                 for fqn in dry.referenced_tables {
                     let parts: Vec<&str> = fqn.split('.').collect();

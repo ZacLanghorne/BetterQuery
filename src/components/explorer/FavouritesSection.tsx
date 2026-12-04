@@ -1,3 +1,4 @@
+import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   Braces,
   Check,
@@ -8,6 +9,7 @@ import {
   Code2,
   Columns3,
   Copy,
+  Download,
   FilePlus2,
   Folder,
   FolderInput,
@@ -23,6 +25,7 @@ import {
   TerminalSquare,
   Trash2,
   Type,
+  Upload,
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -48,6 +51,7 @@ import {
   isDescendantFolder,
   resolveFavouriteDisplay,
 } from "../../lib/favourites-tree";
+import { normalizeIpcError, tauriApi } from "../../lib/tauri-api";
 import {
   mapResourceTypeToFavKind,
   type SelectedResourceTarget,
@@ -87,6 +91,7 @@ export function FavouritesSection() {
     loadDatasets,
     loadResources,
     loadResourceSchema,
+    loadFavourites,
     selectResource,
     previewResource,
     openObjectInspector,
@@ -1772,6 +1777,63 @@ export function FavouritesSection() {
             className="rounded p-1 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100"
           >
             <FolderPlus className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              void (async () => {
+                try {
+                  const dest = await save({
+                    title: "Export Favourites & SQL Templates",
+                    defaultPath: "betterquery-favourites.json",
+                    filters: [{ name: "JSON", extensions: ["json"] }],
+                  });
+                  if (typeof dest !== "string" || !dest) return;
+                  const count = await tauriApi.favouritesExportJson(dest);
+                  showToast(
+                    `Exported ${count} favourite${count === 1 ? "" : "s"} to JSON`,
+                    "success"
+                  );
+                } catch (err) {
+                  showToast(normalizeIpcError(err).message, "error");
+                }
+              })();
+            }}
+            title="Export favourites & SQL templates to JSON"
+            className="rounded p-1 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100"
+          >
+            <Download className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              void (async () => {
+                try {
+                  const src = await open({
+                    multiple: false,
+                    title: "Import Favourites & SQL Templates",
+                    filters: [{ name: "JSON", extensions: ["json"] }],
+                  });
+                  if (typeof src !== "string" || !src) return;
+                  const summary = await tauriApi.favouritesImportJson(src);
+                  await loadFavourites();
+                  const skippedNote =
+                    summary.favouritesSkipped > 0
+                      ? ` (${summary.favouritesSkipped} skipped)`
+                      : "";
+                  showToast(
+                    `Imported ${summary.favouritesImported} favourite${summary.favouritesImported === 1 ? "" : "s"} and ${summary.foldersImported} folder${summary.foldersImported === 1 ? "" : "s"}${skippedNote}`,
+                    "success"
+                  );
+                } catch (err) {
+                  showToast(normalizeIpcError(err).message, "error");
+                }
+              })();
+            }}
+            title="Import favourites & SQL templates from JSON"
+            className="rounded p-1 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100"
+          >
+            <Upload className="h-3.5 w-3.5" />
           </button>
         </div>
       </div>

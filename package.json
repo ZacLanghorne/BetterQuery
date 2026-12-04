@@ -1,7 +1,7 @@
 {
   "name": "betterquery",
   "private": true,
-  "version": "0.2.0",
+  "version": "1.0.0",
   "license": "MIT",
   "homepage": "https://github.com/ZacLanghorne/BetterQuery",
   "repository": {
@@ -14,6 +14,7 @@
     "build": "vite build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "check:versions": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-versions.ps1",
     "tauri": "tauri"
   },
   "dependencies": {

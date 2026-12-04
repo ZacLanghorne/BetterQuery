@@ -2,8 +2,9 @@ use crate::bigquery::error_parser::{diagnostics_from_job_errors, parse_rest_erro
 use crate::bigquery::limit_rewriter;
 use crate::bigquery::types::{
     build_query_job_request, estimate_cost_usd, BqJobListResponse, BqJobResponse, BqListedJob,
-    BqProjectsListResponse, BqQueryResultsResponse, ColumnSchema, ConnectionTestResult,
-    DryRunResponse, QueryExecutionResult, QueryJobRequestOptions, SessionAbortResult,
+    BqProjectsListResponse, BqQueryParameter, BqQueryResultsResponse, ColumnSchema,
+    ConnectionTestResult, DryRunResponse, QueryExecutionResult, QueryJobRequestOptions,
+    SessionAbortResult,
 };
 use crate::bigquery::value_decoder::decode_rows;
 use crate::bigquery::BigQueryClient;
@@ -32,6 +33,8 @@ pub struct ExecuteQueryParams<'a> {
     pub row_limit: Option<i64>,
     pub create_session: bool,
     pub session_id: Option<&'a str>,
+    pub use_query_cache: bool,
+    pub query_parameters: &'a [BqQueryParameter],
     pub cost_per_tib_usd: f64,
 }
 
@@ -200,6 +203,7 @@ pub async fn dry_run(
     sql: &str,
     location: Option<&str>,
     session_id: Option<&str>,
+    query_parameters: &[BqQueryParameter],
     cost_per_tib_usd: f64,
 ) -> Result<DryRunResponse, AppError> {
     let billing = require_billing_project(profile)?;
@@ -220,9 +224,11 @@ pub async fn dry_run(
         location,
         sql,
         dry_run: true,
+        use_query_cache: false,
         max_bytes_billed: None,
         create_session: false,
         session_id,
+        query_parameters: query_parameters.to_vec(),
     });
 
     let path = format!("/projects/{}/jobs", encode(billing));
@@ -427,9 +433,11 @@ async fn run_job_lifecycle(
         location: Some(location),
         sql: params.sql,
         dry_run: false,
+        use_query_cache: params.use_query_cache,
         max_bytes_billed: params.max_bytes_billed,
         create_session: params.create_session,
         session_id: params.session_id,
+        query_parameters: params.query_parameters.to_vec(),
     });
 
     let insert_path = format!("/projects/{}/jobs", encode(billing));
@@ -984,9 +992,11 @@ pub async fn abort_session(
         location: Some(location),
         sql: "CALL BQ.ABORT_SESSION();",
         dry_run: false,
+        use_query_cache: false,
         max_bytes_billed: None,
         create_session: false,
         session_id: Some(session_id),
+        query_parameters: Vec::new(),
     });
 
     let insert_path = format!("/projects/{}/jobs", encode(billing));

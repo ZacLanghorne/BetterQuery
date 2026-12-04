@@ -1,8 +1,9 @@
 use crate::db::favourites_repo::{
     create_favourite_folder, create_query_favourite, delete_favourite, delete_favourite_folder,
-    list_favourite_folders, list_favourites, move_favourite, move_favourite_folder,
-    rename_favourite, rename_favourite_folder, toggle_favourite, update_query_favourite,
-    CreateQueryFavouriteInput, FavouriteFolder, FavouriteItem, ToggleFavouriteInput,
+    export_favourites_bundle, import_favourites_bundle, list_favourite_folders, list_favourites,
+    move_favourite, move_favourite_folder, rename_favourite, rename_favourite_folder,
+    toggle_favourite, update_query_favourite, CreateQueryFavouriteInput, FavouriteFolder,
+    FavouriteItem, FavouritesExportBundle, FavouritesImportSummary, ToggleFavouriteInput,
     UpdateQueryFavouriteInput,
 };
 use crate::error::AppError;
@@ -140,4 +141,45 @@ pub async fn favourite_folders_delete(
     tokio::task::spawn_blocking(move || delete_favourite_folder(&db, &id))
         .await
         .map_err(|e| AppError::Internal(format!("Favourite folder delete failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn favourites_export_json(
+    state: State<'_, AppState>,
+    file_path: String,
+) -> Result<usize, AppError> {
+    let db = state.db.clone();
+    let bundle = tokio::task::spawn_blocking(move || export_favourites_bundle(&db))
+        .await
+        .map_err(|e| AppError::Internal(format!("Favourites export failed: {e}")))??;
+    let count = bundle.favourites.len();
+    let json = serde_json::to_string_pretty(&bundle)?;
+    tokio::fs::write(&file_path, json.as_bytes())
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to write favourites export: {e}")))?;
+    Ok(count)
+}
+
+#[tauri::command]
+pub async fn favourites_import_json(
+    state: State<'_, AppState>,
+    file_path: String,
+) -> Result<FavouritesImportSummary, AppError> {
+    let meta = tokio::fs::metadata(&file_path)
+        .await
+        .map_err(|e| AppError::Config(format!("Cannot access favourites file: {e}")))?;
+    const MAX_BUNDLE_BYTES: u64 = 10 * 1024 * 1024;
+    if meta.len() > MAX_BUNDLE_BYTES {
+        return Err(AppError::Config(
+            "Favourites JSON file exceeds the 10 MiB limit.".to_string(),
+        ));
+    }
+    let raw = tokio::fs::read_to_string(&file_path)
+        .await
+        .map_err(|e| AppError::Config(format!("Failed to read favourites JSON file: {e}")))?;
+    let bundle: FavouritesExportBundle = serde_json::from_str(&raw)?;
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || import_favourites_bundle(&db, bundle))
+        .await
+        .map_err(|e| AppError::Internal(format!("Favourites import failed: {e}")))?
 }

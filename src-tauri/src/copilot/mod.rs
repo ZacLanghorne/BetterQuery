@@ -159,6 +159,18 @@ pub struct CopilotModelInfo {
     pub preview: bool,
     pub is_chat_default: bool,
     pub is_chat_fallback: bool,
+    pub billing_multiplier: Option<f64>,
+    pub is_premium: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopilotSelectedCompletionInfo {
+    pub text: String,
+    pub start_line: u32,
+    pub start_character: u32,
+    pub end_line: u32,
+    pub end_character: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,6 +191,51 @@ pub struct CopilotChatSendResult {
     pub conversation_id: String,
     pub turn_id: String,
     pub reply: String,
+    pub model_name: Option<String>,
+    pub credits_used: Option<f64>,
+    pub billing_multiplier: Option<f64>,
+}
+
+pub fn parse_chat_turn_billing(
+    res: &Value,
+    fallback_multiplier: Option<f64>,
+) -> (Option<String>, Option<f64>, Option<f64>) {
+    let model_name = res
+        .get("modelName")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let precise = res.get("preciseCredits").and_then(|v| v.as_f64());
+    let formatted_or_num = res.get("credits").and_then(|v| {
+        v.as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+    });
+    let credits_used = precise
+        .or(formatted_or_num)
+        .filter(|c| c.is_finite() && *c >= 0.0);
+
+    let billing_multiplier = res
+        .get("billingMultiplier")
+        .and_then(|v| v.as_f64())
+        .filter(|m| m.is_finite() && *m >= 0.0)
+        .or_else(|| fallback_multiplier.filter(|m| m.is_finite() && *m >= 0.0));
+
+    (model_name, credits_used, billing_multiplier)
+}
+
+pub fn schema_tables_cache_key(
+    tables: &[(String, String, String)],
+    include_views: bool,
+) -> String {
+    let mut keys: Vec<String> = tables
+        .iter()
+        .map(|(p, d, r)| schema_key(p, d, r))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    format!("{}:{}", if include_views { 1 } else { 0 }, keys.join(","))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -370,6 +427,8 @@ struct CopilotRuntime {
     doc_texts: HashMap<String, String>,
     last_focused_uri: Option<String>,
     last_schema_hash: String,
+    last_schema_tables_key: String,
+    inline_request_seqs: HashMap<String, u64>,
     opened_uris: HashSet<String>,
     auth_status: String,
     username: Option<String>,
@@ -378,11 +437,13 @@ struct CopilotRuntime {
     cached_quota: Option<CopilotQuotaPayload>,
 }
 
+type ViewQueryCache = Arc<Mutex<HashMap<String, (Option<String>, Instant)>>>;
+
 pub struct CopilotManager {
     data_dir: PathBuf,
     runtime: Arc<Mutex<CopilotRuntime>>,
     turns: Arc<StdMutex<HashMap<String, ActiveTurnTracker>>>,
-    view_query_cache: Mutex<HashMap<String, (Option<String>, Instant)>>,
+    view_query_cache: ViewQueryCache,
 }
 
 impl CopilotManager {
@@ -394,7 +455,7 @@ impl CopilotManager {
                 ..Default::default()
             })),
             turns: Arc::new(StdMutex::new(HashMap::new())),
-            view_query_cache: Mutex::new(HashMap::new()),
+            view_query_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -868,6 +929,8 @@ impl CopilotManager {
                 guard.doc_texts.clear();
                 guard.last_focused_uri = None;
                 guard.last_schema_hash.clear();
+                guard.last_schema_tables_key.clear();
+                guard.inline_request_seqs.clear();
                 guard.cached_models.clear();
                 guard.cached_quota = None;
                 guard.last_error = reason.clone();
@@ -1080,6 +1143,8 @@ impl CopilotManager {
             guard.doc_texts.clear();
             guard.last_focused_uri = None;
             guard.last_schema_hash.clear();
+            guard.last_schema_tables_key.clear();
+            guard.inline_request_seqs.clear();
             guard.cached_models.clear();
             guard.cached_quota = None;
             guard.client.take()
@@ -1254,6 +1319,13 @@ impl CopilotManager {
                 .get("isChatFallback")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let billing = item.get("billing");
+            let billing_multiplier = billing
+                .and_then(|b| b.get("multiplier"))
+                .and_then(|v| v.as_f64());
+            let is_premium = billing
+                .and_then(|b| b.get("isPremium").or_else(|| b.get("is_premium")))
+                .and_then(|v| v.as_bool());
             models.push(CopilotModelInfo {
                 id,
                 name,
@@ -1261,6 +1333,8 @@ impl CopilotManager {
                 preview,
                 is_chat_default,
                 is_chat_fallback,
+                billing_multiplier,
+                is_premium,
             });
         }
 
@@ -1321,160 +1395,14 @@ impl CopilotManager {
         tables: &[(String, String, String)],
         include_view_definitions: bool,
     ) -> Result<String, AppError> {
-        if tables.is_empty() {
-            return Ok(String::new());
-        }
-
-        let db_clone = db.clone();
-        let tables_vec = tables.to_vec();
-        let details: Vec<ResourceSchemaDetail> = tokio::task::spawn_blocking(move || {
-            let mut out = Vec::new();
-            for (p, d, r) in &tables_vec {
-                if let Ok(Some(detail)) = get_resource_schema(&db_clone, p, d, r) {
-                    out.push(detail);
-                }
-            }
-            out
-        })
-        .await
-        .map_err(|e| AppError::Internal(format!("Schema metadata lookup failed: {e}")))?;
-
-        if details.is_empty() {
-            return Ok(String::new());
-        }
-
-        let mut view_queries = HashMap::new();
-        if include_view_definitions {
-            let now = Instant::now();
-            let mut missing_views = Vec::new();
-
-            {
-                let cache = self.view_query_cache.lock().await;
-                for detail in &details {
-                    let r = &detail.resource;
-                    let is_view = r.resource_type.eq_ignore_ascii_case("VIEW")
-                        || r.resource_type.eq_ignore_ascii_case("MATERIALIZED_VIEW");
-                    if !is_view {
-                        continue;
-                    }
-                    let key = schema_key(&r.project_id, &r.dataset_id, &r.resource_name);
-                    if let Some((cached_sql, ts)) = cache.get(&key) {
-                        if now.duration_since(*ts) < VIEW_QUERY_CACHE_TTL {
-                            if let Some(sql) = cached_sql {
-                                view_queries.insert(key, sql.clone());
-                            }
-                            continue;
-                        }
-                    }
-                    missing_views.push((
-                        r.project_id.clone(),
-                        r.dataset_id.clone(),
-                        r.resource_name.clone(),
-                        r.resource_type.clone(),
-                    ));
-                }
-            }
-
-            if !missing_views.is_empty() {
-                if let Ok(profile) = get_or_create_active_profile(db) {
-                    for (proj, ds, res, rtype) in missing_views.into_iter().take(4) {
-                        let key = schema_key(&proj, &ds, &res);
-                        let fetched = tokio::time::timeout(
-                            Duration::from_secs(3),
-                            metadata::inspect_object_detail(
-                                bq,
-                                &profile,
-                                &proj,
-                                &ds,
-                                &res,
-                                Some(rtype.as_str()),
-                            ),
-                        )
-                        .await;
-
-                        let view_sql = match fetched {
-                            Ok(Ok((inspector, _))) => inspector.view_query,
-                            _ => None,
-                        };
-                        if let Some(sql) = &view_sql {
-                            view_queries.insert(key.clone(), sql.clone());
-                        }
-                        self.view_query_cache
-                            .lock()
-                            .await
-                            .insert(key, (view_sql, Instant::now()));
-                    }
-                }
-            }
-        }
-
-        Ok(format_schema_context_ddl(
-            &details,
-            &view_queries,
+        resolve_schema_context_ddl(
+            db,
+            bq,
+            &self.view_query_cache,
+            tables,
             include_view_definitions,
-            MAX_SCHEMA_CONTEXT_CHARS,
-        ))
-    }
-
-    async fn sync_uri_text(
-        &self,
-        client: &LspClient,
-        uri: &str,
-        language_id: &str,
-        version: i64,
-        text: &str,
-    ) -> Result<(), AppError> {
-        let (already_open, unchanged, effective_ver) = {
-            let mut guard = self.runtime.lock().await;
-            let is_open = guard.opened_uris.contains(uri);
-            if is_open && guard.doc_texts.get(uri).map(String::as_str) == Some(text) {
-                (true, true, guard.doc_versions.get(uri).copied().unwrap_or(1))
-            } else {
-                let prev = guard.doc_versions.get(uri).copied().unwrap_or(0);
-                let next_ver = version.max(prev + 1);
-                guard.doc_versions.insert(uri.to_string(), next_ver);
-                guard.doc_texts.insert(uri.to_string(), text.to_string());
-                guard.opened_uris.insert(uri.to_string());
-                (is_open, false, next_ver)
-            }
-        };
-
-        if unchanged {
-            return Ok(());
-        }
-
-        if !already_open {
-            client
-                .send_notification(
-                    "textDocument/didOpen",
-                    json!({
-                        "textDocument": {
-                            "uri": uri,
-                            "languageId": language_id,
-                            "version": effective_ver,
-                            "text": text,
-                        }
-                    }),
-                )
-                .await
-                .map_err(AppError::Internal)?;
-        } else {
-            client
-                .send_notification(
-                    "textDocument/didChange",
-                    json!({
-                        "textDocument": {
-                            "uri": uri,
-                            "version": effective_ver,
-                        },
-                        "contentChanges": [{ "text": text }]
-                    }),
-                )
-                .await
-                .map_err(AppError::Internal)?;
-        }
-
-        Ok(())
+        )
+        .await
     }
 
     pub async fn sync_document_and_schema(
@@ -1490,7 +1418,8 @@ impl CopilotManager {
 
         let effective_uri = self.normalize_doc_uri(&params.uri);
 
-        self.sync_uri_text(
+        sync_uri_text_with_runtime(
+            &self.runtime,
             &client,
             &effective_uri,
             &params.language_id,
@@ -1499,49 +1428,42 @@ impl CopilotManager {
         )
         .await?;
 
-        let focus_changed = {
-            let mut guard = self.runtime.lock().await;
-            if guard.last_focused_uri.as_deref() != Some(effective_uri.as_str()) {
-                guard.last_focused_uri = Some(effective_uri.clone());
-                true
-            } else {
-                false
-            }
-        };
-        if focus_changed {
-            let _ = client
-                .send_notification(
-                    "textDocument/didFocus",
-                    json!({ "textDocument": { "uri": effective_uri } }),
-                )
-                .await;
-        }
+        sync_focus_with_runtime(&self.runtime, &client, &effective_uri).await;
 
         if params.share_schema_context {
-            let ddl = self
-                .build_schema_context(
+            let tables_key =
+                schema_tables_cache_key(&params.schema_tables, params.include_view_definitions);
+            let already_synced_tables = {
+                let guard = self.runtime.lock().await;
+                guard.last_schema_tables_key == tables_key
+            };
+            if !already_synced_tables {
+                let ddl = resolve_schema_context_ddl(
                     db,
                     bq,
+                    &self.view_query_cache,
                     &params.schema_tables,
                     params.include_view_definitions,
                 )
                 .await
                 .unwrap_or_default();
 
-            let needs_sync = {
-                let mut guard = self.runtime.lock().await;
-                if guard.last_schema_hash != ddl {
-                    guard.last_schema_hash = ddl.clone();
-                    true
-                } else {
-                    false
-                }
-            };
+                let needs_sync = {
+                    let mut guard = self.runtime.lock().await;
+                    guard.last_schema_tables_key = tables_key;
+                    if guard.last_schema_hash != ddl {
+                        guard.last_schema_hash = ddl.clone();
+                        true
+                    } else {
+                        false
+                    }
+                };
 
-            if needs_sync {
-                let schema_uri = self.schema_context_uri();
-                self.sync_uri_text(&client, &schema_uri, "sql", 1, &ddl)
-                    .await?;
+                if needs_sync {
+                    let schema_uri = self.schema_context_uri();
+                    sync_uri_text_with_runtime(&self.runtime, &client, &schema_uri, "sql", 1, &ddl)
+                        .await?;
+                }
             }
         }
 
@@ -1551,14 +1473,46 @@ impl CopilotManager {
     pub async fn inline_complete(
         &self,
         app: &AppHandle,
+        db: &Database,
+        bq: &Arc<BigQueryClient>,
         params: InlineCompleteParams,
     ) -> Result<Vec<CopilotInlineItem>, AppError> {
         let client = self
             .ensure_started(app, params.enterprise_uri, params.custom_path)
             .await?;
 
+        {
+            let mut guard = self.runtime.lock().await;
+            let latest = guard
+                .inline_request_seqs
+                .get(&params.tab_id)
+                .copied()
+                .unwrap_or(0);
+            if params.request_seq > 0 && params.request_seq < latest {
+                return Ok(Vec::new());
+            }
+            if params.request_seq > latest {
+                guard
+                    .inline_request_seqs
+                    .insert(params.tab_id.clone(), params.request_seq);
+            }
+        }
+
         let effective_uri = self.normalize_doc_uri(&params.uri);
-        let version = {
+
+        let version = if let Some(text) = &params.text {
+            let synced_ver = sync_uri_text_with_runtime(
+                &self.runtime,
+                &client,
+                &effective_uri,
+                &params.language_id,
+                params.version,
+                text,
+            )
+            .await?;
+            sync_focus_with_runtime(&self.runtime, &client, &effective_uri).await;
+            synced_ver
+        } else {
             let guard = self.runtime.lock().await;
             guard
                 .doc_versions
@@ -1566,6 +1520,91 @@ impl CopilotManager {
                 .copied()
                 .unwrap_or(params.version)
         };
+
+        // Never block the hot completion path on SQLite or BigQuery view lookups;
+        // refresh schema-context.sql in the background when referenced tables change.
+        if params.share_schema_context && !params.schema_tables.is_empty() {
+            let tables_key =
+                schema_tables_cache_key(&params.schema_tables, params.include_view_definitions);
+            let should_spawn = {
+                let mut guard = self.runtime.lock().await;
+                if guard.last_schema_tables_key != tables_key {
+                    guard.last_schema_tables_key = tables_key;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_spawn {
+                let db_clone = db.clone();
+                let bq_clone = Arc::clone(bq);
+                let cache_clone = Arc::clone(&self.view_query_cache);
+                let runtime_clone = Arc::clone(&self.runtime);
+                let client_clone = Arc::clone(&client);
+                let schema_uri = self.schema_context_uri();
+                let tables_vec = params.schema_tables.clone();
+                let include_views = params.include_view_definitions;
+                tokio::spawn(async move {
+                    let ddl = resolve_schema_context_ddl(
+                        &db_clone,
+                        &bq_clone,
+                        &cache_clone,
+                        &tables_vec,
+                        include_views,
+                    )
+                    .await
+                    .unwrap_or_default();
+
+                    let needs_sync = {
+                        let mut guard = runtime_clone.lock().await;
+                        if guard.last_schema_hash != ddl {
+                            guard.last_schema_hash = ddl.clone();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if needs_sync {
+                        let _ = sync_uri_text_with_runtime(
+                            &runtime_clone,
+                            &client_clone,
+                            &schema_uri,
+                            "sql",
+                            1,
+                            &ddl,
+                        )
+                        .await;
+                    }
+                });
+            }
+        }
+
+        if params.request_seq > 0 {
+            let guard = self.runtime.lock().await;
+            let latest = guard
+                .inline_request_seqs
+                .get(&params.tab_id)
+                .copied()
+                .unwrap_or(0);
+            if latest > params.request_seq {
+                return Ok(Vec::new());
+            }
+        }
+
+        let mut context_obj = serde_json::Map::new();
+        context_obj.insert("triggerKind".to_string(), json!(params.trigger_kind));
+        if let Some(sel) = params.selected_completion_info {
+            context_obj.insert(
+                "selectedCompletionInfo".to_string(),
+                json!({
+                    "text": sel.text,
+                    "range": {
+                        "start": { "line": sel.start_line, "character": sel.start_character },
+                        "end": { "line": sel.end_line, "character": sel.end_character },
+                    }
+                }),
+            );
+        }
 
         let lsp_params = json!({
             "textDocument": {
@@ -1576,21 +1615,20 @@ impl CopilotManager {
                 "line": params.line,
                 "character": params.character,
             },
-            "context": {
-                "triggerKind": params.trigger_kind,
-            },
+            "context": Value::Object(context_obj),
             "formattingOptions": {
                 "tabSize": params.tab_size.max(1),
                 "insertSpaces": params.insert_spaces,
             }
         });
 
+        let cancel_key = format!("inline:{}", params.tab_id);
         let res = client
             .send_request_cancellable(
-                Some(&params.tab_id),
+                Some(&cancel_key),
                 "textDocument/inlineCompletion",
                 lsp_params,
-                Duration::from_secs(12),
+                Duration::from_secs(10),
             )
             .await
             .map_err(|e| AppError::Internal(format!("Copilot completion failed: {e}")))?;
@@ -1600,6 +1638,20 @@ impl CopilotManager {
             params.line,
             params.character,
         ))
+    }
+
+    pub async fn inline_cancel(&self, tab_id: &str, request_seq: u64) {
+        let client_opt = {
+            let guard = self.runtime.lock().await;
+            let latest = guard.inline_request_seqs.get(tab_id).copied().unwrap_or(0);
+            if request_seq != 0 && latest != request_seq {
+                return;
+            }
+            guard.client.clone()
+        };
+        if let Some(client) = client_opt {
+            client.cancel_by_key(&format!("inline:{tab_id}")).await;
+        }
     }
 
     pub async fn notify_accepted(
@@ -1696,6 +1748,14 @@ impl CopilotManager {
         }
 
         let effective_model_id = resolved_model_id.unwrap_or_else(|| "gpt-4.1".to_string());
+        let fallback_multiplier = {
+            let guard = self.runtime.lock().await;
+            guard
+                .cached_models
+                .iter()
+                .find(|m| m.id == effective_model_id)
+                .and_then(|m| m.billing_multiplier)
+        };
         payload.insert("model".to_string(), json!(effective_model_id));
         payload.insert("modelInfo".to_string(), json!({ "id": effective_model_id }));
 
@@ -1766,10 +1826,16 @@ impl CopilotManager {
             None => String::new(),
         };
 
+        let (model_name, credits_used, billing_multiplier) =
+            parse_chat_turn_billing(&res, fallback_multiplier);
+
         Ok(CopilotChatSendResult {
             conversation_id: final_conv_id,
             turn_id: final_turn_id,
             reply,
+            model_name,
+            credits_used,
+            billing_multiplier,
         })
     }
 
@@ -1798,6 +1864,193 @@ impl CopilotManager {
     }
 }
 
+async fn resolve_schema_context_ddl(
+    db: &Database,
+    bq: &Arc<BigQueryClient>,
+    view_query_cache: &ViewQueryCache,
+    tables: &[(String, String, String)],
+    include_view_definitions: bool,
+) -> Result<String, AppError> {
+    if tables.is_empty() {
+        return Ok(String::new());
+    }
+
+    let db_clone = db.clone();
+    let tables_vec = tables.to_vec();
+    let details: Vec<ResourceSchemaDetail> = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for (p, d, r) in &tables_vec {
+            if let Ok(Some(detail)) = get_resource_schema(&db_clone, p, d, r) {
+                out.push(detail);
+            }
+        }
+        out
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Schema metadata lookup failed: {e}")))?;
+
+    if details.is_empty() {
+        return Ok(String::new());
+    }
+
+    let mut view_queries = HashMap::new();
+    if include_view_definitions {
+        let now = Instant::now();
+        let mut missing_views = Vec::new();
+
+        {
+            let cache = view_query_cache.lock().await;
+            for detail in &details {
+                let r = &detail.resource;
+                let is_view = r.resource_type.eq_ignore_ascii_case("VIEW")
+                    || r.resource_type.eq_ignore_ascii_case("MATERIALIZED_VIEW");
+                if !is_view {
+                    continue;
+                }
+                let key = schema_key(&r.project_id, &r.dataset_id, &r.resource_name);
+                if let Some((cached_sql, ts)) = cache.get(&key) {
+                    if now.duration_since(*ts) < VIEW_QUERY_CACHE_TTL {
+                        if let Some(sql) = cached_sql {
+                            view_queries.insert(key, sql.clone());
+                        }
+                        continue;
+                    }
+                }
+                missing_views.push((
+                    r.project_id.clone(),
+                    r.dataset_id.clone(),
+                    r.resource_name.clone(),
+                    r.resource_type.clone(),
+                ));
+            }
+        }
+
+        if !missing_views.is_empty() {
+            if let Ok(profile) = get_or_create_active_profile(db) {
+                for (proj, ds, res, rtype) in missing_views.into_iter().take(4) {
+                    let key = schema_key(&proj, &ds, &res);
+                    let fetched = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        metadata::inspect_object_detail(
+                            bq,
+                            &profile,
+                            &proj,
+                            &ds,
+                            &res,
+                            Some(rtype.as_str()),
+                        ),
+                    )
+                    .await;
+
+                    let view_sql = match fetched {
+                        Ok(Ok((inspector, _))) => inspector.view_query,
+                        _ => None,
+                    };
+                    if let Some(sql) = &view_sql {
+                        view_queries.insert(key.clone(), sql.clone());
+                    }
+                    view_query_cache
+                        .lock()
+                        .await
+                        .insert(key, (view_sql, Instant::now()));
+                }
+            }
+        }
+    }
+
+    Ok(format_schema_context_ddl(
+        &details,
+        &view_queries,
+        include_view_definitions,
+        MAX_SCHEMA_CONTEXT_CHARS,
+    ))
+}
+
+async fn sync_uri_text_with_runtime(
+    runtime: &Arc<Mutex<CopilotRuntime>>,
+    client: &LspClient,
+    uri: &str,
+    language_id: &str,
+    version: i64,
+    text: &str,
+) -> Result<i64, AppError> {
+    let (already_open, unchanged, effective_ver) = {
+        let mut guard = runtime.lock().await;
+        let is_open = guard.opened_uris.contains(uri);
+        if is_open && guard.doc_texts.get(uri).map(String::as_str) == Some(text) {
+            (true, true, guard.doc_versions.get(uri).copied().unwrap_or(1))
+        } else {
+            let prev = guard.doc_versions.get(uri).copied().unwrap_or(0);
+            let next_ver = version.max(prev + 1);
+            guard.doc_versions.insert(uri.to_string(), next_ver);
+            guard.doc_texts.insert(uri.to_string(), text.to_string());
+            guard.opened_uris.insert(uri.to_string());
+            (is_open, false, next_ver)
+        }
+    };
+
+    if unchanged {
+        return Ok(effective_ver);
+    }
+
+    if !already_open {
+        client
+            .send_notification(
+                "textDocument/didOpen",
+                json!({
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": language_id,
+                        "version": effective_ver,
+                        "text": text,
+                    }
+                }),
+            )
+            .await
+            .map_err(AppError::Internal)?;
+    } else {
+        client
+            .send_notification(
+                "textDocument/didChange",
+                json!({
+                    "textDocument": {
+                        "uri": uri,
+                        "version": effective_ver,
+                    },
+                    "contentChanges": [{ "text": text }]
+                }),
+            )
+            .await
+            .map_err(AppError::Internal)?;
+    }
+
+    Ok(effective_ver)
+}
+
+async fn sync_focus_with_runtime(
+    runtime: &Arc<Mutex<CopilotRuntime>>,
+    client: &LspClient,
+    uri: &str,
+) {
+    let focus_changed = {
+        let mut guard = runtime.lock().await;
+        if guard.last_focused_uri.as_deref() != Some(uri) {
+            guard.last_focused_uri = Some(uri.to_string());
+            true
+        } else {
+            false
+        }
+    };
+    if focus_changed {
+        let _ = client
+            .send_notification(
+                "textDocument/didFocus",
+                json!({ "textDocument": { "uri": uri } }),
+            )
+            .await;
+    }
+}
+
 pub struct SyncDocParams {
     pub uri: String,
     pub language_id: String,
@@ -1812,13 +2065,20 @@ pub struct SyncDocParams {
 
 pub struct InlineCompleteParams {
     pub tab_id: String,
+    pub request_seq: u64,
     pub uri: String,
+    pub language_id: String,
     pub version: i64,
+    pub text: Option<String>,
+    pub schema_tables: Vec<(String, String, String)>,
+    pub share_schema_context: bool,
+    pub include_view_definitions: bool,
     pub line: u32,
     pub character: u32,
     pub trigger_kind: u32,
     pub tab_size: u32,
     pub insert_spaces: bool,
+    pub selected_completion_info: Option<CopilotSelectedCompletionInfo>,
     pub enterprise_uri: Option<String>,
     pub custom_path: Option<String>,
 }
@@ -1998,6 +2258,8 @@ mod tests {
             preview: false,
             is_chat_default: false,
             is_chat_fallback: false,
+            billing_multiplier: Some(0.0),
+            is_premium: Some(false),
         };
         let chat_panel = CopilotModelInfo {
             id: "claude-3.7-sonnet".to_string(),
@@ -2006,6 +2268,8 @@ mod tests {
             preview: false,
             is_chat_default: false,
             is_chat_fallback: false,
+            billing_multiplier: Some(1.0),
+            is_premium: Some(true),
         };
         let chat_default = CopilotModelInfo {
             id: "gpt-4.1".to_string(),
@@ -2014,6 +2278,8 @@ mod tests {
             preview: false,
             is_chat_default: true,
             is_chat_fallback: false,
+            billing_multiplier: Some(0.0),
+            is_premium: Some(false),
         };
 
         assert_eq!(
@@ -2147,5 +2413,51 @@ mod tests {
         assert!(prem_notif.overage_permitted);
         assert_eq!(prem_notif.overage_count, Some(5.0));
         assert_eq!(parsed_notif.reset_date.as_deref(), Some("2027-01-01"));
+    }
+
+    #[test]
+    fn parses_chat_turn_billing_and_schema_cache_keys() {
+        let with_credits = json!({
+            "modelName": "Claude Sonnet 4",
+            "billingMultiplier": 1.0,
+            "credits": "1",
+            "preciseCredits": 1.25
+        });
+        let (model, credits, mult) = parse_chat_turn_billing(&with_credits, Some(0.0));
+        assert_eq!(model.as_deref(), Some("Claude Sonnet 4"));
+        assert_eq!(credits, Some(1.25));
+        assert_eq!(mult, Some(1.0));
+
+        let string_credits_only = json!({
+            "credits": "0.3",
+            "billingMultiplier": 0.33
+        });
+        let (_, credits2, mult2) = parse_chat_turn_billing(&string_credits_only, None);
+        assert_eq!(credits2, Some(0.3));
+        assert_eq!(mult2, Some(0.33));
+
+        let fallback_only = json!({});
+        let (_, credits3, mult3) = parse_chat_turn_billing(&fallback_only, Some(0.0));
+        assert_eq!(credits3, None);
+        assert_eq!(mult3, Some(0.0));
+
+        let key_a = schema_tables_cache_key(
+            &[
+                ("P".into(), "D".into(), "B".into()),
+                ("p".into(), "d".into(), "a".into()),
+            ],
+            true,
+        );
+        let key_b = schema_tables_cache_key(
+            &[
+                ("p".into(), "d".into(), "a".into()),
+                ("P".into(), "D".into(), "B".into()),
+                ("p".into(), "d".into(), "a".into()),
+            ],
+            true,
+        );
+        let key_c = schema_tables_cache_key(&[("p".into(), "d".into(), "a".into())], false);
+        assert_eq!(key_a, key_b);
+        assert_ne!(key_a, key_c);
     }
 }

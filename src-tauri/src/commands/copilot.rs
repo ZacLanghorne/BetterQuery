@@ -1,7 +1,7 @@
 use crate::copilot::{
     ChatSendParams, CopilotChatSendResult, CopilotInlineItem, CopilotModelInfo,
-    CopilotQuotaPayload, CopilotSignInInitiateResult, CopilotStatusPayload, InlineCompleteParams,
-    SyncDocParams,
+    CopilotQuotaPayload, CopilotSelectedCompletionInfo, CopilotSignInInitiateResult,
+    CopilotStatusPayload, InlineCompleteParams, SyncDocParams,
 };
 use crate::db::workspace_repo::get_settings;
 use crate::error::AppError;
@@ -25,13 +25,20 @@ pub struct CopilotSyncDocumentInput {
 #[serde(rename_all = "camelCase")]
 pub struct CopilotInlineCompleteInput {
     pub tab_id: String,
+    #[serde(default)]
+    pub request_seq: u64,
     pub uri: String,
+    pub language_id: Option<String>,
     pub version: i64,
+    pub text: Option<String>,
+    #[serde(default)]
+    pub schema_tables: Vec<(String, String, String)>,
     pub line: u32,
     pub character: u32,
     pub trigger_kind: u32,
     pub tab_size: u32,
     pub insert_spaces: bool,
+    pub selected_completion_info: Option<CopilotSelectedCompletionInfo>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -175,25 +182,44 @@ pub async fn copilot_inline_complete(
     state: State<'_, AppState>,
     input: CopilotInlineCompleteInput,
 ) -> Result<Vec<CopilotInlineItem>, AppError> {
-    let (ent, path, _, _) = load_copilot_runtime_prefs(&state);
+    let (ent, path, share_schema, include_views) = load_copilot_runtime_prefs(&state);
     state
         .copilot
         .inline_complete(
             &app,
+            &state.db,
+            &state.bq,
             InlineCompleteParams {
                 tab_id: input.tab_id,
+                request_seq: input.request_seq,
                 uri: input.uri,
+                language_id: input.language_id.unwrap_or_else(|| "sql".to_string()),
                 version: input.version,
+                text: input.text,
+                schema_tables: input.schema_tables,
+                share_schema_context: share_schema,
+                include_view_definitions: include_views,
                 line: input.line,
                 character: input.character,
                 trigger_kind: input.trigger_kind,
                 tab_size: input.tab_size,
                 insert_spaces: input.insert_spaces,
+                selected_completion_info: input.selected_completion_info,
                 enterprise_uri: ent,
                 custom_path: path,
             },
         )
         .await
+}
+
+#[tauri::command]
+pub async fn copilot_inline_cancel(
+    state: State<'_, AppState>,
+    tab_id: String,
+    request_seq: u64,
+) -> Result<(), AppError> {
+    state.copilot.inline_cancel(&tab_id, request_seq).await;
+    Ok(())
 }
 
 #[tauri::command]

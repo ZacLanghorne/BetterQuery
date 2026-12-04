@@ -29,7 +29,10 @@ import {
   type CopilotSqlProposal,
   splitMarkdownSegments,
 } from "../../lib/copilot-chat-parser";
-import { summarizeCopilotQuota } from "../../lib/copilot-quota";
+import {
+  formatMessageCredits,
+  summarizeCopilotQuota,
+} from "../../lib/copilot-quota";
 import { formatBytes, formatCostUsd } from "../../lib/format";
 import { tauriApi } from "../../lib/tauri-api";
 import { useAuthStore } from "../../store/useAuthStore";
@@ -721,52 +724,68 @@ export function CopilotChatPanel({
                   )}
                 </div>
               ) : (
-                thread.messages.map((msg) => (
-                  <div
-                    key={msg.id}
-                    className={`rounded-lg px-3 py-2 ${
-                      msg.role === "user"
-                        ? "border border-sky-500/25 bg-sky-500/10"
-                        : "border border-zinc-800 bg-zinc-900/50"
-                    }`}
-                  >
-                    <div className="mb-1 flex items-center justify-between gap-2 text-[10px] text-zinc-400">
-                      <span className="font-semibold uppercase">
-                        {msg.role === "user" ? "You" : "Copilot"}
-                      </span>
-                      {msg.contextBadges && msg.contextBadges.length > 0 && (
-                        <span className="truncate text-[10px] text-zinc-500">
-                          {msg.contextBadges.join(" · ")}
+                thread.messages.map((msg) => {
+                  const creditsBadge =
+                    msg.role === "assistant" && !msg.streaming
+                      ? formatMessageCredits(msg)
+                      : null;
+                  return (
+                    <div
+                      key={msg.id}
+                      className={`rounded-lg px-3 py-2 ${
+                        msg.role === "user"
+                          ? "border border-sky-500/25 bg-sky-500/10"
+                          : "border border-zinc-800 bg-zinc-900/50"
+                      }`}
+                    >
+                      <div className="mb-1 flex items-center justify-between gap-2 text-[10px] text-zinc-400">
+                        <span className="font-semibold uppercase">
+                          {msg.role === "user" ? "You" : "Copilot"}
                         </span>
+                        {msg.role === "user" &&
+                          msg.contextBadges &&
+                          msg.contextBadges.length > 0 && (
+                            <span className="truncate text-[10px] text-zinc-500">
+                              {msg.contextBadges.join(" · ")}
+                            </span>
+                          )}
+                        {creditsBadge && (
+                          <span
+                            title={creditsBadge.tooltip}
+                            className="shrink-0 text-[10px] tabular-nums text-zinc-500"
+                          >
+                            {creditsBadge.label}
+                          </span>
+                        )}
+                      </div>
+                      {msg.role === "user" ? (
+                        <div className="whitespace-pre-wrap text-xs text-zinc-100 select-text">
+                          {msg.content}
+                        </div>
+                      ) : msg.streaming && !msg.content ? (
+                        <div className="flex items-center gap-1.5 text-xs text-zinc-400">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
+                          <span>Thinking...</span>
+                        </div>
+                      ) : (
+                        <>
+                          {renderMessageContent(
+                            msg.id,
+                            msg.content,
+                            msg.proposals,
+                            msg.dryRunByProposalId
+                          )}
+                          {msg.streaming && (
+                            <div className="mt-1.5 flex items-center gap-1 text-[10px] text-sky-400">
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                              <span>Streaming...</span>
+                            </div>
+                          )}
+                        </>
                       )}
                     </div>
-                    {msg.role === "user" ? (
-                      <div className="whitespace-pre-wrap text-xs text-zinc-100 select-text">
-                        {msg.content}
-                      </div>
-                    ) : msg.streaming && !msg.content ? (
-                      <div className="flex items-center gap-1.5 text-xs text-zinc-400">
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
-                        <span>Thinking...</span>
-                      </div>
-                    ) : (
-                      <>
-                        {renderMessageContent(
-                          msg.id,
-                          msg.content,
-                          msg.proposals,
-                          msg.dryRunByProposalId
-                        )}
-                        {msg.streaming && (
-                          <div className="mt-1.5 flex items-center gap-1 text-[10px] text-sky-400">
-                            <Loader2 className="h-3 w-3 animate-spin" />
-                            <span>Streaming...</span>
-                          </div>
-                        )}
-                      </>
-                    )}
-                  </div>
-                ))
+                  );
+                })
               )}
               <div ref={messagesEndRef} />
             </div>

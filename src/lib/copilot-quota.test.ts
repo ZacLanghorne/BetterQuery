@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { summarizeCopilotQuota } from "./copilot-quota";
+import { formatMessageCredits, summarizeCopilotQuota } from "./copilot-quota";
 
 describe("summarizeCopilotQuota", () => {
   it("returns null when quota is unavailable", () => {
@@ -135,5 +135,33 @@ describe("summarizeCopilotQuota", () => {
       "Chat",
       "Completions",
     ]);
+  });
+});
+
+describe("formatMessageCredits", () => {
+  it("formats actual turn credits when available and falls back to model multiplier", () => {
+    expect(formatMessageCredits({})).toBeNull();
+
+    const actual = formatMessageCredits({
+      creditsUsed: 1,
+      billingMultiplier: 1,
+      modelName: "Claude Sonnet 4",
+    });
+    expect(actual?.label).toBe("1 credit");
+    expect(actual?.tooltip).toContain("Claude Sonnet 4");
+    expect(actual?.tooltip).toContain("Credits used: 1");
+
+    const fractional = formatMessageCredits({
+      creditsUsed: 0.33,
+      modelName: "Claude Haiku 4.5",
+    });
+    expect(fractional?.label).toBe("0.33 credits");
+
+    const zeroIncluded = formatMessageCredits({
+      billingMultiplier: 0,
+      modelName: "GPT-4.1",
+    });
+    expect(zeroIncluded?.label).toBe("0 credits");
+    expect(zeroIncluded?.tooltip).toBe("GPT-4.1 · Rate: 0x");
   });
 });

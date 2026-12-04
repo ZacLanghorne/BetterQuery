@@ -1,3 +1,4 @@
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Database, FolderTree, Star } from "lucide-react";
 import { Fragment, useEffect, useRef, useState } from "react";
 import { ConnectionModal } from "./components/ConnectionModal";
@@ -23,6 +24,7 @@ import {
   SettingsModal,
 } from "./components/SettingsModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
+import { ErrorBoundary } from "./components/ui/ErrorBoundary";
 import { ToastHost } from "./components/ui/ToastHost";
 import {
   clearActiveDragPayload,
@@ -30,6 +32,11 @@ import {
 } from "./lib/drag-payload";
 import type { EditorPane } from "./lib/split-tabs";
 import { tauriApi } from "./lib/tauri-api";
+import {
+  loadWorkspaceLayout,
+  saveWorkspaceLayout,
+  type SidebarMode,
+} from "./lib/workspace-layout";
 import { useAuthStore } from "./store/useAuthStore";
 import { useCopilotStore } from "./store/useCopilotStore";
 import { useExplorerStore } from "./store/useExplorerStore";
@@ -84,13 +91,43 @@ export function App() {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const { initCopilotListeners, toggleChat: toggleCopilotChat } =
     useCopilotStore();
-  const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [sidebarMode, setSidebarMode] = useState<
-    "bigquery" | "favourites" | "files"
-  >("bigquery");
-  const [sidebarWidth, setSidebarWidth] = useState(290);
-  const [editorRatio, setEditorRatio] = useState(0.52);
-  const [editorSplitRatio, setEditorSplitRatio] = useState(0.5);
+  const initialLayoutRef = useRef<ReturnType<typeof loadWorkspaceLayout> | null>(
+    null
+  );
+  if (!initialLayoutRef.current) {
+    initialLayoutRef.current = loadWorkspaceLayout();
+  }
+  const [sidebarOpen, setSidebarOpen] = useState(
+    initialLayoutRef.current.sidebarOpen
+  );
+  const [sidebarMode, setSidebarMode] = useState<SidebarMode>(
+    initialLayoutRef.current.sidebarMode
+  );
+  const [sidebarWidth, setSidebarWidth] = useState(
+    initialLayoutRef.current.sidebarWidth
+  );
+  const [editorRatio, setEditorRatio] = useState(
+    initialLayoutRef.current.editorRatio
+  );
+  const [editorSplitRatio, setEditorSplitRatio] = useState(
+    initialLayoutRef.current.editorSplitRatio
+  );
+
+  useEffect(() => {
+    saveWorkspaceLayout({
+      sidebarOpen,
+      sidebarMode,
+      sidebarWidth,
+      editorRatio,
+      editorSplitRatio,
+    });
+  }, [
+    sidebarOpen,
+    sidebarMode,
+    sidebarWidth,
+    editorRatio,
+    editorSplitRatio,
+  ]);
   const [dropHoverPane, setDropHoverPane] = useState<
     EditorPane | "split-right" | null
   >(null);
@@ -118,6 +155,34 @@ export function App() {
       cleanupCopilot?.();
     };
   }, [initAuth, initSettings, initExplorer, initCopilotListeners]);
+
+  // Prompt before closing the window when disk-backed tabs have unsaved changes
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    try {
+      void getCurrentWindow()
+        .onCloseRequested((event) => {
+          if (useWorkspaceStore.getState().requestAppClose()) {
+            event.preventDefault();
+          }
+        })
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlisten = fn;
+          }
+        })
+        .catch(() => {});
+    } catch {
+      // Ignore outside Tauri runtime
+    }
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     if (profile) {
@@ -534,17 +599,21 @@ export function App() {
               style={{ height: `${(1 - editorRatio) * 100}%` }}
               className="min-h-0 flex-1"
             >
-              <ResultsPanel />
+              <ErrorBoundary variant="panel" title="Results Panel Error">
+                <ResultsPanel />
+              </ErrorBoundary>
             </section>
           </main>
         </div>
 
-        <CopilotChatPanel
-          onOpenCopilotSettings={() => {
-            setSettingsInitialCategory("copilot");
-            setSettingsOpen(true);
-          }}
-        />
+        <ErrorBoundary variant="panel" title="Copilot Panel Error">
+          <CopilotChatPanel
+            onOpenCopilotSettings={() => {
+              setSettingsInitialCategory("copilot");
+              setSettingsOpen(true);
+            }}
+          />
+        </ErrorBoundary>
       </div>
 
       <QuickSearchModal />

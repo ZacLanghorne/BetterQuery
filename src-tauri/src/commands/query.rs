@@ -1,5 +1,8 @@
 use crate::bigquery::jobs::{self, ExecuteQueryParams};
-use crate::bigquery::types::{DryRunResponse, QueryExecutionResult, SessionAbortResult};
+use crate::bigquery::types::{
+    build_bq_query_parameters, DryRunResponse, QueryExecutionResult, QueryParameterInput,
+    SessionAbortResult,
+};
 use crate::db::workspace_repo::{get_or_create_active_profile, get_settings};
 use crate::error::AppError;
 use crate::state::AppState;
@@ -12,6 +15,8 @@ pub struct DryRunRequest {
     pub sql: String,
     pub location: Option<String>,
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub query_parameters: Vec<QueryParameterInput>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -24,6 +29,9 @@ pub struct ExecuteQueryRequest {
     pub row_limit: Option<i64>,
     pub create_session: Option<bool>,
     pub session_id: Option<String>,
+    pub use_query_cache: Option<bool>,
+    #[serde(default)]
+    pub query_parameters: Vec<QueryParameterInput>,
 }
 
 /// Resolves the effective positive limit (`maximumBytesBilled` or default `row_limit`):
@@ -48,12 +56,14 @@ pub async fn query_dry_run(
 ) -> Result<DryRunResponse, AppError> {
     let profile = get_or_create_active_profile(&state.db)?;
     let settings = get_settings(&state.db)?;
+    let params = build_bq_query_parameters(&request.query_parameters)?;
     jobs::dry_run(
         &state.bq,
         &profile,
         &request.sql,
         request.location.as_deref(),
         request.session_id.as_deref(),
+        &params,
         settings.cost_per_tib_usd,
     )
     .await
@@ -70,6 +80,7 @@ pub async fn query_execute(
         resolve_effective_positive_limit(request.max_bytes_billed, settings.default_max_bytes_billed);
     let effective_row_limit =
         resolve_effective_positive_limit(request.row_limit, settings.default_row_limit);
+    let params = build_bq_query_parameters(&request.query_parameters)?;
     jobs::execute_query(
         &state.bq,
         &state.db,
@@ -84,6 +95,8 @@ pub async fn query_execute(
             row_limit: effective_row_limit,
             create_session: request.create_session.unwrap_or(false),
             session_id: request.session_id.as_deref(),
+            use_query_cache: request.use_query_cache.unwrap_or(true),
+            query_parameters: &params,
             cost_per_tib_usd: settings.cost_per_tib_usd,
         },
     )

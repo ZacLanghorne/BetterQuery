@@ -7,7 +7,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import * as monaco from "monaco-editor";
+import * as monaco from "../../lib/monaco";
 import { useEffect, useRef, useState } from "react";
 import {
   BIGQUERY_LANGUAGE_ID,

@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AdcStatus,
+  AppAboutInfo,
   AppSettings,
   BackendErrorPayload,
   CachedColumnInfo,
@@ -22,6 +23,7 @@ import type {
   FavouriteFolder,
   FavouriteItem,
   FavouriteKind,
+  FavouritesImportSummary,
   FileReadResult,
   FileStatResult,
   FileWriteResult,
@@ -31,12 +33,14 @@ import type {
   PagedResult,
   QueryExecutionResult,
   QueryHistoryEntry,
+  QueryParameterInput,
   ResourceSchemaDetail,
   ResultWindowResponse,
   SearchHit,
   SelectionStatsResponse,
   SessionAbortResult,
   SortDirection,
+  UpdateCheckResult,
   WorkspaceTab,
 } from "../types/ipc";
 
@@ -63,6 +67,11 @@ export function normalizeIpcError(err: unknown): BackendErrorPayload {
 
 export const tauriApi = {
   getActiveProfile: () => invoke<ConnectionProfile>("profile_get_active"),
+  profilesList: () => invoke<ConnectionProfile[]>("profiles_list"),
+  profileSetActive: (profileId: string) =>
+    invoke<ConnectionProfile>("profile_set_active", { profileId }),
+  profileDelete: (profileId: string) =>
+    invoke<ConnectionProfile>("profile_delete", { profileId }),
   saveProfile: (profile: ConnectionProfile) =>
     invoke<ConnectionProfile>("profile_save", { profile }),
   detectAdc: () => invoke<AdcStatus>("auth_detect_adc"),
@@ -91,11 +100,15 @@ export const tauriApi = {
       search: search ?? null,
     }),
   setWindowTheme: (theme: string) => invoke<void>("window_set_theme", { theme }),
+  windowConfirmClose: () => invoke<void>("window_confirm_close"),
+  appGetAboutInfo: () => invoke<AppAboutInfo>("app_get_about_info"),
+  appCheckUpdate: () => invoke<UpdateCheckResult>("app_check_update"),
 
   dryRunQuery: (request: {
     sql: string;
     location?: string | null;
     sessionId?: string | null;
+    queryParameters?: QueryParameterInput[];
   }) => invoke<DryRunResponse>("query_dry_run", { request }),
 
   executeQuery: (request: {
@@ -106,6 +119,8 @@ export const tauriApi = {
     rowLimit?: number | null;
     createSession?: boolean;
     sessionId?: string | null;
+    useQueryCache?: boolean;
+    queryParameters?: QueryParameterInput[];
   }) => invoke<QueryExecutionResult>("query_execute", { request }),
 
   cancelQuery: (tabId: string) => invoke<boolean>("query_cancel", { tabId }),
@@ -305,6 +320,10 @@ export const tauriApi = {
     invoke<FavouriteFolder>("favourite_folders_move", { id, parentId }),
   favouriteFoldersDelete: (id: string) =>
     invoke<void>("favourite_folders_delete", { id }),
+  favouritesExportJson: (filePath: string) =>
+    invoke<number>("favourites_export_json", { filePath }),
+  favouritesImportJson: (filePath: string) =>
+    invoke<FavouritesImportSummary>("favourites_import_json", { filePath }),
 
   // Filesystem Workspace
   fsListDirectory: (dirPath: string) =>
@@ -347,14 +366,27 @@ export const tauriApi = {
   }) => invoke<void>("copilot_sync_document", { input }),
   copilotInlineComplete: (input: {
     tabId: string;
+    requestSeq?: number;
     uri: string;
+    languageId?: string;
     version: number;
+    text?: string;
+    schemaTables?: [string, string, string][];
     line: number;
     character: number;
     triggerKind: number;
     tabSize: number;
     insertSpaces: boolean;
+    selectedCompletionInfo?: {
+      text: string;
+      startLine: number;
+      startCharacter: number;
+      endLine: number;
+      endCharacter: number;
+    } | null;
   }) => invoke<CopilotInlineItem[]>("copilot_inline_complete", { input }),
+  copilotInlineCancel: (tabId: string, requestSeq: number) =>
+    invoke<void>("copilot_inline_cancel", { tabId, requestSeq }),
   copilotNotifyAccepted: (input: {
     commandId?: string | null;
     commandArguments?: unknown;

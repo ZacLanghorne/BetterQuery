@@ -143,3 +143,58 @@ export function summarizeCopilotQuota(
     buckets,
   };
 }
+
+function formatCreditNumber(value: number): string {
+  const rounded = Math.round(value * 100) / 100;
+  if (Number.isInteger(rounded)) return String(rounded);
+  return String(Number(rounded.toFixed(2)));
+}
+
+/**
+ * Formats subtle per-message Copilot credit usage for display on assistant turns,
+ * preferring actual turn `creditsUsed` returned by the language server and falling
+ * back to the model's `billingMultiplier` when turn credits are unavailable.
+ */
+export function formatMessageCredits(info: {
+  creditsUsed?: number | null;
+  billingMultiplier?: number | null;
+  modelName?: string | null;
+}): { label: string; tooltip: string } | null {
+  const hasActual =
+    typeof info.creditsUsed === "number" &&
+    Number.isFinite(info.creditsUsed) &&
+    info.creditsUsed >= 0;
+  const hasMult =
+    typeof info.billingMultiplier === "number" &&
+    Number.isFinite(info.billingMultiplier) &&
+    info.billingMultiplier >= 0;
+
+  if (!hasActual && !hasMult) {
+    return null;
+  }
+
+  const amount = hasActual
+    ? (info.creditsUsed as number)
+    : (info.billingMultiplier as number);
+  const formatted = formatCreditNumber(amount);
+  const unit = amount === 1 ? "credit" : "credits";
+  const label = `${formatted} ${unit}`;
+
+  const parts: string[] = [];
+  if (info.modelName?.trim()) {
+    parts.push(info.modelName.trim());
+  }
+  if (hasActual) {
+    parts.push(`Credits used: ${formatted}`);
+    if (hasMult) {
+      parts.push(`Multiplier: ${formatCreditNumber(info.billingMultiplier as number)}x`);
+    }
+  } else if (hasMult) {
+    parts.push(`Rate: ${formatCreditNumber(info.billingMultiplier as number)}x`);
+  }
+
+  return {
+    label,
+    tooltip: parts.join(" · "),
+  };
+}

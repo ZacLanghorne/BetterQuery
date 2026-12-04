@@ -9,12 +9,14 @@ A fast, modern **Windows 10/11 (x64)** desktop IDE for **Google BigQuery**, buil
 ### Authentication & Connection Management
 - **Google Application Default Credentials (ADC):** Zero-friction default resolving `GOOGLE_APPLICATION_CREDENTIALS` or `%APPDATA%\gcloud\application_default_credentials.json` (supporting both `authorized_user` and `service_account` formats).
 - **Service Account JSON:** Load any `.json` key file; only the file path is stored in SQLite while RS256 JWTs are signed on demand.
-- **Browser OAuth2 (PKCE):** Built-in desktop OAuth2 flow with loopback callback, sensible default Client ID (overridable per profile in Connection Settings), and refresh tokens stored securely in **Windows Credential Manager** via `keyring`.
+- **Browser OAuth2 (PKCE):** Built-in desktop OAuth2 flow with loopback callback, sensible default Client ID (overridable per profile in Connection Settings), and refresh tokens + custom client secrets stored securely in **Windows Credential Manager** via `keyring`.
+- **Multiple Connection Profiles:** Create, duplicate, name, delete, and switch between Dev / Staging / Prod profiles directly from Connection Settings or the Header Bar quick switcher.
 - **Multi-Project Configuration:** Configure your default billing project, default processing location (`US`, `EU`, regional locations), and a list of visible GCP projects.
 
 ### SQL Editor, Dry Runs & Cost Safety
-- **Multi-Tab Monaco Editor:** Independent Monaco models per tab preserving cursor position, scroll state, and undo history, with BigQuery Standard SQL syntax highlighting and `Ctrl+Shift+F` SQL formatting.
-- **Smart Execution (`Ctrl+Enter`):** Runs the highlighted selection if present, or automatically isolates and executes the single statement under your cursor (respecting strings, backticks, comments, `CASE ... END`, and `BEGIN ... END;` scripting blocks). Use `Ctrl+Shift+Enter` to run an entire multi-statement script, and cancel running jobs at any time.
+- **Multi-Tab Monaco Editor:** Independent Monaco models per tab preserving cursor position, scroll state, and undo history, with BigQuery Standard SQL syntax highlighting and configurable `sql-formatter` beautification (`Ctrl+Shift+F`, including keyword/function casing, indent width, comma style, and advanced JSON config overrides with live preview).
+- **Named Query Parameters (`@param`) & Query Cache Toggle:** Auto-detects `@param` references in your SQL for one-click scalar and `ARRAY<T>` parameter configuration (applied to both dry runs and executions), paired with a per-tab **Cache On / No Cache** toggle for benchmarking.
+- **Smart Execution (`Ctrl+Enter`):** Runs the highlighted selection if present, or automatically isolates and executes the single statement under your cursor (respecting strings, backticks, comments, `CASE ... END`, and `BEGIN ... END;` scripting blocks). Multi-`SELECT` scripts automatically open numbered result tabs (`Result 1`, `Result 2`, ...). Use `Ctrl+Shift+Enter` to run an entire multi-statement script, and cancel running jobs at any time.
 - **Live Dry-Run Cost & Inline Diagnostics:** Automatic debounced dry runs (`dryRun: true`, `useQueryCache: false`) plus manual trigger (`Ctrl+Shift+D`) display formatted bytes processed and estimated on-demand USD cost (configurable `$/TiB`, defaulting to `$6.25/TiB`), surface BigQuery `[line:col]` errors as inline Monaco red squiggles, and offer 1-click error copying across dry runs, query results, and history.
 - **Restricted Column / Policy-Tag Alerts:** Automatically parses BigQuery fine-grained access control errors into a scannable per-policy-tag breakdown with 1-click **Copy `EXCEPT(...)`** snippets and inline highlighting of restricted columns in the SQL editor.
 - **`maximumBytesBilled` Safety Guard:** Configurable global default and per-tab override (including explicit `Unlimited` bypass) with dry-run warning indicators and a pre-flight confirmation dialog before scanning past your cap.
@@ -35,19 +37,19 @@ A fast, modern **Windows 10/11 (x64)** desktop IDE for **Google BigQuery**, buil
 - **Built for Large Environments:** Two-phase bounded-concurrency background metadata indexer (`datasets.list` followed by `12`-worker `tables.list` + `routines.list` batched into SQLite transactions) with live progress and cancellation, designed for thousands of datasets and tens of thousands of objects.
 - **Object Inspector (`Ctrl+Click`):** Inspect any table, view, materialized view, external table, snapshot, or routine from the Explorer context menu or by `Ctrl+Click`ing its name in the SQL editor—showing full columns, data types, descriptions, partition/cluster/primary-key/policy-tag indicators, formatted DDL, and underlying tables for views.
 - **Instant Cross-Project Search & Automatic Schema Prefetching:** External-content SQLite FTS5 (`search_catalog` + `resource_search_fts`) powers `<25ms` search across all indexed projects via both `Ctrl+K` Quick Search and Explorer filter. Referenced table schemas prefetch automatically when added to the SQL editor, with configurable schema vs. alphabetical column autocomplete order.
-- **Dedicated Favourites & SQL Templates (`Ctrl+Alt+Space`):** Dedicated **Favourites** sidebar panel with search, folders/subfolders, and reusable SQL template snippets supporting trigger prefixes and Monaco `${1:...}` tabstops.
+- **Dedicated Favourites & SQL Templates (`Ctrl+Alt+Space`):** Dedicated **Favourites** sidebar panel with search, folders/subfolders, reusable SQL template snippets (supporting trigger prefixes and Monaco `${1:...}` tabstops), and **Export / Import JSON** portability.
 
 ### Optional GitHub Copilot Integration
 - **Unobtrusive, Metadata-Only AI Assistant:** Disabled by default with zero background overhead until enabled in **Settings → GitHub Copilot**, powered by the official `@github/copilot-language-server`.
-- **Inline Ghost Text & Collapsible Chat (`Ctrl+Shift+I`):** Schema-aware inline SQL suggestions (`Tab` to accept, `Ctrl+Right` word-by-word, `Alt+\` manual trigger) plus a collapsible right-hand Chat drawer showing transparent context pills, side-by-side Monaco Diff Preview, pre-accept BigQuery Dry-Run byte/cost comparison, and 1-click **Ask Copilot** error fixes. **Table row data is never shared**—only SQL text and schema metadata.
+- **Inline Ghost Text & Collapsible Chat (`Ctrl+Shift+I`):** Low-latency schema-aware inline SQL suggestions (`0ms` default debounce, `Tab` to accept, `Ctrl+Right` word-by-word, `Alt+\` manual trigger) plus a collapsible Markdown Chat drawer showing transparent context pills, quota `%` used, subtle per-message credits, side-by-side Monaco Diff Preview, pre-accept BigQuery Dry-Run byte/cost comparison, and 1-click **Ask Copilot** error fixes. **Table row data is never shared**—only SQL text and schema metadata.
 
 ### Local Files & Workspace Folders
-- **VS Code–Style Files Explorer (`Ctrl+Shift+E`):** Separate **Explorer**, **Favourites**, and **Files** sidebar views with folder expand/collapse indicators, local folder open (`Ctrl+Shift+O`), remembered recent folders, and recursive file filtering.
+- **VS Code–Style Files Explorer (`Ctrl+Shift+E`):** Separate **Explorer**, **Favourites**, and **Files** sidebar views with folder expand/collapse indicators, native folder picker (`Ctrl+Shift+O`), direct **Open Path** bar (supporting local drives and `\\server\share` UNC paths), remembered recent folders, and recursive file filtering.
 - **File & Folder Operations:** Create new `.sql` scripts, arbitrary files, and folders inline; rename (`F2`) and delete entries with confirmation; copy full/relative paths; and reveal items directly in Windows Explorer.
-- **Direct Disk Save & Dirty Tracking:** Click `.sql` and text files to open them in deduplicated editor tabs with dynamic Monaco language highlighting and a relative path breadcrumb, save directly to disk (`Ctrl+S` / `Ctrl+Shift+S`), reload external changes, and guard unsaved changes (`●`) before closing dirty tabs.
+- **Direct Disk Save & Dirty Tracking:** Click `.sql` and text files to open them in deduplicated editor tabs with dynamic Monaco language highlighting and a relative path breadcrumb, save directly to disk (`Ctrl+S` / `Ctrl+Shift+S`), reload external changes, and guard unsaved changes (`●`) before closing dirty tabs or exiting the app.
 
-### Themes & Ergonomics
-- **Dark, Dark Modern, Light, and System Themes:** Synchronized Tailwind CSS v4 UI tokens and Monaco Editor themes.
+### Themes, Layout & Updates
+- **Dark, Dark Modern, Light, and System Themes:** Synchronized Tailwind CSS v4 UI tokens, Monaco Editor themes, and native Windows title bar coloring, with persisted sidebar/editor layout and an on-demand **Check for Updates** panel under **Settings → About**.
 
 ---
 
@@ -57,57 +59,71 @@ A fast, modern **Windows 10/11 (x64)** desktop IDE for **Google BigQuery**, buil
 BetterQuery/
 ├── AGENTS.md                           # Architecture invariants & dev/test conventions
 ├── package.json                        # Frontend scripts & dependencies (pnpm)
-├── vite.config.ts                      # Vite 6 configuration
-├── .github/workflows/release.yml       # Windows x64 MSI/NSIS release CI workflow
-├── packaging/winget/                   # Winget v1.6.0 manifests & update-manifests.ps1
+├── vite.config.ts                      # Vite 6 + Rollup vendor chunk configuration
+├── scripts/
+│   └── check-versions.ps1              # Cross-manifest version alignment verifier
+├── .github/workflows/
+│   ├── ci.yml                          # Push/PR verification workflow
+│   └── release.yml                     # Windows x64 MSI/NSIS/MSIX release CI workflow
+├── packaging/
+│   ├── msix/                           # Microsoft Store AppxManifest.xml & build-msix.ps1
+│   └── winget/                         # Winget v1.6.0 manifests & update-manifests.ps1
 ├── src/                                # React + TypeScript Frontend
-│   ├── App.tsx                         # Main IDE shell & global keyboard shortcuts
+│   ├── App.tsx                         # Main IDE shell, persisted layout & shortcuts
 │   ├── types/ipc.ts                    # TypeScript DTOs mirroring Rust IPC payloads
 │   ├── styles/globals.css              # Tailwind v4 + Light/Dark theme CSS variables
 │   ├── lib/
 │   │   ├── tauri-api.ts                # Typed invoke() wrappers
 │   │   ├── format.ts                   # IEC bytes, USD cost, and duration formatters
+│   │   ├── monaco.ts                   # Selective Monaco ESM entrypoint (SQL/JSON/YAML/MD)
 │   │   ├── bq-sql-language.ts          # Local Monaco workers, tokenizer & themes
 │   │   ├── bq-sql-context.ts           # SQL table-reference & cursor context parser
+│   │   ├── bq-query-params.ts          # @param detection & parameter helpers
 │   │   ├── bq-autocomplete.ts          # Schema-aware Monaco CompletionItemProvider
 │   │   ├── bq-diagnostics.ts           # BigQuery error -> Monaco squiggle mapper
 │   │   ├── bq-statement-splitter.ts    # BigQuery statement splitter for Ctrl+Enter
-│   │   ├── bq-sql-formatter.ts         # BigQuery SQL beautifier (Ctrl+Shift+F)
+│   │   ├── bq-sql-formatter.ts         # sql-formatter BigQuery engine & custom JSON config
+│   │   ├── copilot-quota.ts            # Copilot quota & per-message credit formatters
 │   │   ├── explorer-filter-tree.ts     # Hierarchical Explorer search tree builder
-│   │   └── path-utils.ts               # Windows path & filename language helpers
+│   │   ├── workspace-layout.ts         # Persisted sidebar & pane ratio helpers
+│   │   └── path-utils.ts               # Windows drive/UNC path & language helpers
 │   ├── store/
-│   │   ├── useAuthStore.ts             # Active profile, ADC detection & OAuth actions
-│   │   ├── useWorkspaceStore.ts        # Tabs, sessions, dry runs, execution, cost guard & file saves
+│   │   ├── useAuthStore.ts             # Multi-profile auth, ADC & OAuth2 actions
+│   │   ├── useWorkspaceStore.ts        # Tabs, sessions, dry runs, @params, execution & closes
 │   │   ├── useExplorerStore.ts         # Virtualized tree state, sync progress & favourites
 │   │   ├── useFilesStore.ts            # Workspace folder tree, search & file CRUD state
-│   │   └── useSettingsStore.ts         # Pricing rate, default limits/guards, folder & theme state
+│   │   ├── useCopilotStore.ts          # Optional GitHub Copilot LSP & chat drawer state
+│   │   └── useSettingsStore.ts         # Pricing rate, guards, formatter, Copilot & theme state
 │   └── components/
-│       ├── HeaderBar.tsx               # Top bar (sidebar toggle, auth status, Ctrl+K, theme)
-│       ├── ConnectionModal.tsx         # ADC / Service Account / OAuth2 & project setup
-│       ├── SettingsModal.tsx           # Theme, $/TiB rate, default row limit & maximumBytesBilled
+│       ├── HeaderBar.tsx               # Top bar (profile switcher, auth, Ctrl+K, Copilot, theme)
+│       ├── ConnectionModal.tsx         # Multi-profile ADC / Service Account / OAuth2 setup
+│       ├── SettingsModal.tsx           # Settings categories + About / Check for Updates
 │       ├── ShortcutsModal.tsx          # Keyboard shortcuts reference
-│       ├── editor/                     # TabBar, EditorToolbar, SqlEditor, CostGuardModal,
-│       │                               # UnsavedChangesModal
-│       ├── files/                      # FileExplorer (local folder tree, search & CRUD)
+│       ├── ui/                         # ErrorBoundary, ContextMenu, ToastHost
+│       ├── copilot/                    # CopilotChatPanel, SqlDiffPreviewOverlay
+│       ├── editor/                     # TabBar, EditorToolbar (@params/Cache), SqlEditor,
+│       │                               # CostGuardModal, UnsavedChangesModal
+│       ├── files/                      # FileExplorer (folder tree, direct path bar & CRUD)
 │       ├── results/                    # ResultsPanel, VirtualDataGrid, CellValueRenderer,
 │       │                               # NestedValueDrawer, ExportMenu, QueryHistoryTab
 │       └── explorer/                   # DatabaseExplorer, FavouritesSection, ResourceTree,
-│                                       # SchemaPreviewPanel, QuickSearchModal
+│                                       # SchemaPreviewPanel, QuickSearchModal, ObjectInspectorModal
 └── src-tauri/                          # Rust Backend (Tauri v2)
-    ├── Cargo.toml
-    ├── tauri.conf.json                 # Windows x64 WiX MSI & NSIS bundle configuration
+    ├── Cargo.toml                      # Dependencies + optimized LTO release profile
+    ├── tauri.conf.json                 # CSP, Windows x64 WiX MSI & NSIS configuration
     ├── capabilities/default.json
     ├── icons/
     └── src/
-        ├── lib.rs & state.rs           # Tauri app setup & shared AppState
+        ├── lib.rs, state.rs & window_theme.rs # Tauri setup, AppState & DWM titlebar sync
         ├── error.rs                    # Structured IPC error types
         ├── auth/                       # ADC, Service Account JWT, OAuth2 PKCE & keyring
-        ├── bigquery/                   # REST v2 client, jobs, metadata, decoder, error parser & limit rewriter
-        ├── fs_workspace/               # Local workspace folder browsing, search & file I/O
+        ├── bigquery/                   # REST v2 client, jobs, @params, metadata, decoder & limit rewriter
+        ├── copilot/                    # Copilot LSP manager, chat streaming & schema context
+        ├── fs_workspace/               # Local/UNC folder browsing, search & file I/O
         ├── results/                    # Buffered ResultStore & streaming CSV/JSON exporters
         ├── indexer/                    # Bounded-concurrency background metadata sync
         ├── db/                         # Bundled SQLite (%APPDATA%), migrations & repositories
-        └── commands/                   # Thin Tauri IPC command adapters (incl. files.rs)
+        └── commands/                   # Thin Tauri IPC command adapters
 ```
 
 ---
@@ -135,6 +151,9 @@ pnpm tauri dev
 ### Running Tests & Checks
 
 ```powershell
+# Verify manifest version alignment across package.json, Cargo.toml, tauri.conf.json & MSIX
+pnpm check:versions
+
 # Frontend TypeScript check & Vitest unit tests
 pnpm typecheck
 pnpm test
@@ -161,7 +180,13 @@ See [packaging/winget/README.md](packaging/winget/README.md) for stamping instal
 ## Installation (Windows 10/11 x64)
 
 ```powershell
-winget install BetterQuery.BetterQuery
+winget install BetterQuery.BetterQuery -s msstore
+```
+
+If the above returns no package found, tye:
+
+```powershell
+winget install --id 9PF8J6GW2Z0D --exact -s msstore
 ```
 
 `.msi` and `-setup.exe` installers (plus `SHA256SUMS.txt`) are also published on [GitHub Releases](https://github.com/ZacLanghorne/BetterQuery/releases). Note that initial GitHub/WinGet releases are currently unsigned while Microsoft Store (MSIX) publishing is pending, so Windows SmartScreen may show a warning on first run.

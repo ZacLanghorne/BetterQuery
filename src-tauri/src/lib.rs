@@ -59,6 +59,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::auth::profile_get_active,
+            commands::auth::profiles_list,
+            commands::auth::profile_set_active,
+            commands::auth::profile_delete,
             commands::auth::profile_save,
             commands::auth::auth_detect_adc,
             commands::auth::auth_get_oauth_defaults,
@@ -73,6 +76,9 @@ pub fn run() {
             commands::workspace::tabs_set_active,
             commands::workspace::history_list,
             commands::workspace::window_set_theme,
+            commands::workspace::window_confirm_close,
+            commands::workspace::app_get_about_info,
+            commands::workspace::app_check_update,
             commands::query::query_dry_run,
             commands::query::query_execute,
             commands::query::query_cancel,
@@ -111,6 +117,8 @@ pub fn run() {
             commands::favourites::favourite_folders_rename,
             commands::favourites::favourite_folders_move,
             commands::favourites::favourite_folders_delete,
+            commands::favourites::favourites_export_json,
+            commands::favourites::favourites_import_json,
             commands::files::fs_list_directory,
             commands::files::fs_search_files,
             commands::files::fs_read_file,
@@ -131,6 +139,7 @@ pub fn run() {
             commands::copilot::copilot_list_models,
             commands::copilot::copilot_sync_document,
             commands::copilot::copilot_inline_complete,
+            commands::copilot::copilot_inline_cancel,
             commands::copilot::copilot_notify_accepted,
             commands::copilot::copilot_build_schema_context,
             commands::copilot::copilot_chat_send,
@@ -138,6 +147,13 @@ pub fn run() {
             commands::copilot::copilot_chat_destroy,
             commands::copilot::copilot_quota,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running BetterQuery");
+        .build(tauri::generate_context!())
+        .expect("error while building BetterQuery")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    tauri::async_runtime::block_on(state.copilot.stop());
+                }
+            }
+        });
 }

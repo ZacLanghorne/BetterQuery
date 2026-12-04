@@ -1,6 +1,11 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { create } from "zustand";
-import { normalizeWindowsPath, parentDirPath, pathsEqual } from "../lib/path-utils";
+import {
+  isPathInsideDir,
+  normalizeWindowsPath,
+  parentDirPath,
+  pathsEqual,
+} from "../lib/path-utils";
 import { normalizeIpcError, tauriApi } from "../lib/tauri-api";
 import type { FsEntry } from "../types/ipc";
 import { useSettingsStore } from "./useSettingsStore";
@@ -73,28 +78,38 @@ export const useFilesStore = create<FilesState>((set, get) => ({
   },
 
   pickAndOpenFolder: async () => {
-    const selected = await open({
-      directory: true,
-      multiple: false,
-      title: "Open Workspace Folder",
-    });
-    if (typeof selected !== "string") return false;
-    await get().openFolder(selected, true);
-    return true;
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: "Open Workspace Folder",
+      });
+      if (typeof selected !== "string") return false;
+      await get().openFolder(selected, true);
+      return true;
+    } catch (err) {
+      set({ error: normalizeIpcError(err).message });
+      return false;
+    }
   },
 
   pickAndOpenFile: async () => {
-    const selected = await open({
-      multiple: false,
-      title: "Open SQL or Text File",
-      filters: [
-        { name: "SQL Scripts", extensions: ["sql", "bqsql"] },
-        { name: "All Files", extensions: ["*"] },
-      ],
-    });
-    if (typeof selected !== "string") return false;
-    await useWorkspaceStore.getState().openFileInTab(selected);
-    return true;
+    try {
+      const selected = await open({
+        multiple: false,
+        title: "Open SQL or Text File",
+        filters: [
+          { name: "SQL Scripts", extensions: ["sql", "bqsql"] },
+          { name: "All Files", extensions: ["*"] },
+        ],
+      });
+      if (typeof selected !== "string") return false;
+      await useWorkspaceStore.getState().openFileInTab(selected);
+      return true;
+    } catch (err) {
+      set({ error: normalizeIpcError(err).message });
+      return false;
+    }
   },
 
   closeFolder: async () => {
@@ -263,12 +278,13 @@ export const useFilesStore = create<FilesState>((set, get) => ({
       const nextExpanded: Record<string, boolean> = {};
       for (const [k, v] of Object.entries(prev.expandedDirs)) {
         if (isDir) {
-          if (k.toLowerCase() === normOldSource.toLowerCase()) {
+          if (pathsEqual(k, normOldSource)) {
             nextExpanded[normMoved] = v;
             continue;
           }
-          if (k.toLowerCase().startsWith(`${normOldSource.toLowerCase()}\\`)) {
-            const suffix = k.slice(normOldSource.length);
+          if (isPathInsideDir(k, normOldSource)) {
+            const baseLen = normOldSource.replace(/\\+$/, "").length;
+            const suffix = k.slice(baseLen);
             nextExpanded[`${normMoved}${suffix}`] = v;
             continue;
           }

@@ -65,6 +65,27 @@ pub fn resolve_oauth_client_config(profile: &ConnectionProfile) -> OAuthClientCo
     }
 }
 
+/// Resolves the active OAuth client configuration, falling back to the Windows
+/// Credential Manager keyring entry when `profile.oauth_client_secret` is omitted
+/// from SQLite.
+pub fn resolve_oauth_client_config_with_keyring(profile: &ConnectionProfile) -> OAuthClientConfig {
+    let mut cfg = resolve_oauth_client_config(profile);
+    let has_inline_secret = profile
+        .oauth_client_secret
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if !has_inline_secret {
+        if let Ok(Some(keyring_secret)) = keyring_store::load_oauth_client_secret(&profile.id) {
+            let trimmed = keyring_secret.trim();
+            if !trimmed.is_empty() {
+                cfg.client_secret = Some(trimmed.to_string());
+            }
+        }
+    }
+    cfg
+}
+
 #[derive(Debug, Clone)]
 pub struct CachedToken {
     pub access_token: String,

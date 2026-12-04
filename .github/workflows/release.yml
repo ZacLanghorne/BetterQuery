@@ -16,6 +16,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify version alignment
+        shell: pwsh
+        run: |
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+            .\scripts\check-versions.ps1 -ExpectedTag "${{ github.ref_name }}"
+          } else {
+            .\scripts\check-versions.ps1
+          }
+
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:

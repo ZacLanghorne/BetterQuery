@@ -1,4 +1,4 @@
-import * as monaco from "monaco-editor";
+import * as monaco from "./monaco";
 import { useAuthStore } from "../store/useAuthStore";
 import { useExplorerStore } from "../store/useExplorerStore";
 import { useSettingsStore } from "../store/useSettingsStore";

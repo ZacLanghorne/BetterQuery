@@ -59,6 +59,37 @@ pub struct FileStatResult {
     pub size_bytes: Option<u64>,
 }
 
+pub fn normalize_fs_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let mut cleaned = raw.trim();
+    if cleaned.len() >= 2 && cleaned.starts_with('"') && cleaned.ends_with('"') {
+        cleaned = &cleaned[1..cleaned.len() - 1];
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut owned = cleaned.replace('/', "\\");
+        if let Some(rest) = owned.strip_prefix(r"\\?\UNC\") {
+            owned = format!(r"\\{rest}");
+        } else if let Some(rest) = owned.strip_prefix(r"\\?\") {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                owned = rest.to_string();
+            }
+        }
+        let bytes = owned.as_bytes();
+        if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            owned.push('\\');
+        }
+        PathBuf::from(owned)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        PathBuf::from(cleaned)
+    }
+}
+
 pub fn validate_entry_name(name: &str) -> Result<&str, AppError> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
@@ -93,12 +124,16 @@ fn metadata_timestamp(meta: &fs::Metadata) -> Option<i64> {
         .map(|d| d.as_secs() as i64)
 }
 
-fn build_fs_entry(path: &Path, meta: &fs::Metadata) -> FsEntry {
+fn build_fs_entry_from_type(
+    path: &Path,
+    is_dir: bool,
+    size_bytes: Option<u64>,
+    modified_at: Option<i64>,
+) -> FsEntry {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
-    let is_dir = meta.is_dir();
     let extension = if is_dir {
         None
     } else {
@@ -112,41 +147,60 @@ fn build_fs_entry(path: &Path, meta: &fs::Metadata) -> FsEntry {
         path: path.display().to_string(),
         is_dir,
         extension,
-        size_bytes: if is_dir { None } else { Some(meta.len()) },
-        modified_at: metadata_timestamp(meta),
+        size_bytes: if is_dir { None } else { size_bytes },
+        modified_at,
         is_sql,
     }
 }
 
+fn build_fs_entry(path: &Path, meta: &fs::Metadata) -> FsEntry {
+    build_fs_entry_from_type(
+        path,
+        meta.is_dir(),
+        Some(meta.len()),
+        metadata_timestamp(meta),
+    )
+}
+
 pub fn list_directory(dir_path: &Path) -> Result<Vec<FsEntry>, AppError> {
-    if !dir_path.exists() {
-        return Err(AppError::Config(format!(
-            "Folder does not exist: {}",
-            dir_path.display()
-        )));
-    }
-    if !dir_path.is_dir() {
+    let dir = normalize_fs_path(dir_path);
+    let meta = fs::metadata(&dir).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            AppError::Config(format!("Folder does not exist: {}", dir.display()))
+        }
+        std::io::ErrorKind::PermissionDenied => AppError::Config(format!(
+            "Permission denied accessing folder {}: {e}",
+            dir.display()
+        )),
+        _ => AppError::Config(format!("Cannot access folder {}: {e}", dir.display())),
+    })?;
+    if !meta.is_dir() {
         return Err(AppError::Config(format!(
             "Path is not a directory: {}",
-            dir_path.display()
+            dir.display()
         )));
     }
 
-    let read_dir = fs::read_dir(dir_path).map_err(|e| {
-        AppError::Internal(format!("Failed reading folder {}: {e}", dir_path.display()))
+    let read_dir = fs::read_dir(&dir).map_err(|e| {
+        AppError::Internal(format!("Failed reading folder {}: {e}", dir.display()))
     })?;
 
     let mut entries = Vec::new();
     for item in read_dir.flatten() {
         let path = item.path();
-        let Ok(meta) = item.metadata() else {
-            continue;
-        };
         let name = item.file_name().to_string_lossy().into_owned();
-        if meta.is_dir() && is_ignored_dir_name(&name) {
-            continue;
+        if let Ok(item_meta) = item.metadata() {
+            if item_meta.is_dir() && is_ignored_dir_name(&name) {
+                continue;
+            }
+            entries.push(build_fs_entry(&path, &item_meta));
+        } else if let Ok(ft) = item.file_type() {
+            let is_dir = ft.is_dir() || (ft.is_symlink() && path.is_dir());
+            if is_dir && is_ignored_dir_name(&name) {
+                continue;
+            }
+            entries.push(build_fs_entry_from_type(&path, is_dir, None, None));
         }
-        entries.push(build_fs_entry(&path, &meta));
     }
 
     entries.sort_by(|a, b| {
@@ -164,17 +218,18 @@ pub fn search_files(
     query: &str,
     limit: usize,
 ) -> Result<Vec<FsEntry>, AppError> {
-    if !root_path.is_dir() {
+    let root = normalize_fs_path(root_path);
+    if !root.is_dir() {
         return Err(AppError::Config(format!(
             "Workspace folder does not exist: {}",
-            root_path.display()
+            root.display()
         )));
     }
     let needle = query.trim().to_ascii_lowercase();
     let capped = limit.clamp(1, 300);
 
     let mut queue = VecDeque::new();
-    queue.push_back(root_path.to_path_buf());
+    queue.push_back(root.clone());
 
     let mut visited = 0_usize;
     let mut matches: Vec<(i32, FsEntry)> = Vec::new();
@@ -192,29 +247,33 @@ pub fn search_files(
                 break;
             }
             let path = item.path();
-            let Ok(meta) = item.metadata() else {
+            let (entry, is_dir) = if let Ok(meta) = item.metadata() {
+                let d = meta.is_dir();
+                (build_fs_entry(&path, &meta), d)
+            } else if let Ok(ft) = item.file_type() {
+                let d = ft.is_dir() || (ft.is_symlink() && path.is_dir());
+                (build_fs_entry_from_type(&path, d, None, None), d)
+            } else {
                 continue;
             };
             let name = item.file_name().to_string_lossy().into_owned();
-            if meta.is_dir() {
+            if is_dir {
                 if !is_ignored_dir_name(&name) {
                     queue.push_back(path.clone());
                 }
                 if !needle.is_empty() && name.to_ascii_lowercase().contains(&needle) {
-                    let entry = build_fs_entry(&path, &meta);
                     matches.push((10, entry));
                 }
                 continue;
             }
 
             let rel = path
-                .strip_prefix(root_path)
+                .strip_prefix(&root)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .to_ascii_lowercase();
             let name_lower = name.to_ascii_lowercase();
             if needle.is_empty() || name_lower.contains(&needle) || rel.contains(&needle) {
-                let entry = build_fs_entry(&path, &meta);
                 let mut score = if entry.is_sql { 100 } else { 20 };
                 if !needle.is_empty() {
                     if name_lower == needle {
@@ -239,22 +298,23 @@ pub fn search_files(
 }
 
 pub fn read_file(path: &Path) -> Result<FileReadResult, AppError> {
-    if !path.exists() {
-        return Err(AppError::Config(format!(
-            "File does not exist: {}",
+    let path = normalize_fs_path(path);
+    let meta = fs::metadata(&path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            AppError::Config(format!("File does not exist: {}", path.display()))
+        }
+        std::io::ErrorKind::PermissionDenied => AppError::Config(format!(
+            "Permission denied reading {}: {e}",
             path.display()
-        )));
-    }
-    if path.is_dir() {
+        )),
+        _ => AppError::Internal(format!("Failed reading metadata for {}: {e}", path.display())),
+    })?;
+    if meta.is_dir() {
         return Err(AppError::Config(format!(
             "Cannot open a folder as a file: {}",
             path.display()
         )));
     }
-
-    let meta = fs::metadata(path).map_err(|e| {
-        AppError::Internal(format!("Failed reading metadata for {}: {e}", path.display()))
-    })?;
     if meta.len() > MAX_READ_BYTES {
         return Err(AppError::Config(format!(
             "File '{}' is larger than 10 MiB ({} bytes) and cannot be opened in the SQL editor.",
@@ -263,7 +323,7 @@ pub fn read_file(path: &Path) -> Result<FileReadResult, AppError> {
         )));
     }
 
-    let content = fs::read_to_string(path).map_err(|e| {
+    let content = fs::read_to_string(&path).map_err(|e| {
         AppError::Config(format!(
             "Could not read '{}' as UTF-8 text: {e}",
             path.display()
@@ -285,6 +345,7 @@ pub fn read_file(path: &Path) -> Result<FileReadResult, AppError> {
 }
 
 pub fn write_file(path: &Path, content: &str) -> Result<FileWriteResult, AppError> {
+    let path = normalize_fs_path(path);
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -296,11 +357,11 @@ pub fn write_file(path: &Path, content: &str) -> Result<FileWriteResult, AppErro
         }
     }
 
-    fs::write(path, content.as_bytes()).map_err(|e| {
+    fs::write(&path, content.as_bytes()).map_err(|e| {
         AppError::Internal(format!("Failed writing file {}: {e}", path.display()))
     })?;
 
-    let meta = fs::metadata(path).map_err(|e| {
+    let meta = fs::metadata(&path).map_err(|e| {
         AppError::Internal(format!("Failed reading metadata for {}: {e}", path.display()))
     })?;
     let name = path
@@ -321,6 +382,7 @@ pub fn create_file(
     name: &str,
     initial_content: &str,
 ) -> Result<FsEntry, AppError> {
+    let parent_dir = normalize_fs_path(parent_dir);
     let valid_name = validate_entry_name(name)?;
     if !parent_dir.is_dir() {
         return Err(AppError::Config(format!(
@@ -346,6 +408,7 @@ pub fn create_file(
 }
 
 pub fn create_folder(parent_dir: &Path, name: &str) -> Result<FsEntry, AppError> {
+    let parent_dir = normalize_fs_path(parent_dir);
     let valid_name = validate_entry_name(name)?;
     if !parent_dir.is_dir() {
         return Err(AppError::Config(format!(
@@ -371,6 +434,7 @@ pub fn create_folder(parent_dir: &Path, name: &str) -> Result<FsEntry, AppError>
 }
 
 pub fn rename_entry(old_path: &Path, new_name: &str) -> Result<FsEntry, AppError> {
+    let old_path = normalize_fs_path(old_path);
     let valid_name = validate_entry_name(new_name)?;
     if !old_path.exists() {
         return Err(AppError::Config(format!(
@@ -383,8 +447,8 @@ pub fn rename_entry(old_path: &Path, new_name: &str) -> Result<FsEntry, AppError
     })?;
     let target = parent.join(valid_name);
     if target == old_path {
-        let meta = fs::metadata(old_path).map_err(|e| AppError::Internal(e.to_string()))?;
-        return Ok(build_fs_entry(old_path, &meta));
+        let meta = fs::metadata(&old_path).map_err(|e| AppError::Internal(e.to_string()))?;
+        return Ok(build_fs_entry(&old_path, &meta));
     }
     // Note: on case-insensitive Windows NTFS, renaming `foo.sql` -> `Foo.sql` has `target.exists() == true`
     // while referring to the same entry; allow case-only rename when lowercase names match!
@@ -398,7 +462,7 @@ pub fn rename_entry(old_path: &Path, new_name: &str) -> Result<FsEntry, AppError
         )));
     }
 
-    fs::rename(old_path, &target).map_err(|e| {
+    fs::rename(&old_path, &target).map_err(|e| {
         AppError::Internal(format!(
             "Failed renaming {} to {}: {e}",
             old_path.display(),
@@ -413,6 +477,8 @@ pub fn rename_entry(old_path: &Path, new_name: &str) -> Result<FsEntry, AppError
 }
 
 pub fn move_entry(source_path: &Path, target_dir: &Path) -> Result<FsEntry, AppError> {
+    let source_path = normalize_fs_path(source_path);
+    let target_dir = normalize_fs_path(target_dir);
     if !source_path.exists() {
         return Err(AppError::Config(format!(
             "Item no longer exists: {}",
@@ -430,13 +496,13 @@ pub fn move_entry(source_path: &Path, target_dir: &Path) -> Result<FsEntry, AppE
         AppError::Config("Cannot move root drive or path without filename.".to_string())
     })?;
 
-    let canon_source = fs::canonicalize(source_path).unwrap_or_else(|_| source_path.to_path_buf());
-    let canon_target = fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
+    let canon_source = fs::canonicalize(&source_path).unwrap_or_else(|_| source_path.clone());
+    let canon_target = fs::canonicalize(&target_dir).unwrap_or_else(|_| target_dir.clone());
 
     if let Some(parent) = canon_source.parent() {
         if parent == canon_target {
-            let meta = fs::metadata(source_path).map_err(|e| AppError::Internal(e.to_string()))?;
-            return Ok(build_fs_entry(source_path, &meta));
+            let meta = fs::metadata(&source_path).map_err(|e| AppError::Internal(e.to_string()))?;
+            return Ok(build_fs_entry(&source_path, &meta));
         }
     }
 
@@ -454,7 +520,7 @@ pub fn move_entry(source_path: &Path, target_dir: &Path) -> Result<FsEntry, AppE
         )));
     }
 
-    fs::rename(source_path, &dest).map_err(|e| {
+    fs::rename(&source_path, &dest).map_err(|e| {
         AppError::Internal(format!(
             "Failed moving {} to {}: {e}",
             source_path.display(),
@@ -469,15 +535,16 @@ pub fn move_entry(source_path: &Path, target_dir: &Path) -> Result<FsEntry, AppE
 }
 
 pub fn delete_entry(path: &Path) -> Result<(), AppError> {
+    let path = normalize_fs_path(path);
     if !path.exists() {
         return Ok(());
     }
     if path.is_dir() {
-        fs::remove_dir_all(path).map_err(|e| {
+        fs::remove_dir_all(&path).map_err(|e| {
             AppError::Internal(format!("Failed deleting folder {}: {e}", path.display()))
         })?;
     } else {
-        fs::remove_file(path).map_err(|e| {
+        fs::remove_file(&path).map_err(|e| {
             AppError::Internal(format!("Failed deleting file {}: {e}", path.display()))
         })?;
     }
@@ -485,16 +552,14 @@ pub fn delete_entry(path: &Path) -> Result<(), AppError> {
 }
 
 pub fn stat_file(path: &Path) -> Result<FileStatResult, AppError> {
-    if !path.exists() {
+    let path = normalize_fs_path(path);
+    let Ok(meta) = fs::metadata(&path) else {
         return Ok(FileStatResult {
             exists: false,
             modified_at: None,
             size_bytes: None,
         });
-    }
-    let meta = fs::metadata(path).map_err(|e| {
-        AppError::Internal(format!("Failed reading file metadata: {e}"))
-    })?;
+    };
     Ok(FileStatResult {
         exists: true,
         modified_at: metadata_timestamp(&meta),
@@ -503,6 +568,7 @@ pub fn stat_file(path: &Path) -> Result<FileStatResult, AppError> {
 }
 
 pub fn reveal_in_explorer(path: &Path) -> Result<(), AppError> {
+    let path = normalize_fs_path(path);
     if !path.exists() {
         return Err(AppError::Config(format!(
             "Path does not exist: {}",
@@ -516,7 +582,7 @@ pub fn reveal_in_explorer(path: &Path) -> Result<(), AppError> {
         if path.is_file() {
             cmd.arg(format!("/select,{}", path.display()));
         } else {
-            cmd.arg(path);
+            cmd.arg(&path);
         }
         cmd.spawn().map_err(|e| {
             AppError::Internal(format!("Failed launching Windows Explorer: {e}"))
@@ -631,5 +697,22 @@ mod tests {
         assert!(Path::new(&moved_dir.path).join("query.sql").is_file());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn normalizes_drive_roots_unc_and_quoted_paths() {
+        assert_eq!(
+            normalize_fs_path(Path::new(r#" "C:/sql/analytics" "#)),
+            PathBuf::from(r"C:\sql\analytics")
+        );
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(normalize_fs_path(Path::new("Z:")), PathBuf::from(r"Z:\"));
+            assert_eq!(normalize_fs_path(Path::new(r"\\?\Z:\models")), PathBuf::from(r"Z:\models"));
+            assert_eq!(
+                normalize_fs_path(Path::new(r"\\?\UNC\fileserver\share\sql")),
+                PathBuf::from(r"\\fileserver\share\sql")
+            );
+        }
     }
 }

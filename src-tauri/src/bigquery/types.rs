@@ -1,3 +1,4 @@
+use crate::error::AppError;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,6 +114,44 @@ pub struct BqQueryConfiguration {
     pub create_session: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub connection_properties: Vec<BqConnectionProperty>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameter_mode: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub query_parameters: Vec<BqQueryParameter>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryParameterInput {
+    pub name: String,
+    pub param_type: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BqQueryParameter {
+    pub name: String,
+    pub parameter_type: BqQueryParameterType,
+    pub parameter_value: BqQueryParameterValue,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BqQueryParameterType {
+    #[serde(rename = "type")]
+    pub type_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub array_type: Option<Box<BqQueryParameterType>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BqQueryParameterValue {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub array_values: Option<Vec<BqQueryParameterValue>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -313,9 +352,145 @@ pub struct QueryJobRequestOptions<'a> {
     pub location: Option<&'a str>,
     pub sql: &'a str,
     pub dry_run: bool,
+    pub use_query_cache: bool,
     pub max_bytes_billed: Option<i64>,
     pub create_session: bool,
     pub session_id: Option<&'a str>,
+    pub query_parameters: Vec<BqQueryParameter>,
+}
+
+fn is_valid_scalar_param_type(upper: &str) -> bool {
+    matches!(
+        upper,
+        "STRING"
+            | "INT64"
+            | "FLOAT64"
+            | "BOOL"
+            | "DATE"
+            | "DATETIME"
+            | "TIMESTAMP"
+            | "TIME"
+            | "NUMERIC"
+            | "BIGNUMERIC"
+            | "JSON"
+            | "BYTES"
+    )
+}
+
+fn validate_param_name(raw: &str) -> Result<Option<String>, AppError> {
+    let trimmed = raw.trim().trim_start_matches('@').trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let mut chars = trimmed.chars();
+    let first_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    let rest_ok = chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !first_ok || !rest_ok {
+        return Err(AppError::Config(format!(
+            "Invalid BigQuery parameter name '@{trimmed}'. Use letters, digits, and underscores starting with a letter or underscore."
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn parse_array_parameter_values(raw: &str) -> Result<Vec<BqQueryParameterValue>, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('[') {
+        let arr: Vec<serde_json::Value> = serde_json::from_str(trimmed).map_err(|e| {
+            AppError::Config(format!("Invalid JSON array parameter value: {e}"))
+        })?;
+        let mut out = Vec::with_capacity(arr.len());
+        for v in arr {
+            let s = match v {
+                serde_json::Value::Null => None,
+                serde_json::Value::String(s) => Some(s),
+                serde_json::Value::Bool(b) => Some(b.to_string()),
+                serde_json::Value::Number(n) => Some(n.to_string()),
+                other => Some(other.to_string()),
+            };
+            out.push(BqQueryParameterValue {
+                value: s,
+                array_values: None,
+            });
+        }
+        return Ok(out);
+    }
+    Ok(trimmed
+        .split([',', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| BqQueryParameterValue {
+            value: Some(s.to_string()),
+            array_values: None,
+        })
+        .collect())
+}
+
+pub fn build_bq_query_parameters(
+    inputs: &[QueryParameterInput],
+) -> Result<Vec<BqQueryParameter>, AppError> {
+    let mut out = Vec::new();
+    for input in inputs {
+        let Some(name) = validate_param_name(&input.name)? else {
+            continue;
+        };
+        let normalized_type = input.param_type.trim().to_ascii_uppercase();
+        let type_str = if normalized_type.is_empty() {
+            "STRING"
+        } else {
+            normalized_type.as_str()
+        };
+
+        if let Some(inner) = type_str
+            .strip_prefix("ARRAY<")
+            .and_then(|s| s.strip_suffix('>'))
+        {
+            let inner_trimmed = inner.trim();
+            if !is_valid_scalar_param_type(inner_trimmed) {
+                return Err(AppError::Config(format!(
+                    "Unsupported BigQuery ARRAY element type for @{name}: {inner_trimmed}"
+                )));
+            }
+            let array_values = parse_array_parameter_values(&input.value)?;
+            out.push(BqQueryParameter {
+                name,
+                parameter_type: BqQueryParameterType {
+                    type_name: "ARRAY".to_string(),
+                    array_type: Some(Box::new(BqQueryParameterType {
+                        type_name: inner_trimmed.to_string(),
+                        array_type: None,
+                    })),
+                },
+                parameter_value: BqQueryParameterValue {
+                    value: None,
+                    array_values: Some(array_values),
+                },
+            });
+        } else {
+            if !is_valid_scalar_param_type(type_str) {
+                return Err(AppError::Config(format!(
+                    "Unsupported BigQuery parameter type for @{name}: {type_str}"
+                )));
+            }
+            out.push(BqQueryParameter {
+                name,
+                parameter_type: BqQueryParameterType {
+                    type_name: type_str.to_string(),
+                    array_type: None,
+                },
+                parameter_value: BqQueryParameterValue {
+                    value: Some(input.value.clone()),
+                    array_values: None,
+                },
+            });
+        }
+    }
+    Ok(out)
 }
 
 pub fn build_query_job_request(opts: QueryJobRequestOptions<'_>) -> BqJobInsertRequest {
@@ -344,6 +519,8 @@ pub fn build_query_job_request(opts: QueryJobRequestOptions<'_>) -> BqJobInsertR
         None
     };
 
+    let has_params = !opts.query_parameters.is_empty();
+
     BqJobInsertRequest {
         job_reference,
         configuration: BqJobConfiguration {
@@ -351,7 +528,11 @@ pub fn build_query_job_request(opts: QueryJobRequestOptions<'_>) -> BqJobInsertR
             query: BqQueryConfiguration {
                 query: opts.sql.to_string(),
                 use_legacy_sql: false,
-                use_query_cache: if opts.dry_run { Some(false) } else { None },
+                use_query_cache: Some(if opts.dry_run {
+                    false
+                } else {
+                    opts.use_query_cache
+                }),
                 maximum_bytes_billed: if opts.dry_run {
                     None
                 } else {
@@ -363,6 +544,12 @@ pub fn build_query_job_request(opts: QueryJobRequestOptions<'_>) -> BqJobInsertR
                     None
                 },
                 connection_properties,
+                parameter_mode: if has_params {
+                    Some("NAMED".to_string())
+                } else {
+                    None
+                },
+                query_parameters: opts.query_parameters,
             },
         },
     }
@@ -396,11 +583,15 @@ mod tests {
             location: Some("EU"),
             sql: "CREATE TEMP TABLE t AS SELECT 1",
             dry_run: false,
+            use_query_cache: true,
             max_bytes_billed: None,
             create_session: true,
             session_id: None,
+            query_parameters: Vec::new(),
         });
         assert_eq!(start_req.configuration.query.create_session, Some(true));
+        assert_eq!(start_req.configuration.query.use_query_cache, Some(true));
+        assert_eq!(start_req.configuration.query.parameter_mode, None);
         assert!(start_req.configuration.query.connection_properties.is_empty());
         assert_eq!(
             start_req.job_reference.as_ref().and_then(|r| r.location.as_deref()),
@@ -413,11 +604,14 @@ mod tests {
             location: Some("EU"),
             sql: "SELECT * FROM t",
             dry_run: false,
+            use_query_cache: false,
             max_bytes_billed: Some(10_000),
             create_session: true, // ignored when session_id already exists
             session_id: Some("sess_abc"),
+            query_parameters: Vec::new(),
         });
         assert_eq!(continue_req.configuration.query.create_session, None);
+        assert_eq!(continue_req.configuration.query.use_query_cache, Some(false));
         assert_eq!(
             continue_req.configuration.query.connection_properties,
             vec![BqConnectionProperty {
@@ -436,9 +630,11 @@ mod tests {
             location: Some("EU"),
             sql: "SELECT * FROM t",
             dry_run: true,
+            use_query_cache: true, // dry run always forces false
             max_bytes_billed: None,
             create_session: false,
             session_id: Some("sess_abc"),
+            query_parameters: Vec::new(),
         });
         assert_eq!(dry_req.configuration.dry_run, Some(true));
         assert_eq!(dry_req.configuration.query.use_query_cache, Some(false));
@@ -447,5 +643,93 @@ mod tests {
             dry_req.configuration.query.connection_properties[0].value,
             "sess_abc"
         );
+    }
+
+    #[test]
+    fn builds_named_scalar_and_array_query_parameters() {
+        let params = build_bq_query_parameters(&[
+            QueryParameterInput {
+                name: "@start_date".into(),
+                param_type: "date".into(),
+                value: "2026-01-01".into(),
+            },
+            QueryParameterInput {
+                name: "ids".into(),
+                param_type: "ARRAY<INT64>".into(),
+                value: "10, 20, 30".into(),
+            },
+            QueryParameterInput {
+                name: "tags".into(),
+                param_type: "ARRAY<STRING>".into(),
+                value: r#"["alpha", "beta,gamma"]"#.into(),
+            },
+            QueryParameterInput {
+                name: "   ".into(),
+                param_type: "STRING".into(),
+                value: "ignored".into(),
+            },
+        ])
+        .expect("valid params");
+
+        assert_eq!(params.len(), 3);
+        assert_eq!(params[0].name, "start_date");
+        assert_eq!(params[0].parameter_type.type_name, "DATE");
+        assert_eq!(params[0].parameter_value.value.as_deref(), Some("2026-01-01"));
+
+        assert_eq!(params[1].name, "ids");
+        assert_eq!(params[1].parameter_type.type_name, "ARRAY");
+        assert_eq!(
+            params[1]
+                .parameter_type
+                .array_type
+                .as_ref()
+                .map(|t| t.type_name.as_str()),
+            Some("INT64")
+        );
+        let ids_vals: Vec<Option<&str>> = params[1]
+            .parameter_value
+            .array_values
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|v| v.value.as_deref())
+            .collect();
+        assert_eq!(ids_vals, vec![Some("10"), Some("20"), Some("30")]);
+
+        let tag_vals: Vec<Option<&str>> = params[2]
+            .parameter_value
+            .array_values
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|v| v.value.as_deref())
+            .collect();
+        assert_eq!(tag_vals, vec![Some("alpha"), Some("beta,gamma")]);
+
+        let req = build_query_job_request(QueryJobRequestOptions {
+            billing_project_id: "proj",
+            job_id: Some("bq_p"),
+            location: Some("US"),
+            sql: "SELECT @start_date",
+            dry_run: false,
+            use_query_cache: true,
+            max_bytes_billed: None,
+            create_session: false,
+            session_id: None,
+            query_parameters: params,
+        });
+        assert_eq!(
+            req.configuration.query.parameter_mode.as_deref(),
+            Some("NAMED")
+        );
+        assert_eq!(req.configuration.query.query_parameters.len(), 3);
+
+        let err = build_bq_query_parameters(&[QueryParameterInput {
+            name: "123bad".into(),
+            param_type: "STRING".into(),
+            value: "x".into(),
+        }])
+        .expect_err("invalid param name");
+        assert!(err.to_string().contains("Invalid BigQuery parameter name"));
     }
 }

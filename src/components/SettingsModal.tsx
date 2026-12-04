@@ -6,6 +6,7 @@ import {
   Download,
   ExternalLink,
   FolderOpen,
+  Info,
   LogIn,
   LogOut,
   Palette,
@@ -26,6 +27,7 @@ import {
 } from "../lib/bq-sql-formatter";
 import { buildChatModelPickerState } from "../lib/copilot-chat-parser";
 import { summarizeCopilotQuota } from "../lib/copilot-quota";
+import { normalizeIpcError, tauriApi } from "../lib/tauri-api";
 import { useCopilotStore } from "../store/useCopilotStore";
 import {
   type CopilotInlineTriggerMode,
@@ -37,10 +39,12 @@ import {
 import { useToastStore } from "../store/useToastStore";
 import { useWorkspaceStore } from "../store/useWorkspaceStore";
 import type {
+  AppAboutInfo,
   AppSettings,
   ColumnAutocompleteOrder,
   FormatterCommaStyle,
   SqlCaseStyle,
+  UpdateCheckResult,
 } from "../types/ipc";
 
 const GIB = 1024 ** 3;
@@ -75,7 +79,8 @@ export type SettingsCategoryId =
   | "formatter"
   | "execution"
   | "files"
-  | "copilot";
+  | "copilot"
+  | "about";
 
 interface CategoryDef {
   id: SettingsCategoryId;
@@ -113,6 +118,11 @@ const CATEGORIES: CategoryDef[] = [
     id: "copilot",
     label: "GitHub Copilot",
     icon: <Sparkles className="h-3.5 w-3.5 text-sky-400" />,
+  },
+  {
+    id: "about",
+    label: "About",
+    icon: <Info className="h-3.5 w-3.5 text-zinc-400" />,
   },
 ];
 
@@ -255,6 +265,13 @@ export function SettingsModal({
   const [customRowLimit, setCustomRowLimit] = useState("200");
   const [saving, setSaving] = useState(false);
 
+  const [aboutInfo, setAboutInfo] = useState<AppAboutInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(
+    null
+  );
+  const [updateError, setUpdateError] = useState<string | null>(null);
+
   const hydrateDraft = (source: AppSettings) => {
     setDraft({ ...DEFAULT_APP_SETTINGS, ...source });
     setCostPerTibInput(String(source.costPerTibUsd));
@@ -307,6 +324,10 @@ export function SettingsModal({
         void loadCopilotQuota();
       }
     });
+    void tauriApi
+      .appGetAboutInfo()
+      .then((info) => setAboutInfo(info))
+      .catch(() => {});
   }, [
     openModal,
     initialCategory,
@@ -412,8 +433,15 @@ export function SettingsModal({
         Math.min(50, Math.round(draft.maxResultTabs || 20))
       ),
       copilotInlineDebounceMs: Math.max(
-        150,
-        Math.min(2000, Math.round(draft.copilotInlineDebounceMs || 400))
+        0,
+        Math.min(
+          2000,
+          Math.round(
+            Number.isFinite(draft.copilotInlineDebounceMs)
+              ? draft.copilotInlineDebounceMs
+              : 0
+          )
+        )
       ),
       formatterCustomConfig: draft.formatterCustomConfig?.trim()
         ? draft.formatterCustomConfig.trim()
@@ -976,22 +1004,23 @@ export function SettingsModal({
       category: "copilot",
       title: "Inline Suggestion Delay (ms)",
       description:
-        "Pause after typing stops before requesting an automatic inline suggestion (150–2000 ms).",
+        "Pause after typing stops before requesting an automatic inline suggestion (0–2000 ms; 0 matches VS Code).",
       keywords: "copilot debounce delay ms inline timing",
       render: () => (
         <div className="flex items-center gap-1.5">
           <input
             type="number"
-            min={150}
+            min={0}
             max={2000}
             step={50}
             value={draft.copilotInlineDebounceMs}
-            onChange={(e) =>
+            onChange={(e) => {
+              const parsed = Number.parseInt(e.target.value, 10);
               setField(
                 "copilotInlineDebounceMs",
-                Number.parseInt(e.target.value, 10) || 400
-              )
-            }
+                Number.isNaN(parsed) ? 0 : Math.max(0, Math.min(2000, parsed))
+              );
+            }}
             className="w-20 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-right font-mono-code text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
           />
           <span className="text-[11px] text-zinc-500">ms</span>
@@ -1098,6 +1127,114 @@ export function SettingsModal({
           className="w-52 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-sky-500 focus:outline-none"
         />
       ),
+    },
+    {
+      id: "about-version",
+      category: "about",
+      title: "Application Version",
+      description: aboutInfo
+        ? `BetterQuery ${aboutInfo.version} running on ${aboutInfo.platform} (${aboutInfo.arch}).`
+        : "Installed BetterQuery build version and platform details.",
+      keywords: "about version build platform architecture",
+      render: () => (
+        <span className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 font-mono-code text-xs text-zinc-100">
+          v{aboutInfo?.version ?? "—"}
+        </span>
+      ),
+    },
+    {
+      id: "about-updates",
+      category: "about",
+      title: "Check for Updates",
+      description:
+        "Query GitHub Releases on demand to see whether a newer BetterQuery version is published.",
+      keywords: "about update release check version github",
+      render: () => (
+        <button
+          type="button"
+          disabled={checkingUpdate}
+          onClick={() => {
+            setCheckingUpdate(true);
+            setUpdateError(null);
+            void tauriApi
+              .appCheckUpdate()
+              .then((res) => {
+                setUpdateResult(res);
+                setCheckingUpdate(false);
+              })
+              .catch((err) => {
+                setUpdateError(normalizeIpcError(err).message);
+                setCheckingUpdate(false);
+              });
+          }}
+          className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+        >
+          <RefreshCw
+            className={`h-3.5 w-3.5 ${checkingUpdate ? "animate-spin" : ""}`}
+          />
+          <span>{checkingUpdate ? "Checking..." : "Check for Updates"}</span>
+        </button>
+      ),
+    },
+    {
+      id: "about-links",
+      category: "about",
+      title: "Project Links & Privacy",
+      description:
+        "Open BetterQuery release notes, issue tracker, or privacy documentation.",
+      keywords: "about links github releases issues privacy policy support",
+      render: () => {
+        const openExternal = async (url: string) => {
+          try {
+            await openUrl(url);
+          } catch {
+            window.open(url, "_blank", "noopener,noreferrer");
+          }
+        };
+        return (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                void openExternal(
+                  aboutInfo?.releasesUrl ??
+                    "https://github.com/ZacLanghorne/BetterQuery/releases"
+                )
+              }
+              className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-zinc-800"
+            >
+              <span>Releases</span>
+              <ExternalLink className="h-3 w-3 text-zinc-400" />
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                void openExternal(
+                  aboutInfo?.issuesUrl ??
+                    "https://github.com/ZacLanghorne/BetterQuery/issues"
+                )
+              }
+              className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-zinc-800"
+            >
+              <span>Report Issue</span>
+              <ExternalLink className="h-3 w-3 text-zinc-400" />
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                void openExternal(
+                  aboutInfo?.privacyPolicyUrl ??
+                    "https://github.com/ZacLanghorne/BetterQuery/blob/main/PRIVACY.md"
+                )
+              }
+              className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-zinc-800"
+            >
+              <span>Privacy Policy</span>
+              <ExternalLink className="h-3 w-3 text-zinc-400" />
+            </button>
+          </div>
+        );
+      },
     },
   ];
 
@@ -1473,6 +1610,60 @@ export function SettingsModal({
                     {copilotAuthError && (
                       <div className="rounded border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-200">
                         {copilotAuthError}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {activeCategory === "about" && (updateResult || updateError) && (
+                  <div className="mt-4 space-y-2 rounded-lg border border-zinc-800 bg-zinc-900/50 p-3.5 text-xs">
+                    {updateError ? (
+                      <div className="text-rose-300">{updateError}</div>
+                    ) : updateResult?.updateAvailable ? (
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <div className="font-medium text-emerald-300">
+                              Update available: v{updateResult.latestVersion}
+                            </div>
+                            <div className="text-[11px] text-zinc-400">
+                              Installed: v{updateResult.currentVersion}
+                              {updateResult.releaseName
+                                ? ` · ${updateResult.releaseName}`
+                                : ""}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                await openUrl(updateResult.releaseUrl);
+                              } catch {
+                                window.open(
+                                  updateResult.releaseUrl,
+                                  "_blank",
+                                  "noopener,noreferrer"
+                                );
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-emerald-500"
+                          >
+                            <span>Open Release Page</span>
+                            <ExternalLink className="h-3 w-3" />
+                          </button>
+                        </div>
+                        {updateResult.releaseNotes && (
+                          <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap rounded border border-zinc-800 bg-zinc-950/70 p-2 text-[11px] leading-relaxed text-zinc-300">
+                            {updateResult.releaseNotes}
+                          </pre>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-2 text-emerald-300">
+                        <Check className="h-4 w-4 shrink-0" />
+                        <span>
+                          You&apos;re up to date (v{updateResult?.currentVersion}).
+                        </span>
                       </div>
                     )}
                   </div>

@@ -42,6 +42,13 @@ export function isBenignInlineError(message: string): boolean {
   );
 }
 
+export function resolveInlineDebounceMs(
+  raw: number | null | undefined
+): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return 0;
+  return Math.max(0, Math.min(2000, Math.round(raw)));
+}
+
 export function shouldRequestInlineCompletion(params: {
   enabled: boolean;
   inlineEnabled: boolean;

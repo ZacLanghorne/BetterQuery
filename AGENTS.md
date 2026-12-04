@@ -11,6 +11,7 @@ BetterQuery is a fast, Windows 10/11 (x64) desktop IDE for Google BigQuery built
 - `src/lib/` — Pure client utilities:
   - `tauri-api.ts` — Typed wrappers around `@tauri-apps/api/core` `invoke()`.
   - `format.ts` — IEC byte formatting (`KiB`/`MiB`/`GiB`/`TiB`), USD cost calculation (`$/TiB`), duration formatting.
+  - `monaco.ts` — Selective Monaco ESM entrypoint (`edcore.main.js` + `markdown`, `yaml`, `json` only, avoiding ~80 unused grammars).
   - `bq-sql-language.ts` — Local Monaco worker setup (`?worker`) + BigQuery Standard SQL Monarch tokenizer & custom themes.
   - `bq-diagnostics.ts` — Maps backend `SqlDiagnostic` entries to Monaco `IMarkerData` squiggles.
 - `src/store/` — Zustand state stores (`useAuthStore`, `useEditorStore`, `useSettingsStore`, and upcoming workspace/explorer stores).
@@ -31,14 +32,14 @@ Strict module boundaries — do not cross-couple layers:
 
 ## Core Domain Invariants
 
-1. **Secrets Hygiene:** NEVER store OAuth refresh tokens or Service Account private keys in SQLite. Store only the Service Account JSON file path (or OAuth client ID / account email) in `profiles`; store OAuth refresh tokens in Windows Credential Manager (`keyring`).
+1. **Secrets Hygiene:** NEVER store OAuth refresh tokens, OAuth client secrets, or Service Account private keys in SQLite. Store only the Service Account JSON file path (or OAuth client ID / account email) in `profiles`; store OAuth refresh tokens and optional OAuth client secrets in Windows Credential Manager (`keyring`).
 2. **Session Mode Lifecycle:** Session Mode (`session_enabled`, `session_id`, locked `location`) persists across tab switches in runtime memory during an active app session, **NOT across app restarts**. Do not persist `session_id` into SQLite `tabs` for restoration on boot.
 3. **Session Consistency on Dry Runs:** Whenever a tab has an active `session_id`, attach `connectionProperties: [{ "key": "session_id", "value": "<id>" }]` and `jobReference.location` to **both** query executions and dry runs so `_SESSION` temp tables validate accurately.
-4. **No CDN Monaco Assets:** Always bundle Monaco Editor and its Web Workers locally via Vite `?worker` imports so BetterQuery works cleanly offline and under Tauri CSP.
+4. **No CDN Monaco Assets:** Always bundle Monaco Editor selectively via `src/lib/monaco.ts` and its Web Workers locally via Vite `?worker` imports so BetterQuery works cleanly offline and under Tauri CSP.
 5. **Large Result Safety:** Never serialize 50,000+ rows in a single Tauri IPC payload; serve grid rows via windowed fetches from `ResultStore` and stream CSV/JSON exports directly from Rust to disk.
 6. **`maximumBytesBilled` Guard Convention:** `None` inherits `settings.defaultMaxBytesBilled`, a positive integer enforces a byte cap, and `-1` explicitly disables the guard (Unlimited) for that tab or run.
-7. **Theme Sync:** UI CSS variables in `src/styles/globals.css` (`html.light` / `html.dark`) and Monaco themes (`betterquery-dark` / `betterquery-light`) stay synchronized via `useSettingsStore`.
-8. **Version Synchronization & Packaging:** Keep `"version"` synchronized across `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json`. Windows `.msi`/NSIS release config lives in `src-tauri/tauri.conf.json`, `.github/workflows/release.yml`, and `packaging/winget/`.
+7. **Theme Sync:** UI CSS variables in `src/styles/globals.css` (`html.light` / `html.dark`) and Monaco themes (`betterquery-dark` / `betterquery-light`) stay synchronized via `useSettingsStore` and native DWM title bar coloring via `window_theme.rs`.
+8. **Version Synchronization & Packaging:** Keep `"version"` synchronized across `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and `packaging/msix/AppxManifest.xml` (verified by `pnpm check:versions` / `scripts/check-versions.ps1`). CI and release workflows live in `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `packaging/msix/`, and `packaging/winget/`.
 
 ---
 
