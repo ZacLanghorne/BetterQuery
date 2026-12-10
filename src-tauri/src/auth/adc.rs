@@ -3,8 +3,22 @@ use crate::error::AppError;
 use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::OnceLock;
+use std::time::Duration as StdDuration;
+use tokio::io::AsyncReadExt;
 
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const GCLOUD_LOGIN_TIMEOUT_SECS: u64 = 300;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+static GCLOUD_LOGIN_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+fn gcloud_login_lock() -> &'static tokio::sync::Mutex<()> {
+    GCLOUD_LOGIN_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -194,6 +208,344 @@ async fn fetch_adc_token_from_path(
     }
 }
 
+pub(crate) fn select_gcloud_candidate_for_os(candidates: &[PathBuf], windows: bool) -> Option<PathBuf> {
+    for candidate in candidates {
+        if candidate.as_os_str().is_empty() {
+            continue;
+        }
+        if !windows {
+            return Some(candidate.clone());
+        }
+        let is_exec = candidate
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("cmd")
+                    || ext.eq_ignore_ascii_case("bat")
+                    || ext.eq_ignore_ascii_case("exe")
+            });
+        if is_exec {
+            return Some(candidate.clone());
+        }
+    }
+    None
+}
+
+pub fn summarize_gcloud_error(stdout: &str, stderr: &str, exit_code: Option<i32>) -> String {
+    let stderr_lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let stdout_lines: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+
+    let lines = if !stderr_lines.is_empty() {
+        stderr_lines
+    } else {
+        stdout_lines
+    };
+
+    let error_lines: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|line| line.starts_with("ERROR:") || line.contains("ERROR:"))
+        .collect();
+
+    let joined = if !error_lines.is_empty() {
+        error_lines.join(" | ")
+    } else {
+        let start = lines.len().saturating_sub(4);
+        lines[start..].join(" | ")
+    };
+
+    let detail: String = joined.trim().chars().take(500).collect();
+
+    if detail.is_empty() {
+        return match exit_code {
+            Some(code) => format!(
+                "gcloud auth application-default login failed (exit code {code}) without error output."
+            ),
+            None => "gcloud auth application-default login failed without error output.".to_string(),
+        };
+    }
+
+    match exit_code {
+        Some(code) => format!("gcloud auth application-default login failed (exit code {code}): {detail}"),
+        None => format!("gcloud auth application-default login failed: {detail}"),
+    }
+}
+
+fn find_gcloud_via_which(query: &str) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut c = std::process::Command::new("where.exe");
+        c.arg(query);
+        c.creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("which");
+        c.arg(query);
+        c
+    };
+
+    let Ok(out) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+
+    if !out.status.success() {
+        return Vec::new();
+    }
+
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn default_gcloud_install_paths() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut paths = Vec::new();
+        if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
+            let trimmed = local_appdata.trim();
+            if !trimmed.is_empty() {
+                paths.push(
+                    PathBuf::from(trimmed)
+                        .join("Google")
+                        .join("Cloud SDK")
+                        .join("google-cloud-sdk")
+                        .join("bin")
+                        .join("gcloud.cmd"),
+                );
+            }
+        }
+        if let Ok(program_files_x86) = std::env::var("ProgramFiles(x86)") {
+            let trimmed = program_files_x86.trim();
+            if !trimmed.is_empty() {
+                paths.push(
+                    PathBuf::from(trimmed)
+                        .join("Google")
+                        .join("Cloud SDK")
+                        .join("google-cloud-sdk")
+                        .join("bin")
+                        .join("gcloud.cmd"),
+                );
+            }
+        }
+        if let Ok(program_files) = std::env::var("ProgramFiles") {
+            let trimmed = program_files.trim();
+            if !trimmed.is_empty() {
+                paths.push(
+                    PathBuf::from(trimmed)
+                        .join("Google")
+                        .join("Cloud SDK")
+                        .join("google-cloud-sdk")
+                        .join("bin")
+                        .join("gcloud.cmd"),
+                );
+            }
+        }
+        if let Ok(user_profile) = std::env::var("USERPROFILE") {
+            let trimmed = user_profile.trim();
+            if !trimmed.is_empty() {
+                let base = PathBuf::from(trimmed);
+                paths.push(base.join("scoop").join("shims").join("gcloud.cmd"));
+                paths.push(
+                    base.join("scoop")
+                        .join("apps")
+                        .join("gcloud")
+                        .join("current")
+                        .join("bin")
+                        .join("gcloud.cmd"),
+                );
+            }
+        }
+        paths
+    }
+    #[cfg(not(windows))]
+    {
+        let mut paths = vec![
+            PathBuf::from("/usr/local/bin/gcloud"),
+            PathBuf::from("/opt/homebrew/bin/gcloud"),
+        ];
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                paths.push(
+                    PathBuf::from(trimmed)
+                        .join("google-cloud-sdk")
+                        .join("bin")
+                        .join("gcloud"),
+                );
+            }
+        }
+        paths
+    }
+}
+
+pub fn resolve_gcloud_executable() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(found) = select_gcloud_candidate_for_os(&find_gcloud_via_which("gcloud.cmd"), true) {
+            return Some(found);
+        }
+        if let Some(found) = select_gcloud_candidate_for_os(&find_gcloud_via_which("gcloud"), true) {
+            return Some(found);
+        }
+        default_gcloud_install_paths()
+            .into_iter()
+            .find(|p| p.is_file())
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(found) = select_gcloud_candidate_for_os(&find_gcloud_via_which("gcloud"), false) {
+            return Some(found);
+        }
+        default_gcloud_install_paths()
+            .into_iter()
+            .find(|p| p.is_file())
+    }
+}
+
+async fn terminate_process_tree(pid: Option<u32>) {
+    #[cfg(windows)]
+    {
+        if let Some(pid) = pid {
+            let mut cmd = tokio::process::Command::new("taskkill");
+            cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            let _ = cmd.status().await;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+    }
+}
+
+async fn drain_pipe_with_timeout(task: tokio::task::JoinHandle<Vec<u8>>) -> Vec<u8> {
+    let abort_handle = task.abort_handle();
+    match tokio::time::timeout(StdDuration::from_secs(2), task).await {
+        Ok(Ok(bytes)) => bytes,
+        _ => {
+            abort_handle.abort();
+            Vec::new()
+        }
+    }
+}
+
+pub async fn run_gcloud_adc_login() -> Result<AdcStatus, AppError> {
+    let _guard = gcloud_login_lock().try_lock().map_err(|_| {
+        AppError::Auth(
+            "A gcloud ADC login is already in progress. Complete sign-in in your browser first."
+                .to_string(),
+        )
+    })?;
+
+    let gcloud_path = resolve_gcloud_executable().ok_or_else(|| {
+        AppError::Auth(
+            "Google Cloud CLI (`gcloud`) was not found on PATH or in standard install locations. Install Google Cloud CLI and restart BetterQuery, or run `gcloud auth application-default login` in a terminal."
+                .to_string(),
+        )
+    })?;
+
+    let mut cmd = tokio::process::Command::new(&gcloud_path);
+    cmd.args(["auth", "application-default", "login", "--quiet"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd.spawn().map_err(|e| {
+        AppError::Auth(format!(
+            "Failed to start `{}`: {e}",
+            gcloud_path.display()
+        ))
+    })?;
+
+    let pid = child.id();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    let wait_result =
+        tokio::time::timeout(StdDuration::from_secs(GCLOUD_LOGIN_TIMEOUT_SECS), child.wait())
+            .await;
+
+    let status = match wait_result {
+        Err(_) => {
+            terminate_process_tree(pid).await;
+            let _ = child.kill().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(AppError::Auth(
+                "Timed out waiting for `gcloud auth application-default login` to complete in your browser."
+                    .to_string(),
+            ));
+        }
+        Ok(Err(e)) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(AppError::Auth(format!(
+                "Failed waiting for gcloud process: {e}"
+            )));
+        }
+        Ok(Ok(status)) => status,
+    };
+
+    if status.success() {
+        stdout_task.abort();
+        stderr_task.abort();
+        return Ok(detect_adc_status());
+    }
+
+    let (stdout_bytes, stderr_bytes) = tokio::join!(
+        drain_pipe_with_timeout(stdout_task),
+        drain_pipe_with_timeout(stderr_task)
+    );
+    let stdout_str = String::from_utf8_lossy(&stdout_bytes);
+    let stderr_str = String::from_utf8_lossy(&stderr_bytes);
+
+    Err(AppError::Auth(summarize_gcloud_error(
+        &stdout_str,
+        &stderr_str,
+        status.code(),
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,5 +587,77 @@ mod tests {
             }
             _ => panic!("expected service_account"),
         }
+    }
+
+    #[test]
+    fn selects_windows_cmd_over_posix_gcloud_script() {
+        let candidates = vec![
+            PathBuf::from(r"C:\Users\dev\google-cloud-sdk\bin\gcloud"),
+            PathBuf::from(r"C:\Users\dev\google-cloud-sdk\bin\gcloud.cmd"),
+        ];
+        assert_eq!(
+            select_gcloud_candidate_for_os(&candidates, true),
+            Some(PathBuf::from(r"C:\Users\dev\google-cloud-sdk\bin\gcloud.cmd"))
+        );
+    }
+
+    #[test]
+    fn skips_ps1_and_extensionless_on_windows() {
+        let candidates = vec![
+            PathBuf::from(r"C:\Users\dev\google-cloud-sdk\bin\gcloud"),
+            PathBuf::from(r"C:\Users\dev\google-cloud-sdk\bin\gcloud.ps1"),
+        ];
+        assert_eq!(select_gcloud_candidate_for_os(&candidates, true), None);
+
+        let with_bat = vec![
+            PathBuf::from(r"C:\Users\dev\google-cloud-sdk\bin\gcloud.ps1"),
+            PathBuf::from(r"C:\Users\dev\google-cloud-sdk\bin\gcloud.BAT"),
+        ];
+        assert_eq!(
+            select_gcloud_candidate_for_os(&with_bat, true),
+            Some(PathBuf::from(r"C:\Users\dev\google-cloud-sdk\bin\gcloud.BAT"))
+        );
+    }
+
+    #[test]
+    fn selects_first_candidate_on_unix() {
+        let candidates = vec![
+            PathBuf::from(""),
+            PathBuf::from("/usr/local/bin/gcloud"),
+            PathBuf::from("/opt/homebrew/bin/gcloud"),
+        ];
+        assert_eq!(
+            select_gcloud_candidate_for_os(&candidates, false),
+            Some(PathBuf::from("/usr/local/bin/gcloud"))
+        );
+    }
+
+    #[test]
+    fn summarizes_gcloud_error_from_stderr_and_stdout() {
+        let msg = summarize_gcloud_error(
+            "Opening browser...",
+            "Some warning\nERROR: (gcloud.auth.application-default.login) Access denied\n",
+            Some(1),
+        );
+        assert_eq!(
+            msg,
+            "gcloud auth application-default login failed (exit code 1): ERROR: (gcloud.auth.application-default.login) Access denied"
+        );
+
+        let stdout_fallback = summarize_gcloud_error(
+            "line 1\nline 2\nline 3\nline 4\nline 5",
+            "   \n",
+            None,
+        );
+        assert_eq!(
+            stdout_fallback,
+            "gcloud auth application-default login failed: line 2 | line 3 | line 4 | line 5"
+        );
+
+        let empty = summarize_gcloud_error("", "", Some(2));
+        assert_eq!(
+            empty,
+            "gcloud auth application-default login failed (exit code 2) without error output."
+        );
     }
 }

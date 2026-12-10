@@ -5,6 +5,7 @@ import {
   Database,
   Keyboard,
   KeyRound,
+  Loader2,
   Monitor,
   Moon,
   PanelLeft,
@@ -12,9 +13,11 @@ import {
   Settings,
   Sparkles,
   Sun,
+  Terminal,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { summarizeCopilotQuota } from "../lib/copilot-quota";
+import { normalizeIpcError } from "../lib/tauri-api";
 import { useAuthStore } from "../store/useAuthStore";
 import { useCopilotStore } from "../store/useCopilotStore";
 import { useExplorerStore } from "../store/useExplorerStore";
@@ -37,7 +40,8 @@ export function HeaderBar({
   onOpenSettings,
   onOpenShortcuts,
 }: HeaderBarProps) {
-  const { profile, profiles, adcStatus, switchProfile } = useAuthStore();
+  const { profile, profiles, adcStatus, gcloudLoggingIn, switchProfile, gcloudAdcLogin } =
+    useAuthStore();
   const { settings, cycleTheme } = useSettingsStore();
   const { setQuickSearchOpen } = useExplorerStore();
   const { showToast } = useToastStore();
@@ -88,9 +92,11 @@ export function HeaderBar({
   const billingProject = profile?.billingProjectId?.trim();
   const authLabel =
     profile?.authType === "adc"
-      ? adcStatus?.found
-        ? "ADC Ready"
-        : "ADC Missing"
+      ? gcloudLoggingIn
+        ? "gcloud login..."
+        : adcStatus?.found
+          ? "ADC Ready"
+          : "ADC Missing"
       : profile?.authType === "service_account"
         ? profile.serviceAccountPath
           ? "Service Account"
@@ -126,6 +132,27 @@ export function HeaderBar({
           ? "System"
           : "Dark";
 
+  const handleRunGcloudAdcLogin = () => {
+    setProfileMenuOpen(false);
+    showToast(
+      "Opening browser for gcloud auth application-default login...",
+      "info",
+      4000
+    );
+    void gcloudAdcLogin()
+      .then((status) => {
+        if (status.found) {
+          showToast("Google ADC credentials updated.", "success");
+        } else {
+          showToast(status.message, "info", 4500);
+        }
+      })
+      .catch((err) => {
+        const normalized = normalizeIpcError(err);
+        showToast(normalized.message, "error", 6000);
+      });
+  };
+
   return (
     <header className="flex h-11 shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-950 px-3">
       <div className="flex items-center gap-2.5">
@@ -157,13 +184,15 @@ export function HeaderBar({
           <button
             type="button"
             onClick={onOpenConnection}
-            className={`flex items-center gap-2 border border-zinc-800 bg-zinc-900/70 px-2.5 py-1 text-xs text-zinc-200 transition hover:border-zinc-700 hover:bg-zinc-900 ${
-              profiles.length > 1 ? "rounded-l-md border-r-0" : "rounded-md"
-            }`}
+            className="flex items-center gap-2 rounded-l-md border border-r-0 border-zinc-800 bg-zinc-900/70 px-2.5 py-1 text-xs text-zinc-200 transition hover:border-zinc-700 hover:bg-zinc-900"
           >
             <span
               className={`h-2 w-2 rounded-full ${
-                authHealthy ? "bg-emerald-400" : "bg-amber-400"
+                profile?.authType === "adc" && gcloudLoggingIn
+                  ? "animate-pulse bg-sky-400"
+                  : authHealthy
+                    ? "bg-emerald-400"
+                    : "bg-amber-400"
               }`}
             />
             <KeyRound className="h-3.5 w-3.5 text-zinc-400" />
@@ -180,73 +209,101 @@ export function HeaderBar({
             <span className="max-w-44 truncate text-zinc-400">{authLabel}</span>
           </button>
 
-          {profiles.length > 1 && (
-            <button
-              type="button"
-              onClick={() => setProfileMenuOpen((v) => !v)}
-              title="Quick switch connection profile"
-              aria-label="Switch connection profile"
-              className="flex h-[26px] items-center rounded-r-md border border-zinc-800 bg-zinc-900/70 px-1.5 text-zinc-400 transition hover:border-zinc-700 hover:bg-zinc-900 hover:text-zinc-100"
-            >
-              <ChevronDown className="h-3.5 w-3.5" />
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => setProfileMenuOpen((v) => !v)}
+            title="Connection menu"
+            aria-label="Open connection menu"
+            className="flex h-[26px] items-center rounded-r-md border border-zinc-800 bg-zinc-900/70 px-1.5 text-zinc-400 transition hover:border-zinc-700 hover:bg-zinc-900 hover:text-zinc-100"
+          >
+            <ChevronDown className="h-3.5 w-3.5" />
+          </button>
 
-          {profileMenuOpen && profiles.length > 1 && (
-            <div className="absolute top-full left-0 z-40 mt-1.5 w-64 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950 py-1 shadow-xl">
-              <div className="px-2.5 py-1 text-[10px] font-semibold tracking-wider text-zinc-500 uppercase">
-                Connection Profiles
+          {profileMenuOpen && (
+            <div className="absolute top-full left-0 z-40 mt-1.5 w-72 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950 py-1 shadow-xl">
+              {profiles.length > 1 && (
+                <>
+                  <div className="px-2.5 py-1 text-[10px] font-semibold tracking-wider text-zinc-500 uppercase">
+                    Connection Profiles
+                  </div>
+                  <div className="max-h-60 overflow-y-auto">
+                    {profiles.map((p) => {
+                      const isCurrent = p.id === profile?.id;
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => {
+                            setProfileMenuOpen(false);
+                            if (isCurrent) return;
+                            void switchProfile(p.id)
+                              .then((switched) => {
+                                if (activeTabId) {
+                                  setTabLocation(
+                                    activeTabId,
+                                    switched.defaultLocation || "US"
+                                  );
+                                }
+                                showToast(
+                                  `Switched profile to "${switched.name}"`,
+                                  "success"
+                                );
+                              })
+                              .catch((err) => {
+                                showToast(
+                                  err instanceof Error ? err.message : String(err),
+                                  "error"
+                                );
+                              });
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs transition ${
+                            isCurrent
+                              ? "bg-sky-500/10 text-sky-200"
+                              : "text-zinc-300 hover:bg-zinc-900"
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate font-medium">{p.name}</div>
+                            <div className="truncate font-mono-code text-[10px] text-zinc-500">
+                              {p.billingProjectId.trim() || "No billing project"} ·{" "}
+                              {p.defaultLocation}
+                            </div>
+                          </div>
+                          {isCurrent && (
+                            <Check className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+
+              <div className={profiles.length > 1 ? "mt-1 border-t border-zinc-800 pt-1" : ""}>
+                <button
+                  type="button"
+                  onClick={handleRunGcloudAdcLogin}
+                  disabled={gcloudLoggingIn}
+                  className="flex w-full items-start gap-2 px-2.5 py-1.5 text-left text-xs text-zinc-200 transition hover:bg-zinc-900 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {gcloudLoggingIn ? (
+                    <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
+                  ) : (
+                    <Terminal className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-400" />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="font-medium">
+                      {gcloudLoggingIn
+                        ? "Waiting for browser login..."
+                        : "Run gcloud ADC Login"}
+                    </div>
+                    <div className="truncate font-mono-code text-[10px] text-zinc-500">
+                      gcloud auth application-default login
+                    </div>
+                  </div>
+                </button>
               </div>
-              <div className="max-h-60 overflow-y-auto">
-                {profiles.map((p) => {
-                  const isCurrent = p.id === profile?.id;
-                  return (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() => {
-                        setProfileMenuOpen(false);
-                        if (isCurrent) return;
-                        void switchProfile(p.id)
-                          .then((switched) => {
-                            if (activeTabId) {
-                              setTabLocation(
-                                activeTabId,
-                                switched.defaultLocation || "US"
-                              );
-                            }
-                            showToast(
-                              `Switched profile to "${switched.name}"`,
-                              "success"
-                            );
-                          })
-                          .catch((err) => {
-                            showToast(
-                              err instanceof Error ? err.message : String(err),
-                              "error"
-                            );
-                          });
-                      }}
-                      className={`flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs transition ${
-                        isCurrent
-                          ? "bg-sky-500/10 text-sky-200"
-                          : "text-zinc-300 hover:bg-zinc-900"
-                      }`}
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate font-medium">{p.name}</div>
-                        <div className="truncate font-mono-code text-[10px] text-zinc-500">
-                          {p.billingProjectId.trim() || "No billing project"} ·{" "}
-                          {p.defaultLocation}
-                        </div>
-                      </div>
-                      {isCurrent && (
-                        <Check className="h-3.5 w-3.5 shrink-0 text-sky-400" />
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
+
               <div className="mt-1 border-t border-zinc-800 pt-1">
                 <button
                   type="button"
@@ -256,7 +313,9 @@ export function HeaderBar({
                   }}
                   className="w-full px-2.5 py-1.5 text-left text-xs text-sky-400 hover:bg-zinc-900"
                 >
-                  Manage Profiles...
+                  {profiles.length > 1
+                    ? "Manage Profiles..."
+                    : "Connection Settings..."}
                 </button>
               </div>
             </div>

@@ -5,17 +5,21 @@ import {
   FileKey,
   FolderOpen,
   FolderPlus,
+  Loader2,
   LogIn,
   LogOut,
   Plus,
   RefreshCw,
   ShieldAlert,
+  Terminal,
   Trash2,
   X,
 } from "lucide-react";
 import { useEffect, useState } from "react";
+import { normalizeIpcError } from "../lib/tauri-api";
 import { useAuthStore } from "../store/useAuthStore";
 import { useExplorerStore } from "../store/useExplorerStore";
+import { useToastStore } from "../store/useToastStore";
 import { useWorkspaceStore } from "../store/useWorkspaceStore";
 import type { AuthType, ConnectionProfile } from "../types/ipc";
 
@@ -43,9 +47,11 @@ export function ConnectionModal({ openModal, onClose }: ConnectionModalProps) {
     oauthDefaults,
     testing,
     oauthSigningIn,
+    gcloudLoggingIn,
     testResult,
     testError,
     refreshAdcStatus,
+    gcloudAdcLogin,
     saveProfile,
     switchProfile,
     createProfile,
@@ -54,6 +60,7 @@ export function ConnectionModal({ openModal, onClose }: ConnectionModalProps) {
     oauthSignIn,
     oauthSignOut,
   } = useAuthStore();
+  const { showToast } = useToastStore();
   const { activeTabId, setTabLocation } = useWorkspaceStore();
 
   const [profileName, setProfileName] = useState("Default");
@@ -174,6 +181,20 @@ export function ConnectionModal({ openModal, onClose }: ConnectionModalProps) {
       await oauthSignOut();
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleGcloudAdcLogin = async () => {
+    setSaveError(null);
+    try {
+      const status = await gcloudAdcLogin();
+      if (status.found) {
+        showToast("Google ADC credentials updated.", "success");
+      } else {
+        showToast(status.message, "info", 4500);
+      }
+    } catch (err) {
+      setSaveError(normalizeIpcError(err).message);
     }
   };
 
@@ -324,28 +345,49 @@ export function ConnectionModal({ openModal, onClose }: ConnectionModalProps) {
           </div>
 
           {authType === "adc" && (
-            <div className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-3">
-              <div className="flex items-center justify-between">
+            <div className="space-y-2.5 rounded-lg border border-zinc-800 bg-zinc-900/50 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-medium text-zinc-200">
                   Application Default Credentials
                 </span>
-                <button
-                  type="button"
-                  onClick={() => void refreshAdcStatus()}
-                  className="flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-sky-400 hover:bg-zinc-800"
-                >
-                  <RefreshCw className="h-3 w-3" />
-                  Re-check
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void refreshAdcStatus()}
+                    disabled={gcloudLoggingIn}
+                    className="flex items-center gap-1 rounded px-2 py-1 text-[11px] text-sky-400 hover:bg-zinc-800 disabled:opacity-50"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    Re-check
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleGcloudAdcLogin()}
+                    disabled={gcloudLoggingIn}
+                    title="Run gcloud auth application-default login"
+                    className="flex items-center gap-1.5 rounded-md bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+                  >
+                    {gcloudLoggingIn ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Terminal className="h-3.5 w-3.5" />
+                    )}
+                    {gcloudLoggingIn
+                      ? "Waiting for browser..."
+                      : adcStatus?.found
+                        ? "Re-authenticate with gcloud"
+                        : "Run gcloud ADC Login"}
+                  </button>
+                </div>
               </div>
-              <p className="mt-1 text-zinc-400">{adcStatus?.message}</p>
+              <p className="text-zinc-400">{adcStatus?.message}</p>
               {adcStatus?.sourcePath && (
-                <p className="mt-1 font-mono-code text-[11px] text-zinc-500">
+                <p className="font-mono-code text-[11px] text-zinc-500">
                   {adcStatus.sourcePath}
                 </p>
               )}
               {!adcStatus?.found && (
-                <p className="mt-2 rounded bg-zinc-950 p-2 font-mono-code text-[11px] text-amber-300">
+                <p className="rounded bg-zinc-950 p-2 font-mono-code text-[11px] text-amber-300">
                   gcloud auth application-default login
                 </p>
               )}

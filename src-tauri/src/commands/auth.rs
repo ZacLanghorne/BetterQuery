@@ -1,4 +1,4 @@
-use crate::auth::adc::{detect_adc_status, AdcStatus};
+use crate::auth::adc::{detect_adc_status, run_gcloud_adc_login, AdcStatus};
 use crate::auth::{
     keyring_store, oauth_pkce, resolve_oauth_client_config_with_keyring, OAuthClientConfig,
 };
@@ -101,6 +101,13 @@ pub async fn profile_save(
 #[tauri::command]
 pub async fn auth_detect_adc() -> Result<AdcStatus, AppError> {
     Ok(detect_adc_status())
+}
+
+#[tauri::command]
+pub async fn auth_gcloud_adc_login(state: State<'_, AppState>) -> Result<AdcStatus, AppError> {
+    let status = run_gcloud_adc_login().await?;
+    state.auth.invalidate_token().await;
+    Ok(status)
 }
 
 #[tauri::command]

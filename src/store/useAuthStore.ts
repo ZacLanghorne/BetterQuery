@@ -15,10 +15,12 @@ interface AuthState {
   loading: boolean;
   testing: boolean;
   oauthSigningIn: boolean;
+  gcloudLoggingIn: boolean;
   testResult: ConnectionTestResult | null;
   testError: string | null;
   init: () => Promise<void>;
   refreshAdcStatus: () => Promise<void>;
+  gcloudAdcLogin: () => Promise<AdcStatus>;
   saveProfile: (profile: ConnectionProfile) => Promise<ConnectionProfile>;
   switchProfile: (profileId: string) => Promise<ConnectionProfile>;
   createProfile: (base?: Partial<ConnectionProfile>) => Promise<ConnectionProfile>;
@@ -45,6 +47,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   loading: true,
   testing: false,
   oauthSigningIn: false,
+  gcloudLoggingIn: false,
   testResult: null,
   testError: null,
 
@@ -66,6 +69,22 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   refreshAdcStatus: async () => {
     const adcStatus = await tauriApi.detectAdc();
     set({ adcStatus });
+  },
+
+  gcloudAdcLogin: async () => {
+    if (get().gcloudLoggingIn) {
+      throw new Error("gcloud ADC login is already in progress.");
+    }
+    set({ gcloudLoggingIn: true, testResult: null, testError: null });
+    try {
+      const adcStatus = await tauriApi.gcloudAdcLogin();
+      set({ adcStatus, gcloudLoggingIn: false, testError: null });
+      return adcStatus;
+    } catch (err) {
+      const normalized = normalizeIpcError(err);
+      set({ gcloudLoggingIn: false, testError: normalized.message });
+      throw err;
+    }
   },
 
   saveProfile: async (profile) => {

@@ -64,6 +64,7 @@ pub fn run() {
             commands::auth::profile_delete,
             commands::auth::profile_save,
             commands::auth::auth_detect_adc,
+            commands::auth::auth_gcloud_adc_login,
             commands::auth::auth_get_oauth_defaults,
             commands::auth::auth_test_connection,
             commands::auth::auth_oauth_sign_in,

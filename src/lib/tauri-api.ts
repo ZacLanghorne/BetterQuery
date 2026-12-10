@@ -75,6 +75,7 @@ export const tauriApi = {
   saveProfile: (profile: ConnectionProfile) =>
     invoke<ConnectionProfile>("profile_save", { profile }),
   detectAdc: () => invoke<AdcStatus>("auth_detect_adc"),
+  gcloudAdcLogin: () => invoke<AdcStatus>("auth_gcloud_adc_login"),
   getOAuthDefaults: () => invoke<OAuthClientConfig>("auth_get_oauth_defaults"),
   testConnection: (profileOverride?: ConnectionProfile) =>
     invoke<ConnectionTestResult>("auth_test_connection", {
