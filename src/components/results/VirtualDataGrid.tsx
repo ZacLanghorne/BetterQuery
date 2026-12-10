@@ -14,6 +14,7 @@ import {
   ChevronRight,
   Columns3,
   Copy,
+  CopyPlus,
   Download,
   Eye,
   FileJson,
@@ -130,6 +131,7 @@ export function VirtualDataGrid({
   const [focusCell, setFocusCell] = useState<CellCoord | null>(null);
   const [inspectedCell, setInspectedCell] = useState<InspectedCell | null>(null);
   const [copiedMode, setCopiedMode] = useState<string | null>(null);
+  const [isFetchingWindow, setIsFetchingWindow] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
   // Local column filtering (keyed by ProjectedLeafColumn.key)
@@ -264,6 +266,7 @@ export function VirtualDataGrid({
       sortDir === null &&
       appliedFilters.length === 0
     ) {
+      setIsFetchingWindow(false);
       if (result.rows.length > 0) {
         const initialRows: IndexedRow[] = result.rows.map((values, idx) => ({
           rowIndex: idx,
@@ -276,6 +279,7 @@ export function VirtualDataGrid({
       return;
     }
 
+    setIsFetchingWindow(true);
     void tauriApi
       .resultsFetchWindow({
         resultId: result.resultId,
@@ -292,7 +296,12 @@ export function VirtualDataGrid({
         setVisibleRowCount(resp.filteredRows);
         setCacheVersion((v) => v + 1);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (fetchGenRef.current === gen) {
+          setIsFetchingWindow(false);
+        }
+      });
   }, [
     appliedFilters,
     result.loadedRows,
@@ -789,7 +798,8 @@ export function VirtualDataGrid({
         maxCol: number;
       },
       format: "tsv" | "json",
-      toastLabel?: string
+      toastLabel?: string,
+      includeHeaders = false
     ) => {
       const { minRow, maxRow, minCol, maxCol } = bounds;
       const requestedRows = maxRow - minRow + 1;
@@ -823,7 +833,9 @@ export function VirtualDataGrid({
             extractCellValue(r.values, leaf.rootColIdx, leaf.fieldPath)
           )
         );
-        await navigator.clipboard.writeText(formatSelectionAsTsv(headers, rows));
+        await navigator.clipboard.writeText(
+          formatSelectionAsTsv(headers, rows, includeHeaders)
+        );
       } else {
         const objs = collectedRows.map((r) => {
           const out: Record<string, unknown> = {};
@@ -836,7 +848,7 @@ export function VirtualDataGrid({
         await navigator.clipboard.writeText(JSON.stringify(objs, null, 2));
       }
 
-      setCopiedMode(format);
+      setCopiedMode(format === "tsv" && includeHeaders ? "tsv-headers" : format);
       if (requestedRows > MAX_CLIPBOARD_COPY_ROWS) {
         showToast(
           `Copied first ${MAX_CLIPBOARD_COPY_ROWS.toLocaleString()} rows to clipboard (use Export for all rows)`,
@@ -860,15 +872,19 @@ export function VirtualDataGrid({
   );
 
   const copySelection = useCallback(
-    async (format: "tsv" | "json") => {
+    async (format: "tsv" | "json", includeHeaders = false) => {
       if (!selectionBounds) return;
       const rows = selectionBounds.maxRow - selectionBounds.minRow + 1;
       const cols = selectionBounds.maxCol - selectionBounds.minCol + 1;
-      const label =
+      const baseLabel =
         rows === 1 && cols === 1
           ? "Copied cell"
           : `Copied ${rows.toLocaleString()} × ${cols} cells`;
-      await copyBounds(selectionBounds, format, label);
+      const label =
+        format === "tsv" && includeHeaders
+          ? `${baseLabel} with headers`
+          : baseLabel;
+      await copyBounds(selectionBounds, format, label, includeHeaders);
     },
     [copyBounds, selectionBounds]
   );
@@ -1148,11 +1164,25 @@ export function VirtualDataGrid({
         {
           kind: "action",
           id: "cell-copy-tsv",
-          label: "Copy Selection as TSV",
+          label: "Copy Selection (Values)",
           icon: <Copy className="h-3.5 w-3.5 text-zinc-400" />,
           shortcut: "Ctrl+C",
           onSelect: () =>
-            copyBounds(effectiveBounds, "tsv", "Copied selection as TSV"),
+            copyBounds(effectiveBounds, "tsv", "Copied selection", false),
+        },
+        {
+          kind: "action",
+          id: "cell-copy-tsv-headers",
+          label: "Copy Selection with Headers",
+          icon: <CopyPlus className="h-3.5 w-3.5 text-sky-400" />,
+          shortcut: "Ctrl+Shift+C",
+          onSelect: () =>
+            copyBounds(
+              effectiveBounds,
+              "tsv",
+              "Copied selection with headers",
+              true
+            ),
         },
         {
           kind: "action",
@@ -1323,8 +1353,8 @@ export function VirtualDataGrid({
       const viewLeft = scroller.scrollLeft;
       const viewRight = viewLeft + scroller.clientWidth;
 
-      if (colLeft < viewLeft) {
-        scroller.scrollLeft = colLeft;
+      if (colLeft < viewLeft + ROW_GUTTER_WIDTH) {
+        scroller.scrollLeft = Math.max(0, colLeft - ROW_GUTTER_WIDTH);
       } else if (colRight > viewRight) {
         scroller.scrollLeft = colRight - scroller.clientWidth;
       }
@@ -1366,9 +1396,9 @@ export function VirtualDataGrid({
     }
 
     const ctrlOrMeta = e.ctrlKey || e.metaKey;
-    if (ctrlOrMeta && e.key.toLowerCase() === "c" && selectionBounds) {
+    if (ctrlOrMeta && !e.altKey && e.key.toLowerCase() === "c" && selectionBounds) {
       e.preventDefault();
-      void copySelection("tsv");
+      void copySelection("tsv", e.shiftKey);
       return;
     }
 
@@ -1451,32 +1481,39 @@ export function VirtualDataGrid({
             onClose={toggleRecordView}
           />
         ) : (
-          <div
-            ref={scrollRef}
-            tabIndex={0}
-            onKeyDown={handleGridKeyDown}
-            className="min-h-0 flex-1 overflow-auto outline-none"
-          >
-            <div style={{ width: totalTableWidth, minWidth: "100%" }}>
-              {/* Sticky Header (+ grouped parent RECORD rows + optional inline column filters) */}
-              <div className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-900 text-xs shadow-xs">
-                <div className="flex items-stretch">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const next = selectAllCells(
-                        visibleRowCount,
-                        leafColumns.length
-                      );
-                      setAnchorCell(next.anchor);
-                      setFocusCell(next.focus);
-                      scrollRef.current?.focus({ preventScroll: true });
-                    }}
-                    title="Select entire result set (Ctrl+A)"
-                    className="flex w-14 shrink-0 items-center justify-end border-r border-zinc-800 px-2 py-2 font-mono-code text-[11px] font-medium text-zinc-500 transition hover:bg-zinc-800 hover:text-zinc-200"
-                  >
-                    #
-                  </button>
+          <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+            {isFetchingWindow && (
+              <div
+                aria-label="Updating result view"
+                className="pointer-events-none absolute top-0 right-0 left-0 z-40 h-0.5 animate-pulse bg-sky-500/80"
+              />
+            )}
+            <div
+              ref={scrollRef}
+              tabIndex={0}
+              onKeyDown={handleGridKeyDown}
+              className="min-h-0 flex-1 overflow-auto outline-none"
+            >
+              <div style={{ width: totalTableWidth, minWidth: "100%" }}>
+                {/* Sticky Header (+ grouped parent RECORD rows + optional inline column filters) */}
+                <div className="sticky top-0 z-20 border-b border-zinc-800 bg-zinc-900 text-xs shadow-xs">
+                  <div className="flex items-stretch">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = selectAllCells(
+                          visibleRowCount,
+                          leafColumns.length
+                        );
+                        setAnchorCell(next.anchor);
+                        setFocusCell(next.focus);
+                        scrollRef.current?.focus({ preventScroll: true });
+                      }}
+                      title="Select entire result set (Ctrl+A)"
+                      className="sticky left-0 z-30 flex w-14 shrink-0 items-center justify-end border-r border-zinc-800 bg-zinc-900 px-2 py-2 font-mono-code text-[11px] font-medium text-zinc-500 shadow-[2px_0_4px_-2px_rgba(0,0,0,0.4)] transition hover:bg-zinc-800 hover:text-zinc-200"
+                    >
+                      #
+                    </button>
                   <div className="flex flex-col">
                     {headerGroups.map((hg) => (
                       <div key={hg.id} className="flex">
@@ -1543,7 +1580,7 @@ export function VirtualDataGrid({
 
                 {showFilters && (
                   <div className="flex border-t border-zinc-800/80 bg-zinc-950/90">
-                    <div className="flex w-14 shrink-0 items-center justify-end border-r border-zinc-800 px-2">
+                    <div className="sticky left-0 z-30 flex w-14 shrink-0 items-center justify-end border-r border-zinc-800 bg-zinc-950 px-2 shadow-[2px_0_4px_-2px_rgba(0,0,0,0.4)]">
                       {Object.values(filterDrafts).some((v) => v.trim()) ? (
                         <button
                           type="button"
@@ -1680,15 +1717,19 @@ export function VirtualDataGrid({
                             scrollRef.current?.focus({ preventScroll: true });
                           }}
                           title="Click to select row (Shift+Click to extend)"
-                          className={`flex w-14 shrink-0 cursor-pointer items-center justify-end border-r border-zinc-900 px-2 text-[11px] select-none transition ${
-                            selectionBounds &&
-                            vItem.index >= selectionBounds.minRow &&
-                            vItem.index <= selectionBounds.maxRow
-                              ? "bg-sky-500/15 font-medium text-sky-300"
-                              : "text-zinc-600 hover:bg-zinc-800/70 hover:text-zinc-300"
-                          }`}
+                          className="sticky left-0 z-10 flex w-14 shrink-0 cursor-pointer items-stretch border-r border-zinc-900 bg-zinc-950 shadow-[2px_0_4px_-2px_rgba(0,0,0,0.35)] select-none"
                         >
-                          {displayIndex}
+                          <div
+                            className={`flex h-full w-full items-center justify-end px-2 text-[11px] transition ${
+                              selectionBounds &&
+                              vItem.index >= selectionBounds.minRow &&
+                              vItem.index <= selectionBounds.maxRow
+                                ? "bg-sky-500/15 font-medium text-sky-300"
+                                : "text-zinc-600 hover:bg-zinc-800/70 hover:text-zinc-300"
+                            }`}
+                          >
+                            {displayIndex}
+                          </div>
                         </div>
 
                         {visibleLeafColumns.map((tableCol, colIdx) => {
@@ -1794,6 +1835,7 @@ export function VirtualDataGrid({
               )}
             </div>
           </div>
+        </div>
         )}
 
         <NestedValueDrawer
@@ -1921,14 +1963,26 @@ export function VirtualDataGrid({
               <div className="my-0.5 h-px w-5 bg-zinc-800" />
               <button
                 type="button"
-                onClick={() => void copySelection("tsv")}
-                title="Copy selected cells as TSV (Ctrl+C)"
+                onClick={() => void copySelection("tsv", false)}
+                title="Copy selected cells — values only (Ctrl+C)"
                 className="flex h-7 w-7 items-center justify-center rounded border border-transparent text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
               >
                 {copiedMode === "tsv" ? (
                   <Check className="h-3.5 w-3.5 text-emerald-400" />
                 ) : (
                   <Copy className="h-3.5 w-3.5" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => void copySelection("tsv", true)}
+                title="Copy selected cells with headers (Ctrl+Shift+C)"
+                className="flex h-7 w-7 items-center justify-center rounded border border-transparent text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
+              >
+                {copiedMode === "tsv-headers" ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-400" />
+                ) : (
+                  <CopyPlus className="h-3.5 w-3.5" />
                 )}
               </button>
               <button

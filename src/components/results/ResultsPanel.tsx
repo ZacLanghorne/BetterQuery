@@ -11,16 +11,19 @@ import {
   FilePlus2,
   FileSpreadsheet,
   History,
+  Loader2,
   Lock,
+  Pencil,
   RotateCcw,
   Sparkles,
+  Square,
   Star,
   Table2,
   X,
   XCircle,
   Zap,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { parseRestrictedColumnErrors } from "../../lib/bq-error-utils";
 import { formatBytes, formatCostUsd, formatDurationMs } from "../../lib/format";
 import { exportLoadedResult, type ExportFormat } from "../../lib/result-export";
@@ -47,6 +50,7 @@ export function ResultsPanel() {
     activeResultTabId,
     resultsPanelView,
     selectResultTab,
+    renameResultTab,
     closeResultTab,
     closeOtherResultTabs,
     closeAllResultTabs,
@@ -55,6 +59,7 @@ export function ResultsPanel() {
     resetExpiredSession,
     setTabRunError,
     executeQuery,
+    cancelQuery,
   } = useWorkspaceStore();
   const { showToast } = useToastStore();
   const { settings } = useSettingsStore();
@@ -67,6 +72,13 @@ export function ResultsPanel() {
   const [showRawRunError, setShowRawRunError] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [gridStatus, setGridStatus] = useState<GridStatusInfo | null>(null);
+  const [editingResultTabId, setEditingResultTabId] = useState<string | null>(
+    null
+  );
+  const [draftResultTabLabel, setDraftResultTabLabel] = useState("");
+  const committingRenameRef = useRef(false);
+  const cancelledRenameRef = useRef(false);
+  const [runElapsedMs, setRunElapsedMs] = useState(0);
 
   const editorTab = tabs.find((t) => t.id === activeTabId);
   const activeResultTab =
@@ -74,6 +86,7 @@ export function ResultsPanel() {
   const result = activeResultTab?.result ?? null;
   const runError = editorTab?.runError ?? null;
   const running = editorTab?.running ?? false;
+  const cancelling = editorTab?.cancelling ?? false;
 
   const runRestrictedIssues = useMemo(
     () => parseRestrictedColumnErrors(runError),
@@ -94,6 +107,54 @@ export function ResultsPanel() {
     const timer = window.setTimeout(() => setCopiedRunError(false), 1800);
     return () => window.clearTimeout(timer);
   }, [copiedRunError]);
+
+  useEffect(() => {
+    if (
+      editingResultTabId &&
+      !resultTabs.some((r) => r.id === editingResultTabId)
+    ) {
+      setEditingResultTabId(null);
+    }
+  }, [editingResultTabId, resultTabs]);
+
+  useEffect(() => {
+    if (!running) {
+      setRunElapsedMs(0);
+      return;
+    }
+    const startedAt = Date.now();
+    setRunElapsedMs(0);
+    const interval = window.setInterval(() => {
+      setRunElapsedMs(Date.now() - startedAt);
+    }, 100);
+    return () => window.clearInterval(interval);
+  }, [running, editorTab?.id]);
+
+  const startRenameResultTab = (entry: ResultTabEntry) => {
+    committingRenameRef.current = false;
+    cancelledRenameRef.current = false;
+    setEditingResultTabId(entry.id);
+    setDraftResultTabLabel(entry.label);
+  };
+
+  const cancelRenameResultTab = () => {
+    cancelledRenameRef.current = true;
+    setEditingResultTabId(null);
+    setDraftResultTabLabel("");
+  };
+
+  const commitRenameResultTab = () => {
+    if (committingRenameRef.current || cancelledRenameRef.current) return;
+    if (!editingResultTabId) return;
+    committingRenameRef.current = true;
+    try {
+      renameResultTab(editingResultTabId, draftResultTabLabel);
+    } finally {
+      setEditingResultTabId(null);
+      setDraftResultTabLabel("");
+      committingRenameRef.current = false;
+    }
+  };
 
   const handleCopyJobId = async (jobId: string) => {
     await navigator.clipboard.writeText(jobId);
@@ -138,6 +199,13 @@ export function ResultsPanel() {
       y: e.clientY,
       items: [
         { kind: "header", id: "hdr-res-tab", label: entry.label },
+        {
+          kind: "action",
+          id: "res-rename",
+          label: "Rename Result Tab",
+          icon: <Pencil className="h-3.5 w-3.5 text-zinc-400" />,
+          onSelect: () => startRenameResultTab(entry),
+        },
         ...(entry.sql.trim()
           ? [
               {
@@ -271,18 +339,30 @@ export function ResultsPanel() {
                 .filter(Boolean)
                 .join("\n");
 
+              const isEditing = editingResultTabId === entry.id;
               return (
                 <div
                   key={entry.id}
-                  onClick={() => selectResultTab(entry.id)}
+                  onClick={() => {
+                    if (!isEditing) selectResultTab(entry.id);
+                  }}
+                  onMouseDown={(e) => {
+                    if (e.button === 1) {
+                      e.preventDefault();
+                    }
+                  }}
                   onAuxClick={(e) => {
                     if (e.button === 1) {
                       e.preventDefault();
                       closeResultTab(entry.id);
                     }
                   }}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    startRenameResultTab(entry);
+                  }}
                   onContextMenu={(e) => openResultTabMenu(e, entry)}
-                  title={tabTooltip}
+                  title={isEditing ? undefined : tabTooltip}
                   className={`group flex h-6 shrink-0 cursor-pointer items-center gap-1.5 rounded border px-2 text-xs transition select-none ${
                     isActive
                       ? "border-zinc-700 bg-zinc-900 font-medium text-zinc-100"
@@ -294,7 +374,31 @@ export function ResultsPanel() {
                       isActive ? "text-sky-400" : "text-zinc-500"
                     }`}
                   />
-                  <span>{entry.label}</span>
+                  {isEditing ? (
+                    <input
+                      type="text"
+                      autoFocus
+                      value={draftResultTabLabel}
+                      onFocus={(e) => e.currentTarget.select()}
+                      onChange={(e) => setDraftResultTabLabel(e.target.value)}
+                      onClick={(e) => e.stopPropagation()}
+                      onDoubleClick={(e) => e.stopPropagation()}
+                      onBlur={commitRenameResultTab}
+                      onKeyDown={(e) => {
+                        e.stopPropagation();
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          commitRenameResultTab();
+                        } else if (e.key === "Escape") {
+                          e.preventDefault();
+                          cancelRenameResultTab();
+                        }
+                      }}
+                      className="w-28 rounded border border-sky-500 bg-zinc-950 px-1 py-0 text-xs text-zinc-100 outline-none"
+                    />
+                  ) : (
+                    <span>{entry.label}</span>
+                  )}
                   <button
                     type="button"
                     onClick={(e) => {
@@ -472,33 +576,58 @@ export function ResultsPanel() {
               </div>
             )}
 
-            <div className="min-h-0 flex-1 overflow-hidden">
+            <div className="relative min-h-0 flex-1 overflow-hidden">
               {result ? (
                 <VirtualDataGrid
                   result={result}
                   onStatusChange={setGridStatus}
                 />
-              ) : !runError ? (
+              ) : !runError && !running ? (
                 <div className="flex h-full flex-col items-center justify-center gap-1.5 text-xs text-zinc-500">
                   <p>
-                    {running ? (
-                      "Executing query on BigQuery..."
-                    ) : (
-                      <>
-                        Press{" "}
-                        <kbd className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[11px] text-zinc-300">
-                          Ctrl+Enter
-                        </kbd>{" "}
-                        to run your query, or{" "}
-                        <kbd className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[11px] text-zinc-300">
-                          Ctrl+T
-                        </kbd>{" "}
-                        to open a new tab.
-                      </>
-                    )}
+                    Press{" "}
+                    <kbd className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[11px] text-zinc-300">
+                      Ctrl+Enter
+                    </kbd>{" "}
+                    to run your query, or{" "}
+                    <kbd className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[11px] text-zinc-300">
+                      Ctrl+T
+                    </kbd>{" "}
+                    to open a new tab.
                   </p>
                 </div>
               ) : null}
+
+              {running && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="absolute inset-0 z-30 flex items-center justify-center bg-zinc-950/65 backdrop-blur-[1px]"
+                >
+                  <div className="flex flex-col items-center gap-2.5 rounded-lg border border-zinc-800 bg-zinc-900/95 px-5 py-4 shadow-xl">
+                    <Loader2 className="h-5 w-5 animate-spin text-sky-400" />
+                    <span className="text-xs font-medium text-zinc-200">
+                      {cancelling
+                        ? "Cancelling query..."
+                        : "Running query on BigQuery..."}
+                    </span>
+                    <span className="font-mono-code text-[11px] text-zinc-400">
+                      {(runElapsedMs / 1000).toFixed(1)}s
+                    </span>
+                    {editorTab && (
+                      <button
+                        type="button"
+                        disabled={cancelling}
+                        onClick={() => void cancelQuery(editorTab.id)}
+                        className="mt-0.5 flex items-center gap-1.5 rounded border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        <Square className="h-3 w-3 fill-current" />
+                        <span>{cancelling ? "Cancelling" : "Cancel"}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           </>
         )}

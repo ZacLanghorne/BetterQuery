@@ -46,15 +46,22 @@ describe("grid-tools", () => {
     expect(formatFilterLiteralForValue({ k: 1 })).toBe('{"k":1}');
   });
 
-  it("formats TSV selection with column headers", () => {
-    const tsv = formatSelectionAsTsv(
-      ["id", "address.city", "meta"],
-      [
-        [1, "Boston", { active: true }],
-        [2, null, undefined],
-      ]
+  it("formats TSV selection values only by default and optionally with headers", () => {
+    const headers = ["id", "address.city", "meta"];
+    const rows = [
+      [1, "Boston", { active: true }],
+      [2, null, undefined],
+    ];
+
+    expect(formatSelectionAsTsv(headers, rows)).toBe(
+      '1\tBoston\t{"active":true}\n2\t\t'
     );
-    expect(tsv).toBe(
+    expect(formatSelectionAsTsv(headers, rows, false)).toBe(
+      '1\tBoston\t{"active":true}\n2\t\t'
+    );
+    expect(formatSelectionAsTsv(["id"], [[42]], false)).toBe("42");
+
+    expect(formatSelectionAsTsv(headers, rows, true)).toBe(
       'id\taddress.city\tmeta\n1\tBoston\t{"active":true}\n2\t\t'
     );
   });

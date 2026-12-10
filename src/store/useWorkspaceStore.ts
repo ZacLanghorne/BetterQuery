@@ -256,6 +256,7 @@ interface WorkspaceState {
   ) => void;
   setTabRunError: (tabId: string, message: string | null) => void;
   selectResultTab: (resultTabId: string) => void;
+  renameResultTab: (resultTabId: string, label: string) => void;
   closeResultTab: (resultTabId: string) => void;
   closeOtherResultTabs: (resultTabId: string) => void;
   closeAllResultTabs: () => void;
@@ -1544,6 +1545,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   selectResultTab: (resultTabId) => {
     if (!get().resultTabs.some((r) => r.id === resultTabId)) return;
     set({ activeResultTabId: resultTabId, resultsPanelView: "results" });
+  },
+
+  renameResultTab: (resultTabId, label) => {
+    const trimmed = label.trim();
+    if (!trimmed) return;
+    set((prev) => ({
+      resultTabs: prev.resultTabs.map((r) =>
+        r.id === resultTabId ? { ...r, label: trimmed } : r
+      ),
+    }));
   },
 
   closeResultTab: (resultTabId) => {

@@ -812,4 +812,82 @@ describe("useWorkspaceStore", () => {
       })
     );
   });
+
+  it("renames a result tab and ignores blank or whitespace-only labels", () => {
+    useWorkspaceStore.setState({
+      resultTabs: [
+        {
+          id: "res_1",
+          number: 1,
+          label: "Result 1",
+          sourceTabId: "t1",
+          sql: "SELECT 1",
+          createdAt: 1000,
+          result: {
+            resultId: "res_1",
+            jobId: "bq_1",
+            billingProjectId: "proj",
+            location: "US",
+            sessionId: null,
+            elapsedMs: 10,
+            totalBytesProcessed: 0,
+            totalBytesBilled: 0,
+            cacheHit: false,
+            estimatedCostUsd: 0,
+            statementType: "SELECT",
+            consoleUrl: "https://console.cloud.google.com",
+            schema: [],
+            rows: [],
+            totalRows: 0,
+            loadedRows: 0,
+            truncated: false,
+            appliedRowLimit: null,
+          },
+        },
+        {
+          id: "res_2",
+          number: 2,
+          label: "Result 2",
+          sourceTabId: "t1",
+          sql: "SELECT 2",
+          createdAt: 1001,
+          result: {
+            resultId: "res_2",
+            jobId: "bq_2",
+            billingProjectId: "proj",
+            location: "US",
+            sessionId: null,
+            elapsedMs: 12,
+            totalBytesProcessed: 0,
+            totalBytesBilled: 0,
+            cacheHit: false,
+            estimatedCostUsd: 0,
+            statementType: "SELECT",
+            consoleUrl: "https://console.cloud.google.com",
+            schema: [],
+            rows: [],
+            totalRows: 0,
+            loadedRows: 0,
+            truncated: false,
+            appliedRowLimit: null,
+          },
+        },
+      ],
+      activeResultTabId: "res_1",
+    });
+
+    useWorkspaceStore
+      .getState()
+      .renameResultTab("res_1", "  Monthly Revenue  ");
+    expect(useWorkspaceStore.getState().resultTabs[0].label).toBe(
+      "Monthly Revenue"
+    );
+    expect(useWorkspaceStore.getState().resultTabs[1].label).toBe("Result 2");
+
+    useWorkspaceStore.getState().renameResultTab("res_1", "   ");
+    useWorkspaceStore.getState().renameResultTab("res_1", "");
+    expect(useWorkspaceStore.getState().resultTabs[0].label).toBe(
+      "Monthly Revenue"
+    );
+  });
 });

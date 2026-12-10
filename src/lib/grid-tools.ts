@@ -92,9 +92,9 @@ export function formatFilterLiteralForValue(val: unknown): string {
 
 export function formatSelectionAsTsv(
   headers: string[],
-  rows: unknown[][]
+  rows: unknown[][],
+  includeHeaders = false
 ): string {
-  const headerLine = headers.join("\t");
   const dataLines = rows.map((row) =>
     row
       .map((v) => {
@@ -104,5 +104,9 @@ export function formatSelectionAsTsv(
       })
       .join("\t")
   );
+  if (!includeHeaders) {
+    return dataLines.join("\n");
+  }
+  const headerLine = headers.join("\t");
   return [headerLine, ...dataLines].join("\n");
 }

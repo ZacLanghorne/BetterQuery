@@ -82,7 +82,11 @@ const SHORTCUT_GROUPS: {
         description: "Select to end of row or column",
       },
       { keys: "Ctrl + A", description: "Select entire result set" },
-      { keys: "Ctrl + C", description: "Copy selected cells as TSV" },
+      { keys: "Ctrl + C", description: "Copy selected cells (values only)" },
+      {
+        keys: "Ctrl + Shift + C",
+        description: "Copy selected cells with headers",
+      },
       { keys: "Tab", description: "Toggle Record View for selected row(s)" },
     ],
   },
