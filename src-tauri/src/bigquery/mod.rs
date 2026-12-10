@@ -93,21 +93,36 @@ impl BigQueryClient {
         idempotent: bool,
     ) -> Result<(StatusCode, String), AppError> {
         let url = format!("{BQ_API_BASE}{path}");
+        self.request_absolute_url(profile, method, &url, query_params, &[], body, idempotent)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_absolute_url<B: Serialize + Sync>(
+        &self,
+        profile: &ConnectionProfile,
+        method: Method,
+        url: &str,
+        query_params: &[(&str, &str)],
+        extra_headers: &[(&str, &str)],
+        body: Option<&B>,
+        idempotent: bool,
+    ) -> Result<(StatusCode, String), AppError> {
         let mut refreshed_on_401 = false;
         let max_attempts = if idempotent { 4 } else { 1 };
 
         let mut attempt = 0_usize;
         loop {
             let token = self.auth.access_token(profile).await?;
-            let mut req = self
-                .http
-                .request(method.clone(), &url)
-                .bearer_auth(token)
-                .query(query_params);
-
-            if let Some(payload) = body {
-                req = req.json(payload);
-            }
+            let req = build_http_request(
+                &self.http,
+                method.clone(),
+                url,
+                &token,
+                query_params,
+                extra_headers,
+                body,
+            );
 
             let resp = match req.send().await {
                 Ok(r) => r,
@@ -142,9 +157,83 @@ impl BigQueryClient {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_http_request<B: Serialize + Sync>(
+    http: &reqwest::Client,
+    method: Method,
+    url: &str,
+    token: &str,
+    query_params: &[(&str, &str)],
+    extra_headers: &[(&str, &str)],
+    body: Option<&B>,
+) -> reqwest::RequestBuilder {
+    let mut req = http
+        .request(method.clone(), url)
+        .bearer_auth(token)
+        .query(query_params);
+
+    for (k, v) in extra_headers {
+        req = req.header(*k, *v);
+    }
+
+    if let Some(payload) = body {
+        req = req.json(payload);
+    } else if method == Method::POST {
+        req = req
+            .header(reqwest::header::CONTENT_LENGTH, "0")
+            .body(Vec::new());
+    }
+
+    req
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_post_request_sets_explicit_content_length_zero() {
+        let client = reqwest::Client::new();
+        let post_req = build_http_request::<()>(
+            &client,
+            Method::POST,
+            "https://dataplex.googleapis.com/v1/projects/p/locations/global:searchEntries",
+            "tok",
+            &[("query", "system=bigquery orders")],
+            &[("x-goog-user-project", "p")],
+            None,
+        )
+        .build()
+        .expect("build empty POST");
+
+        assert_eq!(
+            post_req
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("0")
+        );
+        assert_eq!(
+            post_req
+                .headers()
+                .get("x-goog-user-project")
+                .and_then(|v| v.to_str().ok()),
+            Some("p")
+        );
+
+        let get_req = build_http_request::<()>(
+            &client,
+            Method::GET,
+            "https://bigquery.googleapis.com/bigquery/v2/projects",
+            "tok",
+            &[],
+            &[],
+            None,
+        )
+        .build()
+        .expect("build GET");
+        assert!(get_req.headers().get(reqwest::header::CONTENT_LENGTH).is_none());
+    }
 
     #[test]
     fn non_idempotent_401_refreshes_once_even_with_single_attempt_budget() {

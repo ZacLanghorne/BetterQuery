@@ -243,7 +243,11 @@ export function CopilotChatPanel({
             <span className="font-medium text-zinc-200">
               {proposal.target === "selection"
                 ? "Selection Edit"
-                : "Script Change"}
+                : proposal.target === "statement" && proposal.targetLineRange
+                  ? `Statement Edit (lines ${proposal.targetLineRange[0]}–${proposal.targetLineRange[1]})`
+                  : proposal.target === "statement"
+                    ? "Statement Edit"
+                    : "Script Change"}
             </span>
             <span className="rounded bg-emerald-500/15 px-1 font-mono-code text-[10px] text-emerald-300">
               +{proposal.diff.addedLines}
@@ -334,6 +338,13 @@ export function CopilotChatPanel({
             ) : (
               <span className="line-clamp-2">{dryRun.error}</span>
             )}
+          </div>
+        )}
+
+        {proposal.destructiveWarning && (
+          <div className="flex items-start gap-1.5 border-b border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[10px] text-amber-200">
+            <AlertCircle className="mt-0.5 h-3 w-3 shrink-0 text-amber-400" />
+            <span>{proposal.destructiveWarning}</span>
           </div>
         )}
 

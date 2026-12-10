@@ -76,4 +76,25 @@ describe("buildFilteredTreeRows", () => {
       "filtered_dataset",
     ]);
   });
+
+  it("includes extraProjectIds without duplicating projects already in hits", () => {
+    const hits = [makeHit("alpha-proj", "core", "events")];
+    const rows = buildFilteredTreeRows(hits, {}, [
+      "alpha-proj",
+      "zeta-unadded",
+      "  ",
+    ]);
+
+    expect(rows.map((r) => r.kind)).toEqual([
+      "filtered_project",
+      "filtered_dataset",
+      "filtered_resource",
+      "filtered_project",
+    ]);
+    expect(rows[3]).toMatchObject({
+      kind: "filtered_project",
+      projectId: "zeta-unadded",
+      matchCount: 0,
+    });
+  });
 });

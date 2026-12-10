@@ -17,6 +17,7 @@ import {
   Layers,
   Loader2,
   Play,
+  Plus,
   RefreshCw,
   Star,
   Table2,
@@ -38,6 +39,7 @@ import {
   buildFilteredTreeRows,
   type FilteredTreeRow,
 } from "../../lib/explorer-filter-tree";
+import { filterDiscoveredProjects } from "../../lib/project-picker";
 import { formatBytes } from "../../lib/format";
 import {
   mapResourceTypeToFavKind,
@@ -198,6 +200,7 @@ export function ResourceTree() {
 
   const {
     projects,
+    discoveredProjects,
     expandedProjects,
     expandedDatasets,
     expandedResources,
@@ -209,6 +212,10 @@ export function ResourceTree() {
     selectedResource,
     sidebarFilter,
     sidebarSearchHits,
+    searchAllProjects,
+    sidebarSearchingRemote,
+    setSearchAllProjects,
+    addProjects,
     toggleProject,
     toggleDataset,
     toggleResource,
@@ -337,8 +344,29 @@ export function ResourceTree() {
     schemasByResource,
   ]);
 
+  const configuredProjectIds = useMemo(
+    () => new Set(projects.map((p) => p.projectId)),
+    [projects]
+  );
+
+  const matchingUnaddedProjectIds = useMemo(() => {
+    if (!searchAllProjects || !sidebarFilter.trim()) return [];
+    return filterDiscoveredProjects(
+      discoveredProjects,
+      sidebarFilter,
+      configuredProjectIds,
+      "unadded"
+    )
+      .slice(0, 15)
+      .map((p) => p.projectId);
+  }, [searchAllProjects, sidebarFilter, discoveredProjects, configuredProjectIds]);
+
   const filteredTreeRows = useMemo<FilteredVirtualRow[]>(() => {
-    const baseRows = buildFilteredTreeRows(sidebarSearchHits, collapsedFilterGroups);
+    const baseRows = buildFilteredTreeRows(
+      sidebarSearchHits,
+      collapsedFilterGroups,
+      matchingUnaddedProjectIds
+    );
     const expanded: FilteredVirtualRow[] = [];
     for (const row of baseRows) {
       expanded.push(row);
@@ -361,6 +389,7 @@ export function ResourceTree() {
   }, [
     sidebarSearchHits,
     collapsedFilterGroups,
+    matchingUnaddedProjectIds,
     expandedResources,
     expandedColumnPaths,
     schemasByResource,
@@ -729,8 +758,30 @@ export function ResourceTree() {
       <>
         <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto">
           {filteredTreeRows.length === 0 ? (
-            <div className="px-3 py-6 text-center text-xs text-zinc-500">
-              No cached matches for &quot;{sidebarFilter}&quot;.
+            <div className="flex flex-col items-center gap-2 px-3 py-6 text-center text-xs text-zinc-500">
+              {sidebarSearchingRemote ? (
+                <div className="flex items-center gap-2 text-zinc-400">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
+                  <span>Searching all projects...</span>
+                </div>
+              ) : !searchAllProjects ? (
+                <>
+                  <span>
+                    No matches in Explorer projects for &quot;{sidebarFilter}&quot;.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSearchAllProjects(true)}
+                    className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-sky-400 hover:border-zinc-700 hover:text-sky-300"
+                  >
+                    Search across all projects
+                  </button>
+                </>
+              ) : (
+                <span>
+                  No matches across all projects for &quot;{sidebarFilter}&quot;.
+                </span>
+              )}
             </div>
           ) : (
             <div
@@ -758,6 +809,7 @@ export function ResourceTree() {
 
                 if (row.kind === "filtered_project") {
                   const isFav = favKeySet.has(`${row.projectId}..`);
+                  const isInExplorer = configuredProjectIds.has(row.projectId);
                   return (
                     <div
                       key={`fp:${row.projectId}`}
@@ -778,7 +830,7 @@ export function ResourceTree() {
                           kind: "project",
                           projectId: row.projectId,
                           isFav,
-                          canRemove: row.projectId !== billingProjectId,
+                          canRemove: isInExplorer && row.projectId !== billingProjectId,
                         })
                       }
                       className="group flex cursor-pointer items-center justify-between gap-1 px-2 text-xs hover:bg-zinc-900/70"
@@ -793,39 +845,69 @@ export function ResourceTree() {
                         <span className="truncate font-medium text-zinc-100">
                           {row.projectId}
                         </span>
-                        <span className="shrink-0 text-[10px] text-zinc-500">
-                          ({row.matchCount})
-                        </span>
+                        {row.matchCount > 0 && (
+                          <span className="shrink-0 text-[10px] text-zinc-500">
+                            ({row.matchCount})
+                          </span>
+                        )}
                       </div>
 
-                      <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void refreshProject(row.projectId);
-                          }}
-                          title="Refresh project metadata"
-                          className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-                        >
-                          <RefreshCw className="h-3 w-3" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void toggleFavourite({
-                              kind: "project",
-                              projectId: row.projectId,
-                            });
-                          }}
-                          title="Star project"
-                          className={`rounded p-1 hover:bg-zinc-800 ${
-                            isFav ? "text-amber-400" : "text-zinc-400"
-                          }`}
-                        >
-                          <Star className={`h-3 w-3 ${isFav ? "fill-amber-400" : ""}`} />
-                        </button>
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        {!isInExplorer && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void addProjects([row.projectId], true)
+                                .then(() => {
+                                  showToast(
+                                    `Added ${row.projectId} to Explorer`,
+                                    "success"
+                                  );
+                                })
+                                .catch((err) => {
+                                  showToast(
+                                    err instanceof Error ? err.message : String(err),
+                                    "error"
+                                  );
+                                });
+                            }}
+                            title="Add project to Explorer"
+                            className="inline-flex items-center gap-0.5 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300 hover:bg-sky-500/25"
+                          >
+                            <Plus className="h-2.5 w-2.5" />
+                            Add
+                          </button>
+                        )}
+                        <div className="hidden items-center gap-0.5 group-hover:flex">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void refreshProject(row.projectId);
+                            }}
+                            title="Refresh project metadata"
+                            className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void toggleFavourite({
+                                kind: "project",
+                                projectId: row.projectId,
+                              });
+                            }}
+                            title="Star project"
+                            className={`rounded p-1 hover:bg-zinc-800 ${
+                              isFav ? "text-amber-400" : "text-zinc-400"
+                            }`}
+                          >
+                            <Star className={`h-3 w-3 ${isFav ? "fill-amber-400" : ""}`} />
+                          </button>
+                        </div>
                       </div>
                     </div>
                   );

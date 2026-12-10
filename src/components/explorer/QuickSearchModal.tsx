@@ -5,6 +5,7 @@ import {
   Database,
   FilePlus2,
   FolderPlus,
+  Loader2,
   Play,
   Plus,
   Search,
@@ -17,7 +18,7 @@ import {
   searchFavouritesFlat,
 } from "../../lib/favourites-tree";
 import { filterDiscoveredProjects } from "../../lib/project-picker";
-import { tauriApi } from "../../lib/tauri-api";
+import { normalizeIpcError, tauriApi } from "../../lib/tauri-api";
 import {
   mapResourceTypeToFavKind,
   useExplorerStore,
@@ -35,6 +36,8 @@ export function QuickSearchModal() {
     discoveredProjects,
     favourites,
     favouriteFolders,
+    searchAllProjects,
+    setSearchAllProjects,
     selectResource,
     previewResource,
     toggleFavourite,
@@ -47,17 +50,24 @@ export function QuickSearchModal() {
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [activeIndex, setActiveIndex] = useState(0);
+  const [remoteSearching, setRemoteSearching] = useState(false);
+  const [remoteNotice, setRemoteNotice] = useState<string | null>(null);
 
   useEffect(() => {
     if (!quickSearchOpen) return;
     setQuery("");
     setActiveIndex(0);
+    setRemoteSearching(false);
+    setRemoteNotice(null);
     void tauriApi.explorerSearchResources("", 60).then(setHits).catch(() => {});
   }, [quickSearchOpen]);
 
   useEffect(() => {
     if (!quickSearchOpen) return;
     let cancelled = false;
+    const trimmed = query.trim();
+
+    setRemoteNotice(null);
     void tauriApi
       .explorerSearchResources(query, 60)
       .then((res) => {
@@ -67,10 +77,37 @@ export function QuickSearchModal() {
         }
       })
       .catch(() => {});
+
+    if (!searchAllProjects || trimmed.length < 2) {
+      setRemoteSearching(false);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setRemoteSearching(true);
+    const timer = setTimeout(() => {
+      void tauriApi
+        .explorerSearchAllProjects(query, 60)
+        .then((res) => {
+          if (cancelled) return;
+          setHits(res.hits);
+          setActiveIndex(0);
+          setRemoteSearching(false);
+          setRemoteNotice(res.notice);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          setRemoteSearching(false);
+          setRemoteNotice(normalizeIpcError(err).message);
+        });
+    }, 300);
+
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
-  }, [query, quickSearchOpen]);
+  }, [query, quickSearchOpen, searchAllProjects]);
 
   const configuredIds = useMemo(
     () => new Set(projects.map((p) => p.projectId)),
@@ -224,9 +261,41 @@ export function QuickSearchModal() {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="Search favourites, tables, views, routines, and datasets..."
+            placeholder={
+              searchAllProjects
+                ? "Search all accessible projects, favourites, tables, views..."
+                : "Search favourites, tables, views, routines, and datasets..."
+            }
             className="flex-1 bg-transparent text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
           />
+          {remoteSearching && (
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
+          )}
+          <button
+            type="button"
+            role="switch"
+            aria-checked={searchAllProjects}
+            onClick={() => setSearchAllProjects(!searchAllProjects)}
+            title="By default searches only Explorer projects. Toggle on to search across all accessible GCP projects."
+            className="flex shrink-0 items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900/70 px-2 py-1 text-[11px] text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100"
+          >
+            <span
+              className={`relative inline-flex h-3.5 w-6 shrink-0 items-center rounded-full border transition-colors ${
+                searchAllProjects
+                  ? "border-sky-500/70 bg-sky-600"
+                  : "border-zinc-700 bg-zinc-800"
+              }`}
+            >
+              <span
+                className={`inline-block h-2 w-2 rounded-full bg-white transition-transform ${
+                  searchAllProjects ? "translate-x-3" : "translate-x-0.5"
+                }`}
+              />
+            </span>
+            <span className={searchAllProjects ? "font-medium text-sky-300" : ""}>
+              All projects
+            </span>
+          </button>
           <button
             type="button"
             onClick={() => setQuickSearchOpen(false)}
@@ -236,23 +305,52 @@ export function QuickSearchModal() {
           </button>
         </div>
 
+        {searchAllProjects && remoteNotice && (
+          <div className="border-b border-amber-500/30 bg-amber-500/10 px-3.5 py-1.5 text-[11px] text-amber-300">
+            {remoteNotice}
+          </div>
+        )}
+
         <div className="max-h-96 overflow-y-auto divide-y divide-zinc-900/70">
           {totalItems === 0 ? (
             <div className="flex flex-col items-center gap-2 px-4 py-8 text-center text-xs text-zinc-500">
-              <span>
-                No favourites, cached objects, or discovered projects match &quot;{query}&quot;.
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  setQuickSearchOpen(false);
-                  setProjectPickerOpen(true);
-                }}
-                className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-sky-400 hover:border-zinc-700 hover:text-sky-300"
-              >
-                <FolderPlus className="h-3.5 w-3.5" />
-                Browse &amp; Add Projects
-              </button>
+              {remoteSearching ? (
+                <div className="flex items-center gap-2 text-zinc-400">
+                  <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
+                  <span>Searching across all accessible projects...</span>
+                </div>
+              ) : (
+                <>
+                  <span>
+                    {searchAllProjects
+                      ? `No favourites, cached objects, or accessible project objects match "${query}".`
+                      : `No favourites, Explorer objects, or discovered projects match "${query}".`}
+                  </span>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    {!searchAllProjects && query.trim().length >= 2 && (
+                      <button
+                        type="button"
+                        onClick={() => setSearchAllProjects(true)}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-sky-300 hover:bg-sky-500/20"
+                      >
+                        <Search className="h-3.5 w-3.5" />
+                        Search across all projects
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQuickSearchOpen(false);
+                        setProjectPickerOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-sky-400 hover:border-zinc-700 hover:text-sky-300"
+                    >
+                      <FolderPlus className="h-3.5 w-3.5" />
+                      Browse &amp; Add Projects
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
           ) : (
             <>
@@ -412,6 +510,32 @@ export function QuickSearchModal() {
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1">
+                    {!configuredIds.has(hit.projectId) && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void addProjects([hit.projectId], true)
+                            .then(() => {
+                              showToast(
+                                `Added ${hit.projectId} to Explorer`,
+                                "success"
+                              );
+                            })
+                            .catch((err) => {
+                              showToast(
+                                err instanceof Error ? err.message : String(err),
+                                "error"
+                              );
+                            });
+                        }}
+                        title={`Add ${hit.projectId} to Explorer`}
+                        className="inline-flex items-center gap-0.5 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300 hover:bg-sky-500/25"
+                      >
+                        <Plus className="h-2.5 w-2.5" />
+                        Pin
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={(e) => {

@@ -385,6 +385,12 @@ export interface SearchHit {
   score: number;
 }
 
+export interface AllProjectsSearchResponse {
+  hits: SearchHit[];
+  source: string;
+  notice: string | null;
+}
+
 export interface PagedResult<T> {
   items: T[];
   total: number;

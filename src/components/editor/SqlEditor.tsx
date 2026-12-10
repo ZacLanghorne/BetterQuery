@@ -600,30 +600,65 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
         e as CustomEvent<{
           tabId?: string;
           sql?: string;
-          target?: "full" | "selection";
+          target?: "full" | "selection" | "statement";
+          replaceSpan?: {
+            startOffset: number;
+            endOffset: number;
+            expectedText: string;
+          } | null;
+          statementSql?: string;
         }>
       ).detail;
       if (!detail || !detail.sql || detail.tabId !== tabIdRef.current) return;
       const model = getExistingTabModel(detail.tabId);
       if (!model) return;
 
+      const currentVal = model.getValue();
       const sel =
         instance.getModel() === model ? instance.getSelection() : null;
-      const targetRange =
-        detail.target === "selection" && sel && !sel.isEmpty()
-          ? sel
-          : model.getFullModelRange();
+      let targetRange = model.getFullModelRange();
+      let replacementText = detail.sql;
+
+      if (detail.target === "selection" && sel && !sel.isEmpty()) {
+        targetRange = sel;
+        replacementText = detail.sql;
+      } else if (
+        detail.target === "statement" &&
+        detail.replaceSpan &&
+        currentVal.slice(
+          detail.replaceSpan.startOffset,
+          detail.replaceSpan.endOffset
+        ) === detail.replaceSpan.expectedText
+      ) {
+        const span = detail.replaceSpan;
+        const startPos = model.getPositionAt(span.startOffset);
+        const endPos = model.getPositionAt(span.endOffset);
+        targetRange = new monaco.Range(
+          startPos.lineNumber,
+          startPos.column,
+          endPos.lineNumber,
+          endPos.column
+        );
+        const tailLen = currentVal.length - span.endOffset;
+        replacementText = detail.sql.slice(
+          span.startOffset,
+          detail.sql.length - tailLen
+        );
+      }
 
       if (instance.getModel() === model) {
         instance.pushUndoStop();
         instance.executeEdits("betterquery-copilot-accept", [
           {
             range: targetRange,
-            text: detail.sql,
+            text: replacementText,
             forceMoveMarkers: true,
           },
         ]);
         instance.pushUndoStop();
+        if (detail.target === "statement") {
+          instance.revealRangeInCenter(targetRange);
+        }
         instance.focus();
       } else {
         model.pushEditOperations(
@@ -631,7 +666,7 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
           [
             {
               range: targetRange,
-              text: detail.sql,
+              text: replacementText,
             },
           ],
           () => null

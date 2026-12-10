@@ -4,19 +4,22 @@ use crate::bigquery::types::{
 };
 use crate::bigquery::value_decoder::decode_rows;
 use crate::bigquery::{jobs, BigQueryClient};
-use crate::db::metadata_repo::{CachedColumnInfo, DatasetUpsert, ResourceUpsert};
+use crate::db::metadata_repo::{CachedColumnInfo, DatasetUpsert, ResourceUpsert, SearchHit};
 use crate::db::workspace_repo::ConnectionProfile;
 use crate::error::AppError;
 use crate::results::ResultStore;
 use regex::Regex;
-use reqwest::StatusCode;
+use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Instant;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use urlencoding::encode;
 
 const MAX_PROJECT_LIST_PAGES: usize = 50;
+const DATAPLEX_API_BASE: &str = "https://dataplex.googleapis.com/v1";
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1973,6 +1976,414 @@ fn format_partitioning_info(
     None
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DataplexSearchResponse {
+    #[serde(default)]
+    results: Vec<DataplexSearchResult>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DataplexSearchResult {
+    dataplex_entry: Option<DataplexEntry>,
+    linked_resource: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DataplexEntry {
+    #[allow(dead_code)]
+    name: Option<String>,
+    entry_type: Option<String>,
+    fully_qualified_name: Option<String>,
+    entry_source: Option<DataplexEntrySource>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DataplexEntrySource {
+    resource: Option<String>,
+    #[allow(dead_code)]
+    system: Option<String>,
+    #[allow(dead_code)]
+    display_name: Option<String>,
+    description: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GoogleApiErrorEnvelope {
+    error: Option<GoogleApiErrorDetail>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GoogleApiErrorDetail {
+    message: Option<String>,
+    status: Option<String>,
+}
+
+pub fn build_dataplex_bq_search_query(raw: &str) -> String {
+    let mut formatted = Vec::new();
+    for token in raw.split_whitespace() {
+        let clean: String = token.chars().filter(|&c| c != '"').collect();
+        if clean.is_empty() {
+            continue;
+        }
+        if clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            formatted.push(clean);
+        } else {
+            formatted.push(format!("\"{clean}\""));
+        }
+    }
+    if formatted.is_empty() {
+        String::new()
+    } else {
+        format!("system=bigquery {}", formatted.join(" "))
+    }
+}
+
+fn parse_bigquery_resource_path(raw: &str) -> Option<(String, String, String, String)> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("//bigquery.googleapis.com/")
+        .trim_start_matches('/');
+    let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    match parts.as_slice() {
+        ["projects", p, "datasets", d] => {
+            Some(((*p).to_string(), (*d).to_string(), String::new(), "DATASET".to_string()))
+        }
+        ["projects", p, "datasets", d, "tables", t] => {
+            Some(((*p).to_string(), (*d).to_string(), (*t).to_string(), "TABLE".to_string()))
+        }
+        ["projects", p, "datasets", d, "routines", r] => {
+            Some(((*p).to_string(), (*d).to_string(), (*r).to_string(), "ROUTINE".to_string()))
+        }
+        ["projects", p, "datasets", d, "models", m] => {
+            Some(((*p).to_string(), (*d).to_string(), (*m).to_string(), "MODEL".to_string()))
+        }
+        _ => None,
+    }
+}
+
+fn split_bq_fqn_segments(input: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut in_backticks = false;
+    for ch in input.chars() {
+        match ch {
+            '`' => {
+                in_backticks = !in_backticks;
+            }
+            '.' if !in_backticks => {
+                let trimmed = current.trim();
+                if !trimmed.is_empty() {
+                    segments.push(trimmed.to_string());
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        segments.push(trimmed.to_string());
+    }
+    segments
+}
+
+fn parse_dataplex_fqn(raw: &str) -> Option<(String, String, String, String)> {
+    let rest = raw.trim().strip_prefix("bigquery:")?;
+    if rest.starts_with("connection:") {
+        return None;
+    }
+    let (default_type, body) = if let Some(after) = rest.strip_prefix("routine:") {
+        ("ROUTINE", after)
+    } else if let Some(after) = rest.strip_prefix("sharded:") {
+        ("TABLE", after)
+    } else {
+        ("TABLE", rest)
+    };
+    let segments = split_bq_fqn_segments(body);
+    match segments.as_slice() {
+        [p, d] => Some((p.clone(), d.clone(), String::new(), "DATASET".to_string())),
+        [p, d, r] => Some((p.clone(), d.clone(), r.clone(), default_type.to_string())),
+        _ => None,
+    }
+}
+
+fn refine_dataplex_resource_type(entry_type: Option<&str>, fallback: String) -> String {
+    let Some(raw) = entry_type else {
+        return fallback;
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("materialized-view") || lower.contains("materialized_view") {
+        "MATERIALIZED_VIEW".to_string()
+    } else if lower.contains("bigquery-view") || lower.ends_with("-view") {
+        "VIEW".to_string()
+    } else if lower.contains("bigquery-dataset") || lower.ends_with("-dataset") {
+        "DATASET".to_string()
+    } else if lower.contains("bigquery-routine") || lower.ends_with("-routine") {
+        "ROUTINE".to_string()
+    } else if lower.contains("bigquery-model") || lower.ends_with("-model") {
+        "MODEL".to_string()
+    } else if lower.contains("bigquery-table") || lower.ends_with("-table") {
+        "TABLE".to_string()
+    } else {
+        fallback
+    }
+}
+
+pub fn parse_dataplex_search_response(body: &str) -> Result<Vec<SearchHit>, AppError> {
+    let parsed: DataplexSearchResponse = serde_json::from_str(body)?;
+    let mut hits = Vec::with_capacity(parsed.results.len());
+
+    for (idx, item) in parsed.results.into_iter().enumerate() {
+        let Some(entry) = item.dataplex_entry else {
+            continue;
+        };
+        let source = entry.entry_source.as_ref();
+        let coords = source
+            .and_then(|s| s.resource.as_deref())
+            .and_then(parse_bigquery_resource_path)
+            .or_else(|| {
+                item.linked_resource
+                    .as_deref()
+                    .and_then(parse_bigquery_resource_path)
+            })
+            .or_else(|| {
+                entry
+                    .fully_qualified_name
+                    .as_deref()
+                    .and_then(parse_dataplex_fqn)
+            });
+
+        let Some((project_id, dataset_id, resource_name, inferred_type)) = coords else {
+            continue;
+        };
+
+        let resource_type =
+            refine_dataplex_resource_type(entry.entry_type.as_deref(), inferred_type);
+        let fqn = if resource_type == "DATASET" || resource_name.is_empty() {
+            format!("{project_id}.{dataset_id}")
+        } else {
+            format!("{project_id}.{dataset_id}.{resource_name}")
+        };
+        let description = source
+            .and_then(|s| s.description.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        hits.push(SearchHit {
+            fqn,
+            project_id,
+            dataset_id,
+            resource_name,
+            resource_type,
+            description,
+            is_favourite: false,
+            score: (500_i64 - idx as i64).max(1),
+        });
+    }
+
+    Ok(hits)
+}
+
+pub fn classify_dataplex_error(
+    status: StatusCode,
+    body: &str,
+    billing_project_id: &str,
+) -> String {
+    let envelope = serde_json::from_str::<GoogleApiErrorEnvelope>(body).ok();
+    let api_message = envelope
+        .as_ref()
+        .and_then(|e| e.error.as_ref())
+        .and_then(|d| d.message.as_deref())
+        .unwrap_or("")
+        .trim();
+    let api_status = envelope
+        .as_ref()
+        .and_then(|e| e.error.as_ref())
+        .and_then(|d| d.status.as_deref())
+        .unwrap_or("")
+        .trim();
+
+    let lower_msg = api_message.to_ascii_lowercase();
+    let lower_body = body.to_ascii_lowercase();
+
+    if status == StatusCode::UNAUTHORIZED {
+        return "Session expired while querying Dataplex Catalog; please re-authenticate. Showing cached results.".to_string();
+    }
+
+    if status == StatusCode::FORBIDDEN {
+        if api_status.eq_ignore_ascii_case("SERVICE_DISABLED")
+            || lower_msg.contains("has not been used in project")
+            || lower_msg.contains("is disabled")
+            || lower_body.contains("service_disabled")
+        {
+            return format!(
+                "Dataplex API (dataplex.googleapis.com) is not enabled on {billing_project_id}. Enable it in Google Cloud Console to search uncached projects. Showing cached results."
+            );
+        }
+        if lower_msg.contains("insufficient authentication scopes")
+            || lower_body.contains("access_token_scope_insufficient")
+        {
+            return "Current credentials lack the cloud-platform scope required by Dataplex Catalog search. Sign in with Google ADC to search uncached projects. Showing cached results.".to_string();
+        }
+        return format!(
+            "Dataplex Catalog search permission (dataplex.projects.search) was denied on {billing_project_id}. Showing cached results."
+        );
+    }
+
+    if !api_message.is_empty() {
+        let short: String = api_message.chars().take(180).collect();
+        return format!("Dataplex Catalog search unavailable ({status}: {short}). Showing cached results.");
+    }
+
+    format!("Dataplex Catalog search unavailable ({status}). Showing cached results.")
+}
+
+async fn run_dataplex_search_request(
+    bq: &BigQueryClient,
+    profile: &ConnectionProfile,
+    url: &str,
+    billing_project: &str,
+    dp_query: &str,
+    page_size: &str,
+    scope: Option<&str>,
+) -> Result<(StatusCode, String), AppError> {
+    let mut params: Vec<(&str, &str)> = vec![
+        ("query", dp_query),
+        ("pageSize", page_size),
+        ("orderBy", "relevance"),
+    ];
+    if let Some(s) = scope {
+        params.push(("scope", s));
+    }
+    let headers = [("x-goog-user-project", billing_project)];
+    bq.request_absolute_url(profile, Method::POST, url, &params, &headers, None::<&()>, true)
+        .await
+}
+
+pub async fn search_all_projects_dataplex(
+    bq: Arc<BigQueryClient>,
+    profile: &ConnectionProfile,
+    query: &str,
+    limit: usize,
+    fallback_project_ids: &[String],
+) -> Result<Vec<SearchHit>, String> {
+    let dp_query = build_dataplex_bq_search_query(query);
+    if dp_query.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let billing_project = profile.billing_project_id.trim();
+    if billing_project.is_empty() {
+        return Err(
+            "Set a Billing Project ID in Connection Settings to search across all projects. Showing cached results."
+                .to_string(),
+        );
+    }
+
+    let url = format!(
+        "{DATAPLEX_API_BASE}/projects/{}/locations/global:searchEntries",
+        encode(billing_project)
+    );
+    let page_size = limit.clamp(1, 200).to_string();
+
+    let (status, body) = run_dataplex_search_request(
+        &bq,
+        profile,
+        &url,
+        billing_project,
+        &dp_query,
+        &page_size,
+        None,
+    )
+    .await
+    .map_err(|e| format!("Dataplex Catalog search failed ({e}). Showing cached results."))?;
+
+    if status.is_success() {
+        return parse_dataplex_search_response(&body)
+            .map_err(|e| format!("Failed parsing Dataplex search response ({e}). Showing cached results."));
+    }
+
+    if status == StatusCode::BAD_REQUEST {
+        let mut scoped_projects = Vec::new();
+        let mut seen_projects = HashSet::new();
+        if seen_projects.insert(billing_project.to_string()) {
+            scoped_projects.push(billing_project.to_string());
+        }
+        for raw in fallback_project_ids {
+            let pid = raw.trim();
+            if !pid.is_empty() && seen_projects.insert(pid.to_string()) {
+                scoped_projects.push(pid.to_string());
+                if scoped_projects.len() >= 8 {
+                    break;
+                }
+            }
+        }
+
+        let sem = Arc::new(Semaphore::new(4));
+        let mut handles = Vec::with_capacity(scoped_projects.len());
+        for pid in scoped_projects {
+            let sem_c = Arc::clone(&sem);
+            let bq_c = Arc::clone(&bq);
+            let prof_c = profile.clone();
+            let url_c = url.clone();
+            let bp_c = billing_project.to_string();
+            let q_c = dp_query.clone();
+            let ps_c = page_size.clone();
+            handles.push(tokio::spawn(async move {
+                let Ok(_permit) = sem_c.acquire_owned().await else {
+                    return None;
+                };
+                let scope = format!("projects/{pid}");
+                let (st, text) = run_dataplex_search_request(
+                    &bq_c,
+                    &prof_c,
+                    &url_c,
+                    &bp_c,
+                    &q_c,
+                    &ps_c,
+                    Some(&scope),
+                )
+                .await
+                .ok()?;
+                if st.is_success() {
+                    parse_dataplex_search_response(&text).ok()
+                } else {
+                    None
+                }
+            }));
+        }
+
+        let mut any_succeeded = false;
+        let mut deduped = Vec::new();
+        let mut seen_hits: HashSet<(String, String)> = HashSet::new();
+        for h in handles {
+            if let Ok(Some(hits)) = h.await {
+                any_succeeded = true;
+                for hit in hits {
+                    let key = (
+                        hit.resource_type.to_ascii_uppercase(),
+                        hit.fqn.to_ascii_lowercase(),
+                    );
+                    if seen_hits.insert(key) {
+                        deduped.push(hit);
+                    }
+                }
+            }
+        }
+        if any_succeeded {
+            deduped.truncate(limit.clamp(1, 200));
+            return Ok(deduped);
+        }
+    }
+
+    Err(classify_dataplex_error(status, &body, billing_project))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2182,5 +2593,118 @@ mod tests {
                 ("legacy-b".to_string(), "ds_five".to_string(), "sessions".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn builds_dataplex_bq_search_query_safely() {
+        assert_eq!(build_dataplex_bq_search_query("   "), "");
+        assert_eq!(
+            build_dataplex_bq_search_query("orders_2025"),
+            "system=bigquery orders_2025"
+        );
+        assert_eq!(
+            build_dataplex_bq_search_query("my-prod-project.sales -test"),
+            r#"system=bigquery "my-prod-project.sales" "-test""#
+        );
+    }
+
+    #[test]
+    fn parses_dataplex_search_entries_for_tables_views_datasets_routines_and_fqn_fallback() {
+        let json = r#"{
+          "results": [
+            {
+              "dataplexEntry": {
+                "name": "projects/p1/locations/us/entryGroups/@bigquery/entries/ds1.orders",
+                "entryType": "projects/dataplex-types/locations/global/entryTypes/bigquery-table",
+                "entrySource": {
+                  "resource": "//bigquery.googleapis.com/projects/analytics-prod/datasets/core/tables/orders",
+                  "description": "Core order facts"
+                }
+              }
+            },
+            {
+              "dataplexEntry": {
+                "entryType": "projects/dataplex-types/locations/global/entryTypes/bigquery-view",
+                "entrySource": {
+                  "resource": "projects/analytics-prod/datasets/mart/tables/active_orders",
+                  "description": "   "
+                }
+              }
+            },
+            {
+              "dataplexEntry": {
+                "entryType": "projects/dataplex-types/locations/global/entryTypes/bigquery-dataset",
+                "entrySource": {
+                  "resource": "//bigquery.googleapis.com/projects/shared-dwh/datasets/finance"
+                }
+              }
+            },
+            {
+              "dataplexEntry": {
+                "entryType": "projects/dataplex-types/locations/global/entryTypes/bigquery-routine",
+                "fullyQualifiedName": "bigquery:routine:`my-proj`.util.normalize_email"
+              }
+            },
+            {
+              "dataplexEntry": {
+                "entryType": "projects/dataplex-types/locations/global/entryTypes/bigquery-materialized-view",
+                "fullyQualifiedName": "bigquery:`my-proj`.mart.daily_rollup"
+              }
+            }
+          ]
+        }"#;
+
+        let hits = parse_dataplex_search_response(json).expect("parse dataplex response");
+        assert_eq!(hits.len(), 5);
+
+        assert_eq!(hits[0].fqn, "analytics-prod.core.orders");
+        assert_eq!(hits[0].resource_type, "TABLE");
+        assert_eq!(hits[0].description.as_deref(), Some("Core order facts"));
+
+        assert_eq!(hits[1].fqn, "analytics-prod.mart.active_orders");
+        assert_eq!(hits[1].resource_type, "VIEW");
+        assert_eq!(hits[1].description, None);
+
+        assert_eq!(hits[2].fqn, "shared-dwh.finance");
+        assert_eq!(hits[2].resource_type, "DATASET");
+        assert_eq!(hits[2].resource_name, "");
+
+        assert_eq!(hits[3].fqn, "my-proj.util.normalize_email");
+        assert_eq!(hits[3].resource_type, "ROUTINE");
+
+        assert_eq!(hits[4].fqn, "my-proj.mart.daily_rollup");
+        assert_eq!(hits[4].resource_type, "MATERIALIZED_VIEW");
+    }
+
+    #[test]
+    fn classifies_dataplex_api_errors_into_actionable_notices() {
+        let disabled = classify_dataplex_error(
+            StatusCode::FORBIDDEN,
+            r#"{"error":{"status":"PERMISSION_DENIED","message":"Dataplex API has not been used in project my-billing before or it is disabled."}}"#,
+            "my-billing",
+        );
+        assert!(disabled.contains("dataplex.googleapis.com"));
+        assert!(disabled.contains("my-billing"));
+        assert!(disabled.ends_with("Showing cached results."));
+
+        let scope_err = classify_dataplex_error(
+            StatusCode::FORBIDDEN,
+            r#"{"error":{"status":"PERMISSION_DENIED","message":"Request had insufficient authentication scopes."}}"#,
+            "my-billing",
+        );
+        assert!(scope_err.contains("cloud-platform"));
+        assert!(scope_err.ends_with("Showing cached results."));
+
+        let perm_err = classify_dataplex_error(
+            StatusCode::FORBIDDEN,
+            r#"{"error":{"status":"PERMISSION_DENIED","message":"Permission dataplex.projects.search denied"}}"#,
+            "my-billing",
+        );
+        assert!(perm_err.contains("dataplex.projects.search"));
+        assert!(perm_err.ends_with("Showing cached results."));
+
+        let unauth = classify_dataplex_error(StatusCode::UNAUTHORIZED, "", "my-billing");
+        assert!(unauth.contains("re-authenticate"));
+        assert!(unauth.ends_with("Showing cached results."));
     }
 }

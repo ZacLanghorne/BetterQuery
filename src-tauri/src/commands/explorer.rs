@@ -2,16 +2,17 @@ use crate::bigquery::metadata::{self, ObjectInspectorDetail};
 use crate::bigquery::types::QueryExecutionResult;
 use crate::db::metadata_repo::{
     ensure_projects, get_columns_for_tables, get_resource_schema, list_datasets,
-    list_discovered_projects, list_projects, list_resources, replace_discovered_projects,
-    save_resource_schema, search_resources, CachedColumnInfo, CachedDatasetSummary,
-    CachedProjectSummary, CachedResourceSummary, DiscoveredProject, PagedResult,
-    ResourceSchemaDetail, SaveResourceSchemaParams, SearchHit,
+    list_discovered_projects, list_projects, list_resources, load_favourite_keys,
+    merge_search_hits, replace_discovered_projects, save_resource_schema, search_resources,
+    CachedColumnInfo, CachedDatasetSummary, CachedProjectSummary, CachedResourceSummary,
+    DiscoveredProject, PagedResult, ResourceSchemaDetail, SaveResourceSchemaParams, SearchHit,
 };
 use crate::db::workspace_repo::{get_or_create_active_profile, save_profile, ConnectionProfile};
 use crate::error::AppError;
 use crate::indexer;
 use crate::state::AppState;
 use chrono::Utc;
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tauri::{AppHandle, State};
@@ -423,17 +424,103 @@ pub async fn explorer_get_columns_batch(
         .map_err(|e| AppError::Internal(format!("Batch column lookup failed: {e}")))?
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AllProjectsSearchResponse {
+    pub hits: Vec<SearchHit>,
+    pub source: String,
+    pub notice: Option<String>,
+}
+
 #[tauri::command]
 pub async fn explorer_search_resources(
     state: State<'_, AppState>,
     query: String,
     limit: Option<usize>,
 ) -> Result<Vec<SearchHit>, AppError> {
+    let profile = get_or_create_active_profile(&state.db)?;
+    let configured = collect_configured_projects(&profile);
     let db = state.db.clone();
     let lim = limit.unwrap_or(60);
-    tokio::task::spawn_blocking(move || search_resources(&db, &query, lim))
-        .await
-        .map_err(|e| AppError::Internal(format!("Search worker failed: {e}")))?
+    tokio::task::spawn_blocking(move || {
+        let allowed = if configured.is_empty() {
+            None
+        } else {
+            Some(configured.as_slice())
+        };
+        search_resources(&db, &query, lim, allowed)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Search worker failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn explorer_search_all_projects(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<AllProjectsSearchResponse, AppError> {
+    let lim = limit.unwrap_or(100).clamp(1, 200);
+    let trimmed = query.trim().to_string();
+    let profile = get_or_create_active_profile(&state.db)?;
+    let profile_id = profile.id.clone();
+    let db = state.db.clone();
+    let query_for_db = trimmed.clone();
+
+    let (local_hits, fav_keys, discovered_ids) = tokio::task::spawn_blocking(move || {
+        let local = search_resources(&db, &query_for_db, lim, None)?;
+        let favs = load_favourite_keys(&db)?;
+        let discovered = list_discovered_projects(&db, &profile_id, None, 200)?
+            .into_iter()
+            .map(|p| p.project_id)
+            .collect::<Vec<_>>();
+        Ok::<_, AppError>((local, favs, discovered))
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Search worker failed: {e}")))??;
+
+    if trimmed.len() < 2 {
+        return Ok(AllProjectsSearchResponse {
+            hits: local_hits,
+            source: "local_only".to_string(),
+            notice: None,
+        });
+    }
+
+    if profile.billing_project_id.trim().is_empty() {
+        return Ok(AllProjectsSearchResponse {
+            hits: local_hits,
+            source: "local_only".to_string(),
+            notice: Some(
+                "Set a Billing Project ID in Connection Settings to search across all projects."
+                    .to_string(),
+            ),
+        });
+    }
+
+    match metadata::search_all_projects_dataplex(
+        Arc::clone(&state.bq),
+        &profile,
+        &trimmed,
+        lim,
+        &discovered_ids,
+    )
+    .await
+    {
+        Ok(remote_hits) => {
+            let merged = merge_search_hits(&trimmed, local_hits, remote_hits, &fav_keys, lim);
+            Ok(AllProjectsSearchResponse {
+                hits: merged,
+                source: "dataplex".to_string(),
+                notice: None,
+            })
+        }
+        Err(notice) => Ok(AllProjectsSearchResponse {
+            hits: local_hits,
+            source: "local_only".to_string(),
+            notice: Some(notice),
+        }),
+    }
 }
 
 #[tauri::command]

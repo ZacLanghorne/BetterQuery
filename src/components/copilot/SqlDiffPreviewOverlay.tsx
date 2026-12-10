@@ -58,6 +58,11 @@ export function SqlDiffPreviewOverlay() {
       BIGQUERY_LANGUAGE_ID
     );
     diffEditor.setModel({ original: origModel, modified: modModel });
+    if (pendingDiff.targetLineRange) {
+      diffEditor
+        .getModifiedEditor()
+        .revealLineInCenter(pendingDiff.targetLineRange[0]);
+    }
 
     return () => {
       diffEditor.setModel(null);
@@ -110,7 +115,15 @@ export function SqlDiffPreviewOverlay() {
         <div className="flex flex-wrap items-center gap-2">
           <Sparkles className="h-3.5 w-3.5 text-sky-400" />
           <span className="font-medium text-zinc-100">
-            Copilot Proposed Change ({pendingDiff.target === "selection" ? "Selection" : "Full Script"})
+            Copilot Proposed Change (
+            {pendingDiff.target === "selection"
+              ? "Selection"
+              : pendingDiff.target === "statement" && pendingDiff.targetLineRange
+                ? `Statement · lines ${pendingDiff.targetLineRange[0]}–${pendingDiff.targetLineRange[1]}`
+                : pendingDiff.target === "statement"
+                  ? "Statement"
+                  : "Full Script"}
+            )
           </span>
           <span className="rounded border border-emerald-500/30 bg-emerald-500/15 px-1.5 py-0.5 font-mono-code text-[10px] text-emerald-300">
             +{pendingDiff.addedLines}
@@ -215,6 +228,13 @@ export function SqlDiffPreviewOverlay() {
           </button>
         </div>
       </div>
+
+      {pendingDiff.destructiveWarning && (
+        <div className="flex shrink-0 items-center gap-2 border-b border-amber-500/35 bg-amber-500/12 px-3 py-1.5 text-xs text-amber-200">
+          <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+          <span>{pendingDiff.destructiveWarning}</span>
+        </div>
+      )}
 
       <div ref={containerRef} className="min-h-0 flex-1" />
     </div>

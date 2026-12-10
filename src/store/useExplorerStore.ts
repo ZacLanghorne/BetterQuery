@@ -81,6 +81,9 @@ interface ExplorerState {
   sidebarFilter: string;
   favouritesFilter: string;
   sidebarSearchHits: SearchHit[];
+  searchAllProjects: boolean;
+  sidebarSearchingRemote: boolean;
+  sidebarSearchNotice: string | null;
   quickSearchOpen: boolean;
   templatePicker: {
     open: boolean;
@@ -150,6 +153,7 @@ interface ExplorerState {
   moveFavouriteFolder: (id: string, parentId: string | null) => Promise<void>;
   deleteFavouriteFolder: (id: string) => Promise<void>;
   setSidebarFilter: (q: string) => Promise<void>;
+  setSearchAllProjects: (enabled: boolean) => void;
   setFavouritesFilter: (q: string) => void;
   setQuickSearchOpen: (open: boolean) => void;
   openTemplatePicker: (opts?: {
@@ -178,6 +182,8 @@ interface ExplorerState {
 
 let listenerBound = false;
 let inspectorRequestSeq = 0;
+let sidebarSearchSeq = 0;
+let sidebarRemoteDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 export const useExplorerStore = create<ExplorerState>((set, get) => ({
   projects: [],
@@ -200,6 +206,9 @@ export const useExplorerStore = create<ExplorerState>((set, get) => ({
   sidebarFilter: "",
   favouritesFilter: "",
   sidebarSearchHits: [],
+  searchAllProjects: false,
+  sidebarSearchingRemote: false,
+  sidebarSearchNotice: null,
   quickSearchOpen: false,
   templatePicker: {
     open: false,
@@ -765,18 +774,83 @@ export const useExplorerStore = create<ExplorerState>((set, get) => ({
   },
 
   setSidebarFilter: async (q) => {
-    set({ sidebarFilter: q });
-    if (!q.trim()) {
-      set({ sidebarSearchHits: [] });
+    if (sidebarRemoteDebounceTimer) {
+      clearTimeout(sidebarRemoteDebounceTimer);
+      sidebarRemoteDebounceTimer = null;
+    }
+    const seq = ++sidebarSearchSeq;
+    const trimmed = q.trim();
+    const searchAll = get().searchAllProjects;
+
+    if (!trimmed) {
+      set({
+        sidebarFilter: q,
+        sidebarSearchHits: [],
+        sidebarSearchingRemote: false,
+        sidebarSearchNotice: null,
+      });
       return;
     }
+
+    set({
+      sidebarFilter: q,
+      sidebarSearchingRemote: searchAll && trimmed.length >= 2,
+      sidebarSearchNotice: null,
+    });
+
     try {
-      const hits = await tauriApi.explorerSearchResources(q, 150);
-      if (get().sidebarFilter === q) {
-        set({ sidebarSearchHits: hits });
-      }
+      const localHits = await tauriApi.explorerSearchResources(q, 150);
+      if (seq !== sidebarSearchSeq) return;
+      set({ sidebarSearchHits: localHits });
     } catch {
-      // ignore
+      if (seq !== sidebarSearchSeq) return;
+    }
+
+    if (!searchAll || trimmed.length < 2) {
+      if (seq === sidebarSearchSeq) {
+        set({ sidebarSearchingRemote: false, sidebarSearchNotice: null });
+      }
+      return;
+    }
+
+    sidebarRemoteDebounceTimer = setTimeout(() => {
+      sidebarRemoteDebounceTimer = null;
+      void tauriApi
+        .explorerSearchAllProjects(q, 150)
+        .then((res) => {
+          if (seq !== sidebarSearchSeq || !get().searchAllProjects) return;
+          set({
+            sidebarSearchHits: res.hits,
+            sidebarSearchingRemote: false,
+            sidebarSearchNotice: res.notice,
+          });
+        })
+        .catch((err) => {
+          if (seq !== sidebarSearchSeq || !get().searchAllProjects) return;
+          set({
+            sidebarSearchingRemote: false,
+            sidebarSearchNotice: normalizeIpcError(err).message,
+          });
+        });
+    }, 300);
+  },
+
+  setSearchAllProjects: (enabled) => {
+    set({
+      searchAllProjects: enabled,
+      sidebarSearchNotice: null,
+      sidebarSearchingRemote: false,
+    });
+    if (
+      enabled &&
+      get().discoveredProjects.length === 0 &&
+      !get().discoveringProjects
+    ) {
+      void get().discoverProjects();
+    }
+    const current = get().sidebarFilter;
+    if (current.trim().length > 0) {
+      void get().setSidebarFilter(current);
     }
   },
 

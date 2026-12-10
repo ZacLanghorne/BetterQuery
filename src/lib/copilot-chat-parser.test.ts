@@ -128,12 +128,137 @@ describe("splitMarkdownSegments & extractSqlProposals", () => {
     );
     expect(proposals).toHaveLength(0);
   });
+
+  it("splices a single-statement reply into the matching query of a multi-statement script", () => {
+    const fullScript = [
+      "-- Query 1: daily revenue",
+      "SELECT order_date, SUM(amount) AS rev",
+      "FROM `proj.core.orders`",
+      "GROUP BY 1;",
+      "",
+      "-- Query 2: active customers",
+      "SELECT *",
+      "FROM `proj.core.customers`",
+      "WHERE status = 'active';",
+      "",
+      "-- Query 3: cleanup",
+      "SELECT COUNT(*) FROM `proj.core.sessions`;",
+    ].join("\n");
+
+    const reply = [
+      "Optimized Query 2 to prune columns:",
+      "",
+      "```sql",
+      "SELECT customer_id, email",
+      "FROM `proj.core.customers`",
+      "WHERE status = 'active'",
+      "  AND updated_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 30 DAY)",
+      "```",
+    ].join("\n");
+
+    const proposals = extractSqlProposals(reply, fullScript, null, "msg-3");
+    expect(proposals).toHaveLength(1);
+    const prop = proposals[0];
+    expect(prop.target).toBe("statement");
+    expect(prop.targetLineRange).toEqual([6, 9]);
+    expect(prop.applySql).toContain("-- Query 1: daily revenue");
+    expect(prop.applySql).toContain("FROM `proj.core.orders`");
+    expect(prop.applySql).toContain("-- Query 3: cleanup");
+    expect(prop.applySql).toContain("SELECT customer_id, email");
+    expect(prop.applySql).toContain("INTERVAL 30 DAY);");
+    expect(prop.destructiveWarning).toBeNull();
+  });
+
+  it("supports explicit -- betterquery-edit: statement and -- betterquery-edit: lines directives", () => {
+    const fullScript = [
+      "SELECT 1 AS first_query;",
+      "",
+      "SELECT 2 AS second_query;",
+      "",
+      "SELECT 3 AS third_query;",
+    ].join("\n");
+
+    const stmtReply = [
+      "```sql",
+      "-- betterquery-edit: statement",
+      "SELECT 20 AS second_query",
+      "```",
+    ].join("\n");
+
+    const activeStmt = {
+      sql: "SELECT 2 AS second_query;",
+      startOffset: fullScript.indexOf("SELECT 2"),
+      endOffset: fullScript.indexOf("SELECT 2") + "SELECT 2 AS second_query;".length,
+      startLine: 3,
+      endLine: 3,
+    };
+
+    const stmtProps = extractSqlProposals(
+      stmtReply,
+      fullScript,
+      null,
+      "msg-4",
+      activeStmt
+    );
+    expect(stmtProps).toHaveLength(1);
+    expect(stmtProps[0].target).toBe("statement");
+    expect(stmtProps[0].applySql).toBe(
+      [
+        "SELECT 1 AS first_query;",
+        "",
+        "SELECT 20 AS second_query;",
+        "",
+        "SELECT 3 AS third_query;",
+      ].join("\n")
+    );
+
+    const linesReply = [
+      "```sql",
+      "-- betterquery-edit: lines 3-3",
+      "SELECT 200 AS second_query;",
+      "```",
+    ].join("\n");
+    const lineProps = extractSqlProposals(linesReply, fullScript, null, "msg-5");
+    expect(lineProps).toHaveLength(1);
+    expect(lineProps[0].target).toBe("statement");
+    expect(lineProps[0].targetLineRange).toEqual([3, 3]);
+    expect(lineProps[0].applySql).toContain("SELECT 200 AS second_query;");
+    expect(lineProps[0].applySql).toContain("SELECT 1 AS first_query;");
+    expect(lineProps[0].applySql).toContain("SELECT 3 AS third_query;");
+  });
+
+  it("flags destructiveWarning when a full-script replacement deletes over half of a long script", () => {
+    const longScript = Array.from({ length: 30 }, (_, i) => `SELECT ${i + 1} AS c_${i};`).join("\n");
+    const reply = [
+      "```sql",
+      "-- betterquery-edit: full",
+      "SELECT 999 AS replaced;",
+      "```",
+    ].join("\n");
+
+    const proposals = extractSqlProposals(reply, longScript, null, "msg-6");
+    expect(proposals).toHaveLength(1);
+    expect(proposals[0].target).toBe("full");
+    expect(proposals[0].destructiveWarning).toContain("Large deletion");
+  });
 });
 
 describe("computeSimpleLineDiff", () => {
   it("tracks added and removed lines cleanly", () => {
     const diff = computeSimpleLineDiff("SELECT *\nFROM t", "SELECT id\nFROM t\nLIMIT 10");
     expect(diff.addedLines).toBe(2);
+    expect(diff.removedLines).toBe(1);
+  });
+
+  it("computes exact small deltas on 300+ line scripts via prefix/suffix trimming", () => {
+    const lines = Array.from({ length: 320 }, (_, i) => `SELECT ${i} AS col_${i};`);
+    const orig = lines.join("\n");
+    const modifiedLines = [...lines];
+    modifiedLines[160] = "SELECT 160 AS updated_col;";
+    const mod = modifiedLines.join("\n");
+
+    const diff = computeSimpleLineDiff(orig, mod);
+    expect(diff.addedLines).toBe(1);
     expect(diff.removedLines).toBe(1);
   });
 });

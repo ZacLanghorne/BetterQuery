@@ -19,7 +19,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   clearActiveDragPayload,
   getActiveDragPayload,
@@ -93,6 +93,8 @@ export function FileExplorer() {
   const [inlineDraft, setInlineDraft] = useState<InlineDraft | null>(null);
   const [draftName, setDraftName] = useState("");
   const [draftError, setDraftError] = useState<string | null>(null);
+  const committingDraftRef = useRef(false);
+  const cancelledDraftRef = useRef(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [pendingDelete, setPendingDelete] = useState<FsEntry | null>(null);
   const [draggedEntry, setDraggedEntry] = useState<{
@@ -144,6 +146,8 @@ export function FileExplorer() {
     parentDir: string,
     depth = 0
   ) => {
+    committingDraftRef.current = false;
+    cancelledDraftRef.current = false;
     const normParent = normalizeWindowsPath(parentDir);
     if (!expandedDirs[normParent]) {
       void toggleDir(normParent);
@@ -161,6 +165,8 @@ export function FileExplorer() {
   };
 
   const startRename = (entry: FsEntry, depth = 0) => {
+    committingDraftRef.current = false;
+    cancelledDraftRef.current = false;
     setContextMenu(null);
     setDraftError(null);
     setDraftName(entry.name);
@@ -168,29 +174,36 @@ export function FileExplorer() {
   };
 
   const commitInlineDraft = async () => {
-    if (!inlineDraft) return;
+    if (!inlineDraft || committingDraftRef.current || cancelledDraftRef.current) {
+      return;
+    }
+    const draft = inlineDraft;
     const trimmed = draftName.trim();
     if (!trimmed) {
+      cancelledDraftRef.current = true;
       setInlineDraft(null);
       return;
     }
 
+    committingDraftRef.current = true;
     try {
-      if (inlineDraft.kind === "new_sql") {
-        await createNewFile(inlineDraft.parentDir, trimmed, true);
-      } else if (inlineDraft.kind === "new_file") {
-        await createNewFile(inlineDraft.parentDir, trimmed, false);
-      } else if (inlineDraft.kind === "new_folder") {
-        await createNewFolder(inlineDraft.parentDir, trimmed);
-      } else if (inlineDraft.kind === "rename") {
-        if (trimmed !== inlineDraft.entry.name) {
-          await renameEntry(inlineDraft.entry, trimmed);
+      if (draft.kind === "new_sql") {
+        await createNewFile(draft.parentDir, trimmed, true);
+      } else if (draft.kind === "new_file") {
+        await createNewFile(draft.parentDir, trimmed, false);
+      } else if (draft.kind === "new_folder") {
+        await createNewFolder(draft.parentDir, trimmed);
+      } else if (draft.kind === "rename") {
+        if (trimmed !== draft.entry.name) {
+          await renameEntry(draft.entry, trimmed);
         }
       }
       setInlineDraft(null);
       setDraftError(null);
     } catch (err) {
       setDraftError(normalizeIpcError(err).message);
+    } finally {
+      committingDraftRef.current = false;
     }
   };
 
@@ -372,6 +385,7 @@ export function FileExplorer() {
               void commitInlineDraft();
             } else if (e.key === "Escape") {
               e.preventDefault();
+              cancelledDraftRef.current = true;
               setInlineDraft(null);
               setDraftError(null);
             }
@@ -531,6 +545,7 @@ export function FileExplorer() {
                           void commitInlineDraft();
                         } else if (e.key === "Escape") {
                           e.preventDefault();
+                          cancelledDraftRef.current = true;
                           setInlineDraft(null);
                           setDraftError(null);
                         }

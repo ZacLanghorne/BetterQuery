@@ -105,6 +105,7 @@ pub fn run() {
             commands::explorer::explorer_inspect_object,
             commands::explorer::explorer_get_columns_batch,
             commands::explorer::explorer_search_resources,
+            commands::explorer::explorer_search_all_projects,
             commands::explorer::explorer_preview_table,
             commands::favourites::favourites_list,
             commands::favourites::favourites_toggle,

@@ -3,10 +3,15 @@ import { create } from "zustand";
 import {
   buildBigQueryChatPrompt,
   buildChatModelPickerState,
+  type CopilotEditTarget,
   type CopilotSqlProposal,
   extractSqlProposals,
 } from "../lib/copilot-chat-parser";
 import { extractPrefetchableTables } from "../lib/bq-sql-context";
+import {
+  getStatementAtOffset,
+  splitBigQueryStatements,
+} from "../lib/bq-statement-splitter";
 import { normalizeIpcError, tauriApi } from "../lib/tauri-api";
 import type {
   CopilotInstallStatusEvent,
@@ -76,7 +81,9 @@ export interface CopilotPendingDiff {
   proposalId: string;
   originalSql: string;
   proposedSql: string;
-  target: "full" | "selection";
+  target: CopilotEditTarget;
+  targetLineRange?: [number, number] | null;
+  destructiveWarning?: string | null;
   addedLines: number;
   removedLines: number;
   dryRun: CopilotProposalDryRun;
@@ -585,12 +592,17 @@ export const useCopilotStore = create<CopilotStoreState>((set, get) => ({
       }
     }
 
+    const tabStatements = splitBigQueryStatements(tab.sql);
+    const activeStatement = getStatementAtOffset(tab.sql, tab.cursorOffset);
+
     const fullPrompt = buildBigQueryChatPrompt({
       userPrompt: options?.overridePrompt ?? cleanPrompt,
       tabTitle: tab.title,
       sql: tab.sql,
       includeScript: existing.includeScript,
       selection: effectiveSelection,
+      activeStatement,
+      statementCount: tabStatements.length,
       activeError,
       includeError,
       schemaContextDdl: schemaDdl,
@@ -621,6 +633,7 @@ export const useCopilotStore = create<CopilotStoreState>((set, get) => ({
 
     const baselineScript = tab.sql;
     const baselineSelection = effectiveSelection;
+    const baselineActiveStatement = activeStatement;
 
     set((prev) => {
       const latest = prev.threadsByTabId[tabId] ?? emptyThread();
@@ -673,7 +686,8 @@ export const useCopilotStore = create<CopilotStoreState>((set, get) => ({
         finalText,
         baselineScript,
         baselineSelection,
-        assistantMsgId
+        assistantMsgId,
+        baselineActiveStatement
       );
 
       set((prev) => {
@@ -779,8 +793,10 @@ export const useCopilotStore = create<CopilotStoreState>((set, get) => ({
         messageId,
         proposalId: proposal.id,
         originalSql: proposal.originalSql,
-        proposedSql: proposal.sql,
+        proposedSql: proposal.applySql,
         target: proposal.target,
+        targetLineRange: proposal.targetLineRange ?? null,
+        destructiveWarning: proposal.destructiveWarning ?? null,
         addedLines: proposal.diff.addedLines,
         removedLines: proposal.diff.removedLines,
         dryRun: dryRun ?? { status: "idle", result: null, error: null },
@@ -800,8 +816,10 @@ export const useCopilotStore = create<CopilotStoreState>((set, get) => ({
       new CustomEvent("betterquery:apply-sql-edit", {
         detail: {
           tabId,
-          sql: prop.sql,
+          sql: prop.applySql,
           target: prop.target,
+          replaceSpan: prop.replaceSpan ?? null,
+          statementSql: prop.sql,
         },
       })
     );

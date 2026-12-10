@@ -21,9 +21,10 @@ export type FilteredTreeRow =
 
 export function buildFilteredTreeRows(
   hits: SearchHit[],
-  collapsedGroups: Record<string, boolean>
+  collapsedGroups: Record<string, boolean>,
+  extraProjectIds: string[] = []
 ): FilteredTreeRow[] {
-  if (hits.length === 0) return [];
+  if (hits.length === 0 && extraProjectIds.length === 0) return [];
 
   const projectMap = new Map<
     string,
@@ -54,6 +55,15 @@ export function buildFilteredTreeRows(
       projBucket.totalMatches += 1;
     }
   }
+
+  for (const rawPid of extraProjectIds) {
+    const pid = rawPid.trim();
+    if (pid && !projectMap.has(pid)) {
+      projectMap.set(pid, { datasets: new Map(), totalMatches: 0 });
+    }
+  }
+
+  if (projectMap.size === 0) return [];
 
   const rows: FilteredTreeRow[] = [];
   const sortedProjects = Array.from(projectMap.keys()).sort((a, b) =>

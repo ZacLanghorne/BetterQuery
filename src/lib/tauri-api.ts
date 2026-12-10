@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AdcStatus,
+  AllProjectsSearchResponse,
   AppAboutInfo,
   AppSettings,
   BackendErrorPayload,
@@ -270,6 +271,11 @@ export const tauriApi = {
     }),
   explorerSearchResources: (query: string, limit = 60) =>
     invoke<SearchHit[]>("explorer_search_resources", { query, limit }),
+  explorerSearchAllProjects: (query: string, limit = 100) =>
+    invoke<AllProjectsSearchResponse>("explorer_search_all_projects", {
+      query,
+      limit,
+    }),
   explorerPreviewTable: (params: {
     tabId: string;
     projectId: string;

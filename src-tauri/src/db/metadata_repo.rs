@@ -2,7 +2,7 @@ use crate::bigquery::metadata::DiscoveredProjectUpsert;
 use crate::db::Database;
 use crate::error::AppError;
 use chrono::Utc;
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, params_from_iter, types::Value, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -784,11 +784,43 @@ pub fn get_columns_for_tables(
     })
 }
 
+pub fn load_favourite_keys(db: &Database) -> Result<HashSet<String>, AppError> {
+    db.with_conn(load_favourite_key_set)
+}
+
+fn normalize_allowed_projects(allowed_projects: Option<&[String]>) -> Option<Vec<String>> {
+    let raw = allowed_projects?;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    Some(out)
+}
+
+fn build_project_filter_clause(col_prefix: &str, count: usize, start_idx: usize) -> String {
+    let placeholders: Vec<String> = (0..count)
+        .map(|i| format!("?{}", start_idx + i))
+        .collect();
+    format!("{col_prefix}project_id IN ({})", placeholders.join(", "))
+}
+
 pub fn search_resources(
     db: &Database,
     query: &str,
     limit: usize,
+    allowed_projects: Option<&[String]>,
 ) -> Result<Vec<SearchHit>, AppError> {
+    let scoped_projects = normalize_allowed_projects(allowed_projects);
+    if let Some(ref list) = scoped_projects {
+        if list.is_empty() {
+            return Ok(Vec::new());
+        }
+    }
+
     let capped = limit.clamp(1, 200);
     let trimmed = query.trim();
 
@@ -796,12 +828,35 @@ pub fn search_resources(
         let fav_keys = load_favourite_key_set(conn)?;
 
         if trimmed.is_empty() {
-            let mut stmt = conn.prepare(
-                "SELECT fqn, project_id, dataset_id, resource_name, resource_type, description
-                 FROM search_catalog
-                 LIMIT ?1",
-            )?;
-            let rows = stmt.query_map(params![capped as i64], |r| {
+            let (sql, param_values): (String, Vec<Value>) = match &scoped_projects {
+                Some(projects) => {
+                    let clause = build_project_filter_clause("", projects.len(), 1);
+                    let limit_idx = projects.len() + 1;
+                    let mut vals: Vec<Value> = projects
+                        .iter()
+                        .map(|p| Value::Text(p.clone()))
+                        .collect();
+                    vals.push(Value::Integer(capped as i64));
+                    (
+                        format!(
+                            "SELECT fqn, project_id, dataset_id, resource_name, resource_type, description
+                             FROM search_catalog
+                             WHERE {clause}
+                             LIMIT ?{limit_idx}"
+                        ),
+                        vals,
+                    )
+                }
+                None => (
+                    "SELECT fqn, project_id, dataset_id, resource_name, resource_type, description
+                     FROM search_catalog
+                     LIMIT ?1"
+                        .to_string(),
+                    vec![Value::Integer(capped as i64)],
+                ),
+            };
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(param_values), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -840,14 +895,37 @@ pub fn search_resources(
                 .map(|t| format!("{t}*"))
                 .collect::<Vec<_>>()
                 .join(" ");
-            let mut fts_stmt = conn.prepare(
-                "SELECT c.fqn, c.project_id, c.dataset_id, c.resource_name, c.resource_type, c.description
-                 FROM resource_search_fts f
-                 JOIN search_catalog c ON c.id = f.rowid
-                 WHERE resource_search_fts MATCH ?1
-                 LIMIT 250",
-            )?;
-            if let Ok(rows) = fts_stmt.query_map(params![fts_query], |r| {
+            let (fts_sql, fts_params): (String, Vec<Value>) = match &scoped_projects {
+                Some(projects) => {
+                    let clause = build_project_filter_clause("c.", projects.len(), 2);
+                    let mut vals = Vec::with_capacity(projects.len() + 1);
+                    vals.push(Value::Text(fts_query));
+                    for p in projects {
+                        vals.push(Value::Text(p.clone()));
+                    }
+                    (
+                        format!(
+                            "SELECT c.fqn, c.project_id, c.dataset_id, c.resource_name, c.resource_type, c.description
+                             FROM resource_search_fts f
+                             JOIN search_catalog c ON c.id = f.rowid
+                             WHERE resource_search_fts MATCH ?1 AND {clause}
+                             LIMIT 250"
+                        ),
+                        vals,
+                    )
+                }
+                None => (
+                    "SELECT c.fqn, c.project_id, c.dataset_id, c.resource_name, c.resource_type, c.description
+                     FROM resource_search_fts f
+                     JOIN search_catalog c ON c.id = f.rowid
+                     WHERE resource_search_fts MATCH ?1
+                     LIMIT 250"
+                        .to_string(),
+                    vec![Value::Text(fts_query)],
+                ),
+            };
+            let mut fts_stmt = conn.prepare(&fts_sql)?;
+            if let Ok(rows) = fts_stmt.query_map(params_from_iter(fts_params), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -867,13 +945,35 @@ pub fn search_resources(
         // Substring fallback when FTS prefix tokens return few results (e.g., mid-word substring)
         if candidates.len() < 30 {
             let like_pat = format!("%{trimmed}%");
-            let mut like_stmt = conn.prepare(
-                "SELECT fqn, project_id, dataset_id, resource_name, resource_type, description
-                 FROM search_catalog
-                 WHERE resource_name LIKE ?1 OR fqn LIKE ?1
-                 LIMIT 150",
-            )?;
-            let rows = like_stmt.query_map(params![like_pat], |r| {
+            let (like_sql, like_params): (String, Vec<Value>) = match &scoped_projects {
+                Some(projects) => {
+                    let clause = build_project_filter_clause("", projects.len(), 2);
+                    let mut vals = Vec::with_capacity(projects.len() + 1);
+                    vals.push(Value::Text(like_pat));
+                    for p in projects {
+                        vals.push(Value::Text(p.clone()));
+                    }
+                    (
+                        format!(
+                            "SELECT fqn, project_id, dataset_id, resource_name, resource_type, description
+                             FROM search_catalog
+                             WHERE (resource_name LIKE ?1 OR fqn LIKE ?1) AND {clause}
+                             LIMIT 150"
+                        ),
+                        vals,
+                    )
+                }
+                None => (
+                    "SELECT fqn, project_id, dataset_id, resource_name, resource_type, description
+                     FROM search_catalog
+                     WHERE resource_name LIKE ?1 OR fqn LIKE ?1
+                     LIMIT 150"
+                        .to_string(),
+                    vec![Value::Text(like_pat)],
+                ),
+            };
+            let mut like_stmt = conn.prepare(&like_sql)?;
+            let rows = like_stmt.query_map(params_from_iter(like_params), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -920,6 +1020,78 @@ pub fn search_resources(
         hits.truncate(capped);
         Ok(hits)
     })
+}
+
+pub fn merge_search_hits(
+    query: &str,
+    local_hits: Vec<SearchHit>,
+    remote_hits: Vec<SearchHit>,
+    fav_keys: &HashSet<String>,
+    limit: usize,
+) -> Vec<SearchHit> {
+    let trimmed = query.trim();
+    let query_lower = trimmed.to_ascii_lowercase();
+    let tokens = tokenize_search_query(trimmed);
+    let mut merged: HashMap<(String, String), SearchHit> = HashMap::new();
+
+    for mut hit in local_hits {
+        let is_fav =
+            hit.is_favourite || fav_keys.contains(&fav_key(&hit.project_id, &hit.dataset_id, &hit.resource_name));
+        hit.is_favourite = is_fav;
+        if !query_lower.is_empty() {
+            hit.score = score_search_candidate(
+                &query_lower,
+                &tokens,
+                &hit.fqn,
+                &hit.dataset_id,
+                &hit.resource_name,
+                &hit.resource_type,
+                is_fav,
+            );
+        }
+        let key = (
+            hit.resource_type.to_ascii_uppercase(),
+            hit.fqn.to_ascii_lowercase(),
+        );
+        merged.insert(key, hit);
+    }
+
+    for mut hit in remote_hits {
+        let is_fav = fav_keys.contains(&fav_key(&hit.project_id, &hit.dataset_id, &hit.resource_name));
+        hit.is_favourite = is_fav;
+        let remote_rank_bonus = (hit.score / 20).clamp(0, 25);
+        if !query_lower.is_empty() {
+            hit.score = score_search_candidate(
+                &query_lower,
+                &tokens,
+                &hit.fqn,
+                &hit.dataset_id,
+                &hit.resource_name,
+                &hit.resource_type,
+                is_fav,
+            ) + remote_rank_bonus;
+        }
+        let key = (
+            hit.resource_type.to_ascii_uppercase(),
+            hit.fqn.to_ascii_lowercase(),
+        );
+        merged
+            .entry(key)
+            .and_modify(|existing| {
+                if existing.description.is_none() {
+                    existing.description = hit.description.clone();
+                }
+                if hit.score > existing.score {
+                    existing.score = hit.score;
+                }
+            })
+            .or_insert(hit);
+    }
+
+    let mut out: Vec<SearchHit> = merged.into_values().collect();
+    out.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.fqn.cmp(&b.fqn)));
+    out.truncate(limit.clamp(1, 200));
+    out
 }
 
 fn tokenize_search_query(input: &str) -> Vec<String> {
@@ -1085,7 +1257,7 @@ mod tests {
         assert_eq!(projs[0].resource_count, 10_000);
 
         let t0 = Instant::now();
-        let hits = search_resources(&db, "lifetime_revenue", 25).expect("search 50k");
+        let hits = search_resources(&db, "lifetime_revenue", 25, None).expect("search 50k");
         let elapsed = t0.elapsed();
         assert!(!hits.is_empty());
         assert_eq!(hits[0].resource_name, "customer_lifetime_revenue_gold");
@@ -1189,5 +1361,126 @@ mod tests {
             cached[0].friendly_name.as_deref(),
             Some("Analytics Production")
         );
+    }
+
+    #[test]
+    fn scopes_local_search_to_allowed_projects_when_provided() {
+        let db = Database::open_in_memory().expect("open mem db");
+        ensure_projects(&db, &["starred-proj".into(), "other-proj".into()]).expect("projects");
+        let sync_ts = 1_700_000_000_i64;
+        upsert_datasets_batch(
+            &db,
+            "starred-proj",
+            &[DatasetUpsert {
+                dataset_id: "core".into(),
+                location: Some("US".into()),
+                description: None,
+            }],
+            sync_ts,
+        )
+        .expect("ds1");
+        upsert_datasets_batch(
+            &db,
+            "other-proj",
+            &[DatasetUpsert {
+                dataset_id: "core".into(),
+                location: Some("US".into()),
+                description: None,
+            }],
+            sync_ts,
+        )
+        .expect("ds2");
+        upsert_dataset_resources_batch(
+            &db,
+            &[
+                (
+                    "starred-proj".into(),
+                    "core".into(),
+                    vec![ResourceUpsert {
+                        resource_name: "orders_daily".into(),
+                        resource_type: "TABLE".into(),
+                        routine_type: None,
+                        description: None,
+                        num_rows: None,
+                        num_bytes: None,
+                        partitioning_info: None,
+                        clustering_fields: vec![],
+                    }],
+                ),
+                (
+                    "other-proj".into(),
+                    "core".into(),
+                    vec![ResourceUpsert {
+                        resource_name: "orders_daily_archive".into(),
+                        resource_type: "TABLE".into(),
+                        routine_type: None,
+                        description: None,
+                        num_rows: None,
+                        num_bytes: None,
+                        partitioning_info: None,
+                        clustering_fields: vec![],
+                    }],
+                ),
+            ],
+            sync_ts,
+        )
+        .expect("resources");
+
+        let scoped = search_resources(&db, "orders", 25, Some(&["starred-proj".to_string()]))
+            .expect("scoped search");
+        assert!(scoped.iter().all(|h| h.project_id == "starred-proj"));
+        assert_eq!(scoped.len(), 1);
+
+        let empty_scope = search_resources(&db, "orders", 25, Some(&[]))
+            .expect("empty scope search");
+        assert!(empty_scope.is_empty());
+
+        let unscoped = search_resources(&db, "orders", 25, None).expect("unscoped search");
+        assert_eq!(unscoped.len(), 2);
+    }
+
+    #[test]
+    fn merges_remote_and_local_search_hits_deduping_and_marking_favourites() {
+        let local = vec![SearchHit {
+            fqn: "proj-a.ds.orders".into(),
+            project_id: "proj-a".into(),
+            dataset_id: "ds".into(),
+            resource_name: "orders".into(),
+            resource_type: "TABLE".into(),
+            description: None,
+            is_favourite: false,
+            score: 100,
+        }];
+        let remote = vec![
+            SearchHit {
+                fqn: "proj-a.ds.orders".into(),
+                project_id: "proj-a".into(),
+                dataset_id: "ds".into(),
+                resource_name: "orders".into(),
+                resource_type: "TABLE".into(),
+                description: Some("From Dataplex".into()),
+                is_favourite: false,
+                score: 500,
+            },
+            SearchHit {
+                fqn: "proj-b.mart.orders".into(),
+                project_id: "proj-b".into(),
+                dataset_id: "mart".into(),
+                resource_name: "orders".into(),
+                resource_type: "VIEW".into(),
+                description: Some("Remote view".into()),
+                is_favourite: false,
+                score: 499,
+            },
+        ];
+        let mut favs = HashSet::new();
+        favs.insert(fav_key("proj-b", "mart", "orders"));
+
+        let merged = merge_search_hits("orders", local, remote, &favs, 20);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].fqn, "proj-b.mart.orders");
+        assert!(merged[0].is_favourite);
+        assert_eq!(merged[1].fqn, "proj-a.ds.orders");
+        assert_eq!(merged[1].description.as_deref(), Some("From Dataplex"));
     }
 }
