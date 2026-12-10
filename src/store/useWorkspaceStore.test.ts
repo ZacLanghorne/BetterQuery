@@ -890,4 +890,47 @@ describe("useWorkspaceStore", () => {
       "Monthly Revenue"
     );
   });
+
+  it("opens dropped files in the target split pane and focuses already-open files in place", async () => {
+    await useWorkspaceStore.getState().initTabs("p1", "US");
+    const initialTabId = useWorkspaceStore.getState().activeTabId;
+
+    vi.mocked(tauriApi.fsReadFile).mockResolvedValueOnce({
+      path: "C:\\sql\\left_query.sql",
+      name: "left_query.sql",
+      content: "SELECT 'left';",
+      modifiedAt: 100,
+      sizeBytes: 14,
+    });
+    const leftFileTabId = await useWorkspaceStore
+      .getState()
+      .openFileInTab("C:\\sql\\left_query.sql");
+
+    useWorkspaceStore.getState().splitTabToPane(initialTabId, "right");
+    expect(useWorkspaceStore.getState().splitEnabled).toBe(true);
+    expect(useWorkspaceStore.getState().paneByTabId[leftFileTabId]).toBe("left");
+
+    vi.mocked(tauriApi.fsReadFile).mockResolvedValueOnce({
+      path: "C:\\sql\\right_query.sql",
+      name: "right_query.sql",
+      content: "SELECT 'right';",
+      modifiedAt: 101,
+      sizeBytes: 15,
+    });
+    const rightFileTabId = await useWorkspaceStore
+      .getState()
+      .openFileInTab("C:\\sql\\right_query.sql", "right");
+    expect(useWorkspaceStore.getState().paneByTabId[rightFileTabId]).toBe("right");
+    expect(useWorkspaceStore.getState().rightTabId).toBe(rightFileTabId);
+
+    // Opening a file already open on the left pane with targetPane="right" must focus it on left without moving it
+    const reusedId = await useWorkspaceStore
+      .getState()
+      .openFileInTab("c:/sql/left_query.sql", "right");
+    expect(reusedId).toBe(leftFileTabId);
+    expect(useWorkspaceStore.getState().paneByTabId[leftFileTabId]).toBe("left");
+    expect(useWorkspaceStore.getState().activePane).toBe("left");
+    expect(useWorkspaceStore.getState().leftTabId).toBe(leftFileTabId);
+    expect(tauriApi.fsReadFile).toHaveBeenCalledTimes(2);
+  });
 });

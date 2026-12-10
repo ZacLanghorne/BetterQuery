@@ -122,6 +122,8 @@ pub struct AppSettings {
     #[serde(default = "default_autocomplete_column_order")]
     pub autocomplete_column_order: String,
     #[serde(default)]
+    pub autocomplete_debounce_ms: u32,
+    #[serde(default)]
     pub auto_capitalize_keywords: bool,
     // SQL Formatter
     #[serde(default = "default_upper")]
@@ -191,6 +193,7 @@ impl Default for AppSettings {
             editor_font_ligatures: true,
             editor_autocomplete: true,
             autocomplete_column_order: "schema".to_string(),
+            autocomplete_debounce_ms: 0,
             auto_capitalize_keywords: false,
             formatter_keyword_case: "upper".to_string(),
             formatter_function_case: "upper".to_string(),
@@ -546,7 +549,8 @@ pub fn get_settings(db: &Database) -> Result<AppSettings, AppError> {
     })
 }
 
-pub fn save_settings(db: &Database, settings: AppSettings) -> Result<AppSettings, AppError> {
+pub fn save_settings(db: &Database, mut settings: AppSettings) -> Result<AppSettings, AppError> {
+    settings.autocomplete_debounce_ms = settings.autocomplete_debounce_ms.min(2000);
     let now = Utc::now().timestamp();
     let json = serde_json::to_string(&settings)?;
     db.with_conn(|conn| {
@@ -783,6 +787,7 @@ mod tests {
         )
         .expect("explicit null json");
         assert_eq!(unlimited.default_row_limit, None);
+        assert_eq!(unlimited.autocomplete_debounce_ms, 0);
 
         let updated = save_settings(
             &db,
@@ -794,6 +799,7 @@ mod tests {
                 last_workspace_folder: Some(r"C:\sql\analytics".to_string()),
                 recent_folders: vec![r"C:\sql\analytics".to_string()],
                 autocomplete_column_order: "alphabetical".to_string(),
+                autocomplete_debounce_ms: 250,
                 auto_capitalize_keywords: true,
                 auto_save_on_run: true,
                 formatter_comma_style: "leading".to_string(),
@@ -804,6 +810,7 @@ mod tests {
         assert_eq!(updated.default_max_bytes_billed, Some(1_073_741_824));
         assert_eq!(updated.default_row_limit, Some(500));
         assert_eq!(updated.autocomplete_column_order, "alphabetical");
+        assert_eq!(updated.autocomplete_debounce_ms, 250);
         assert!(updated.auto_capitalize_keywords);
         assert!(updated.auto_save_on_run);
         assert_eq!(updated.formatter_comma_style, "leading");
@@ -816,9 +823,21 @@ mod tests {
             Some(r"C:\sql\analytics")
         );
         assert_eq!(loaded.autocomplete_column_order, "alphabetical");
+        assert_eq!(loaded.autocomplete_debounce_ms, 250);
         assert!(loaded.auto_capitalize_keywords);
         assert!(loaded.auto_save_on_run);
         assert_eq!(loaded.formatter_comma_style, "leading");
+
+        let clamped = save_settings(
+            &db,
+            AppSettings {
+                autocomplete_debounce_ms: 5000,
+                ..AppSettings::default()
+            },
+        )
+        .expect("save clamped settings");
+        assert_eq!(clamped.autocomplete_debounce_ms, 2000);
+        assert_eq!(get_settings(&db).unwrap().autocomplete_debounce_ms, 2000);
     }
 
     #[test]

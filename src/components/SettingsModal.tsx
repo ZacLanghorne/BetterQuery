@@ -19,6 +19,7 @@ import {
   X,
 } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { clampAutocompleteDebounceMs } from "../lib/bq-autocomplete-debounce";
 import {
   buildFullFormatterConfigTemplate,
   formatBigQuerySqlDetailed,
@@ -432,6 +433,9 @@ export function SettingsModal({
         5,
         Math.min(50, Math.round(draft.maxResultTabs || 20))
       ),
+      autocompleteDebounceMs: clampAutocompleteDebounceMs(
+        draft.autocompleteDebounceMs
+      ),
       copilotInlineDebounceMs: Math.max(
         0,
         Math.min(
@@ -598,6 +602,36 @@ export function SettingsModal({
           onChange={(v) => setField("editorAutocomplete", v)}
           label="Auto-Complete Suggestions"
         />
+      ),
+    },
+    {
+      id: "autocomplete-debounce",
+      category: "editor",
+      title: "Auto-Complete Delay (ms)",
+      description:
+        "Pause after typing before showing SQL IntelliSense suggestions (0–2,000 ms; 0 = instant, Ctrl+Space always opens immediately).",
+      keywords:
+        "autocomplete intellisense debounce delay ms suggestions timing",
+      render: () => (
+        <div className="flex items-center gap-1.5">
+          <input
+            type="number"
+            min={0}
+            max={2000}
+            step={50}
+            disabled={!draft.editorAutocomplete}
+            value={draft.autocompleteDebounceMs}
+            onChange={(e) => {
+              const parsed = Number.parseInt(e.target.value, 10);
+              setField(
+                "autocompleteDebounceMs",
+                Number.isNaN(parsed) ? 0 : clampAutocompleteDebounceMs(parsed)
+              );
+            }}
+            className="w-20 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-right font-mono-code text-xs text-zinc-100 focus:border-sky-500 focus:outline-none disabled:opacity-50"
+          />
+          <span className="text-[11px] text-zinc-500">ms</span>
+        </div>
       ),
     },
     {

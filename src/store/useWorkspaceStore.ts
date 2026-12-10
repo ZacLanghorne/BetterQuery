@@ -199,7 +199,7 @@ interface WorkspaceState {
     title?: string,
     targetPane?: EditorPane
   ) => Promise<string>;
-  openFileInTab: (filePath: string) => Promise<string>;
+  openFileInTab: (filePath: string, targetPane?: EditorPane) => Promise<string>;
   saveTab: (tabId: string, defaultDir?: string | null) => Promise<string | null>;
   saveTabAs: (tabId: string, defaultDir?: string | null) => Promise<string | null>;
   reloadTabFromDisk: (tabId: string) => Promise<void>;
@@ -638,7 +638,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     return id;
   },
 
-  openFileInTab: async (filePath) => {
+  openFileInTab: async (filePath, targetPane) => {
     const existing = get().tabs.find((t) => pathsEqual(t.filePath, filePath));
     if (existing) {
       get().selectTab(existing.id);
@@ -683,7 +683,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       const reconciled = reconcileNewTab(
         nextTabs.map((t) => t.id),
         id,
-        getSplitSlice(prev)
+        getSplitSlice(prev),
+        targetPane
       );
       return {
         tabs: nextTabs,

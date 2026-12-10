@@ -6,6 +6,7 @@ pub mod db;
 pub mod error;
 pub mod fs_workspace;
 pub mod indexer;
+pub mod os_file_drop;
 pub mod results;
 pub mod state;
 pub mod window_theme;
@@ -44,6 +45,7 @@ pub fn run() {
                 .unwrap_or_else(|_| "dark".to_string());
             if let Some(main_win) = app.get_webview_window("main") {
                 window_theme::apply_window_theme(&main_win, &initial_theme);
+                os_file_drop::install_os_file_drop_bridge(&main_win);
             }
 
             app.manage(AppState {

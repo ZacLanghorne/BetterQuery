@@ -3,6 +3,10 @@ import { useAuthStore } from "../store/useAuthStore";
 import { useExplorerStore } from "../store/useExplorerStore";
 import { useSettingsStore } from "../store/useSettingsStore";
 import {
+  clampAutocompleteDebounceMs,
+  waitForAutocompleteDebounce,
+} from "./bq-autocomplete-debounce";
+import {
   buildColumnSortText,
   type ColumnOrderMode,
   detectCompletionContext,
@@ -34,7 +38,27 @@ export function registerBigQueryCompletionProvider(): void {
 
   monaco.languages.registerCompletionItemProvider(BIGQUERY_LANGUAGE_ID, {
     triggerCharacters: [".", "`", " "],
-    provideCompletionItems: async (model, position, context) => {
+    provideCompletionItems: async (model, position, context, token) => {
+      if (token.isCancellationRequested) {
+        return { suggestions: [] };
+      }
+
+      const debounceMs = clampAutocompleteDebounceMs(
+        useSettingsStore.getState().settings.autocompleteDebounceMs
+      );
+      if (
+        debounceMs > 0 &&
+        context.triggerKind === monaco.languages.CompletionTriggerKind.TriggerCharacter
+      ) {
+        const shouldContinue = await waitForAutocompleteDebounce(
+          debounceMs,
+          token
+        );
+        if (!shouldContinue || token.isCancellationRequested) {
+          return { suggestions: [] };
+        }
+      }
+
       const linePrefix = model.getValueInRange({
         startLineNumber: position.lineNumber,
         startColumn: 1,
@@ -65,6 +89,9 @@ export function registerBigQueryCompletionProvider(): void {
             filter: ctx.prefix || undefined,
             limit: 80,
           });
+          if (token.isCancellationRequested) {
+            return { suggestions: [] };
+          }
           for (const ds of datasets.items) {
             suggestions.push({
               label: ds.datasetId,
@@ -88,6 +115,9 @@ export function registerBigQueryCompletionProvider(): void {
             filter: ctx.prefix || undefined,
             limit: 100,
           });
+          if (token.isCancellationRequested) {
+            return { suggestions: [] };
+          }
           for (const res of resources.items) {
             suggestions.push({
               label: res.resourceName,
@@ -109,6 +139,9 @@ export function registerBigQueryCompletionProvider(): void {
       if (ctx.kind === "table_search") {
         try {
           const hits = await tauriApi.explorerSearchResources(ctx.prefix, 40);
+          if (token.isCancellationRequested) {
+            return { suggestions: [] };
+          }
           for (const hit of hits) {
             const hasOpeningBacktick = /`[^`]*$/.test(linePrefix);
             const insertText = hasOpeningBacktick
@@ -141,6 +174,9 @@ export function registerBigQueryCompletionProvider(): void {
             r.tableName,
           ]);
           let colMap = await tauriApi.explorerGetColumnsBatch(tuples);
+          if (token.isCancellationRequested) {
+            return { suggestions: [] };
+          }
 
           if (ctx.kind === "alias_columns") {
             const targetRef = refs.find(
@@ -201,6 +237,9 @@ export function registerBigQueryCompletionProvider(): void {
                 new Promise<void>((resolve) => setTimeout(resolve, 1200)),
               ]);
               colMap = await tauriApi.explorerGetColumnsBatch(tuples);
+              if (token.isCancellationRequested) {
+                return { suggestions: [] };
+              }
             } else {
               void prefetchPromise;
             }

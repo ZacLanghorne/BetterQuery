@@ -26,6 +26,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   editorFontLigatures: true,
   editorAutocomplete: true,
   autocompleteColumnOrder: "schema",
+  autocompleteDebounceMs: 0,
   autoCapitalizeKeywords: false,
   formatterKeywordCase: "upper",
   formatterFunctionCase: "upper",

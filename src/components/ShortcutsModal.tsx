@@ -43,6 +43,7 @@ const SHORTCUT_GROUPS: {
     items: [
       { keys: "Ctrl + T", description: "Open a new query tab" },
       { keys: "Ctrl + W", description: "Close the active tab" },
+      { keys: "Middle Click Tab", description: "Close editor or result tab" },
       { keys: "Ctrl + \\", description: "Split editor right / toggle split view" },
       { keys: "Ctrl + Tab", description: "Switch to next tab" },
       { keys: "Ctrl + Shift + Tab", description: "Switch to previous tab" },

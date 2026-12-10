@@ -353,6 +353,19 @@ export function TabBar({ pane = "left" }: TabBarProps) {
                 setIsDropTarget(false);
               }}
               onClick={() => selectTab(tab.id)}
+              onMouseDown={(e) => {
+                if (e.button === 1) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }
+              }}
+              onAuxClick={(e) => {
+                if (e.button === 1) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  void requestCloseTab(tab.id);
+                }
+              }}
               onDoubleClick={() => {
                 if (tab.filePath) return;
                 setEditingTabId(tab.id);

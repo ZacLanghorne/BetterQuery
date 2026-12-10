@@ -1,5 +1,6 @@
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Database, FolderTree, Star } from "lucide-react";
+import { Database, FileCode2, FolderTree, Star } from "lucide-react";
 import { Fragment, useEffect, useRef, useState } from "react";
 import { ConnectionModal } from "./components/ConnectionModal";
 import { CopilotChatPanel } from "./components/copilot/CopilotChatPanel";
@@ -30,8 +31,17 @@ import {
   clearActiveDragPayload,
   readBetterQueryDrag,
 } from "./lib/drag-payload";
+import {
+  isExternalOsFileDrag,
+  normalizeDroppedPaths,
+  OS_FILE_DROP_EVENT,
+  OS_FILE_DROP_PANE_ATTR,
+  type OsFileDropEventPayload,
+  parseOsFileDropPane,
+  postOsFileDropToHost,
+} from "./lib/os-file-drop";
 import type { EditorPane } from "./lib/split-tabs";
-import { tauriApi } from "./lib/tauri-api";
+import { normalizeIpcError, tauriApi } from "./lib/tauri-api";
 import {
   loadWorkspaceLayout,
   saveWorkspaceLayout,
@@ -42,6 +52,7 @@ import { useCopilotStore } from "./store/useCopilotStore";
 import { useExplorerStore } from "./store/useExplorerStore";
 import { useFilesStore } from "./store/useFilesStore";
 import { useSettingsStore } from "./store/useSettingsStore";
+import { useToastStore } from "./store/useToastStore";
 import { useWorkspaceStore } from "./store/useWorkspaceStore";
 
 export function App() {
@@ -131,6 +142,7 @@ export function App() {
   const [dropHoverPane, setDropHoverPane] = useState<
     EditorPane | "split-right" | null
   >(null);
+  const [osFileDropPane, setOsFileDropPane] = useState<EditorPane | null>(null);
 
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const editorSplitContainerRef = useRef<HTMLDivElement | null>(null);
@@ -303,9 +315,178 @@ export function App() {
   ]);
 
   useEffect(() => {
-    const clearDrop = () => setDropHoverPane(null);
-    window.addEventListener("dragend", clearDrop);
-    return () => window.removeEventListener("dragend", clearDrop);
+    const findTargetPane = (target: EventTarget | null): EditorPane | null => {
+      const el =
+        target instanceof Element
+          ? target
+          : target instanceof Node
+            ? target.parentElement
+            : null;
+      if (!el) return null;
+      const host = el.closest(`[${OS_FILE_DROP_PANE_ATTR}]`);
+      return parseOsFileDropPane(host?.getAttribute(OS_FILE_DROP_PANE_ATTR));
+    };
+
+    const clearDrop = () => {
+      setDropHoverPane(null);
+      setOsFileDropPane(null);
+    };
+
+    const onWindowDragEnterOrOver = (e: globalThis.DragEvent) => {
+      if (
+        !isExternalOsFileDrag(
+          e.dataTransfer,
+          Boolean(readBetterQueryDrag(e.dataTransfer))
+        )
+      ) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+
+      const pane = findTargetPane(e.target);
+      if (pane) {
+        if (e.dataTransfer) {
+          e.dataTransfer.dropEffect = "copy";
+        }
+        setOsFileDropPane((prev) => (prev === pane ? prev : pane));
+      } else {
+        if (e.dataTransfer) {
+          e.dataTransfer.dropEffect = "none";
+        }
+        setOsFileDropPane((prev) => (prev !== null ? null : prev));
+      }
+    };
+
+    const onWindowDragLeave = (e: globalThis.DragEvent) => {
+      if (e.relatedTarget === null) {
+        setOsFileDropPane(null);
+      }
+    };
+
+    const onWindowDrop = (e: globalThis.DragEvent) => {
+      if (
+        !isExternalOsFileDrag(
+          e.dataTransfer,
+          Boolean(readBetterQueryDrag(e.dataTransfer))
+        )
+      ) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      setOsFileDropPane(null);
+
+      const pane = findTargetPane(e.target);
+      if (!pane) {
+        return;
+      }
+
+      const fileList = e.dataTransfer?.files;
+      if (!fileList || fileList.length === 0) {
+        useToastStore
+          .getState()
+          .showToast("Folders cannot be opened in the editor.", "error", 3500);
+        return;
+      }
+
+      if (postOsFileDropToHost(fileList, pane)) {
+        return;
+      }
+
+      // Non-WebView2 fallback: read dropped File contents into a new editor tab
+      const files = Array.from(fileList);
+      void (async () => {
+        const targetPane = useWorkspaceStore.getState().splitEnabled
+          ? pane
+          : undefined;
+        for (const file of files) {
+          if (file.size > 10 * 1024 * 1024) {
+            useToastStore
+              .getState()
+              .showToast(
+                `File '${file.name}' is larger than 10 MiB and cannot be opened in the SQL editor.`,
+                "error",
+                4000
+              );
+            continue;
+          }
+          try {
+            const text = await file.text();
+            await useWorkspaceStore
+              .getState()
+              .createTab(text, file.name, targetPane);
+          } catch (err) {
+            useToastStore
+              .getState()
+              .showToast(normalizeIpcError(err).message, "error", 4000);
+          }
+        }
+      })();
+    };
+
+    window.addEventListener("dragenter", onWindowDragEnterOrOver, true);
+    window.addEventListener("dragover", onWindowDragEnterOrOver, true);
+    window.addEventListener("dragleave", onWindowDragLeave, true);
+    window.addEventListener("drop", onWindowDrop, true);
+    window.addEventListener("dragend", clearDrop, true);
+    return () => {
+      window.removeEventListener("dragenter", onWindowDragEnterOrOver, true);
+      window.removeEventListener("dragover", onWindowDragEnterOrOver, true);
+      window.removeEventListener("dragleave", onWindowDragLeave, true);
+      window.removeEventListener("drop", onWindowDrop, true);
+      window.removeEventListener("dragend", clearDrop, true);
+    };
+  }, []);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    try {
+      void listen<OsFileDropEventPayload>(
+        OS_FILE_DROP_EVENT,
+        async (event) => {
+          const paths = normalizeDroppedPaths(event.payload.paths ?? []);
+          if (paths.length === 0) {
+            useToastStore
+              .getState()
+              .showToast(
+                "Could not open dropped item. Only local files can be opened in the editor.",
+                "error",
+                4000
+              );
+            return;
+          }
+          const store = useWorkspaceStore.getState();
+          const targetPane = store.splitEnabled ? event.payload.pane : undefined;
+          for (const filePath of paths) {
+            try {
+              await useWorkspaceStore
+                .getState()
+                .openFileInTab(filePath, targetPane);
+            } catch (err) {
+              useToastStore
+                .getState()
+                .showToast(normalizeIpcError(err).message, "error", 4000);
+            }
+          }
+        }
+      )
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlisten = fn;
+          }
+        })
+        .catch(() => {});
+    } catch {
+      // Ignore outside Tauri runtime
+    }
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, []);
 
   useEffect(() => {
@@ -440,6 +621,7 @@ export function App() {
               <div className="relative flex min-h-0 flex-1 flex-col">
                 {!splitEnabled ? (
                 <div
+                  data-os-file-drop-pane="left"
                   className="relative min-h-0 flex-1"
                   onDragOver={(e) => {
                     const payload = readBetterQueryDrag(e.dataTransfer);
@@ -492,6 +674,12 @@ export function App() {
                       Drop to Split Right
                     </div>
                   )}
+                  {osFileDropPane === "left" && (
+                    <div className="pointer-events-none absolute inset-2 z-30 flex items-center justify-center gap-2 rounded-lg border-2 border-dashed border-sky-400/70 bg-sky-500/10 text-xs font-medium text-sky-200 backdrop-blur-[1px]">
+                      <FileCode2 className="h-4 w-4 text-sky-400" />
+                      <span>Drop file to open in Editor</span>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div
@@ -520,6 +708,7 @@ export function App() {
                           </div>
                         )}
                         <div
+                          data-os-file-drop-pane={pane}
                           style={{ width: paneWidth }}
                           onMouseDown={() => {
                             if (activePane !== pane) focusPane(pane);
@@ -575,6 +764,16 @@ export function App() {
                               isFocusedPane={activePane === pane}
                             />
                           </div>
+                          {osFileDropPane === pane && (
+                            <div className="pointer-events-none absolute inset-2 z-30 flex items-center justify-center gap-2 rounded-lg border-2 border-dashed border-sky-400/70 bg-sky-500/10 text-xs font-medium text-sky-200 backdrop-blur-[1px]">
+                              <FileCode2 className="h-4 w-4 text-sky-400" />
+                              <span>
+                                {pane === "left"
+                                  ? "Drop file to open in Left Pane"
+                                  : "Drop file to open in Right Pane"}
+                              </span>
+                            </div>
+                          )}
                         </div>
                       </Fragment>
                     );

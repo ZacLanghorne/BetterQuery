@@ -18,6 +18,7 @@ import {
 import * as monaco from "../../lib/monaco";
 import { useEffect, useRef, useState } from "react";
 import { registerBigQueryCompletionProvider } from "../../lib/bq-autocomplete";
+import { resolveQuickSuggestionsDelayMs } from "../../lib/bq-autocomplete-debounce";
 import { AUTO_CAP_TRIGGERS, findAutoCapitalizeEdit } from "../../lib/bq-auto-capitalize";
 import {
   collectRestrictedColumnSpansForTab,
@@ -151,6 +152,9 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
       padding: { top: 10, bottom: 10 },
       suggestOnTriggerCharacters: initialSettings.editorAutocomplete,
       quickSuggestions: initialSettings.editorAutocomplete,
+      quickSuggestionsDelay: resolveQuickSuggestionsDelayMs(
+        initialSettings.autocompleteDebounceMs
+      ),
       inlineSuggest: {
         enabled: true,
         mode: "subwordSmart",
@@ -984,6 +988,9 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
       fontLigatures: settings.editorFontLigatures,
       suggestOnTriggerCharacters: settings.editorAutocomplete,
       quickSuggestions: settings.editorAutocomplete,
+      quickSuggestionsDelay: resolveQuickSuggestionsDelayMs(
+        settings.autocompleteDebounceMs
+      ),
     });
     const model = instance.getModel();
     if (model) {
@@ -995,6 +1002,7 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
     settings.editorWordWrap,
     settings.editorFontLigatures,
     settings.editorAutocomplete,
+    settings.autocompleteDebounceMs,
     settings.editorTabSize,
     tabId,
   ]);

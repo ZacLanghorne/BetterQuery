@@ -1,10 +1,48 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  clampAutocompleteDebounceMs,
+  type CompletionCancellationToken,
+  MONACO_DEFAULT_QUICK_SUGGESTIONS_DELAY_MS,
+  resolveQuickSuggestionsDelayMs,
+  waitForAutocompleteDebounce,
+} from "./bq-autocomplete-debounce";
 import {
   buildColumnSortText,
   detectCompletionContext,
   extractPrefetchableTables,
   extractReferencedTables,
 } from "./bq-sql-context";
+
+function createMockCancellationToken(initiallyCancelled = false) {
+  let cancelled = initiallyCancelled;
+  const listeners = new Set<() => void>();
+  const token: CompletionCancellationToken = {
+    get isCancellationRequested() {
+      return cancelled;
+    },
+    onCancellationRequested(listener: () => void) {
+      listeners.add(listener);
+      return {
+        dispose: () => {
+          listeners.delete(listener);
+        },
+      };
+    },
+  };
+  return {
+    token,
+    cancel() {
+      if (cancelled) return;
+      cancelled = true;
+      for (const listener of [...listeners]) {
+        listener();
+      }
+    },
+    listenerCount() {
+      return listeners.size;
+    },
+  };
+}
 
 describe("bq-autocomplete helpers", () => {
   it("extracts backticked BigQuery tables and optional aliases", () => {
@@ -134,6 +172,64 @@ describe("bq-autocomplete helpers", () => {
       kind: "alias_columns",
       alias: "u",
       prefix: "em",
+    });
+  });
+
+  describe("autocomplete debounce helpers", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("clamps debounce values and resolves Monaco quickSuggestionsDelay", () => {
+      expect(clampAutocompleteDebounceMs(0)).toBe(0);
+      expect(clampAutocompleteDebounceMs(-50)).toBe(0);
+      expect(clampAutocompleteDebounceMs(Number.NaN)).toBe(0);
+      expect(clampAutocompleteDebounceMs(undefined)).toBe(0);
+      expect(clampAutocompleteDebounceMs(149.6)).toBe(150);
+      expect(clampAutocompleteDebounceMs(5000)).toBe(2000);
+
+      expect(resolveQuickSuggestionsDelayMs(0)).toBe(
+        MONACO_DEFAULT_QUICK_SUGGESTIONS_DELAY_MS
+      );
+      expect(resolveQuickSuggestionsDelayMs(250)).toBe(250);
+      expect(resolveQuickSuggestionsDelayMs(5000)).toBe(2000);
+    });
+
+    it("resolves waitForAutocompleteDebounce immediately for 0ms or pre-cancelled tokens", async () => {
+      const active = createMockCancellationToken(false);
+      await expect(waitForAutocompleteDebounce(0, active.token)).resolves.toBe(
+        true
+      );
+      expect(active.listenerCount()).toBe(0);
+
+      const precancelled = createMockCancellationToken(true);
+      await expect(
+        waitForAutocompleteDebounce(300, precancelled.token)
+      ).resolves.toBe(false);
+      expect(precancelled.listenerCount()).toBe(0);
+    });
+
+    it("waits for debounce window and aborts cleanly if cancelled mid-wait", async () => {
+      vi.useFakeTimers();
+
+      const mock1 = createMockCancellationToken(false);
+      let settled1: boolean | null = null;
+      const p1 = waitForAutocompleteDebounce(300, mock1.token).then((v) => {
+        settled1 = v;
+        return v;
+      });
+      await vi.advanceTimersByTimeAsync(299);
+      expect(settled1).toBeNull();
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(p1).resolves.toBe(true);
+      expect(mock1.listenerCount()).toBe(0);
+
+      const mock2 = createMockCancellationToken(false);
+      const p2 = waitForAutocompleteDebounce(300, mock2.token);
+      await vi.advanceTimersByTimeAsync(100);
+      mock2.cancel();
+      await expect(p2).resolves.toBe(false);
+      expect(mock2.listenerCount()).toBe(0);
     });
   });
 });
