@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - "v*.*.*"
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -11,6 +13,7 @@ permissions:
 
 jobs:
   build-windows:
+    if: github.event_name != 'release'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -88,20 +91,39 @@ jobs:
           }
           $lines | Set-Content -Path "$outDir/SHA256SUMS.txt" -Encoding UTF8
 
-      - name: Publish GitHub Release
+      - name: Extract release notes from CHANGELOG.md
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $version = $tag.TrimStart('v', 'V')
+          $outDir = "dist-release"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $changelog = Get-Content -Raw -Path "CHANGELOG.md"
+          $escaped = [regex]::Escape($version)
+          $pattern = "(?ms)^##\s+\[$escaped\][^\r\n]*\r?\n(.*?)(?=^##\s+\[|\z)"
+          $m = [regex]::Match($changelog, $pattern)
+          if ($m.Success -and -not [string]::IsNullOrWhiteSpace($m.Groups[1].Value)) {
+            $body = $m.Groups[1].Value.Trim()
+          } else {
+            $body = "Release $tag"
+          }
+          $body | Set-Content -Path "$outDir/RELEASE_NOTES.md" -Encoding UTF8
+
+      - name: Create Draft GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          draft: true
+          body_path: dist-release/RELEASE_NOTES.md
           files: |
             dist-release/*.msi
             dist-release/*-setup.exe
             dist-release/*.msix
             dist-release/SHA256SUMS.txt
-          generate_release_notes: true
 
   publish-winget:
-    needs: build-windows
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'release' && github.event.action == 'published'
     runs-on: ubuntu-latest
     steps:
       - name: Check WinGet automation readiness

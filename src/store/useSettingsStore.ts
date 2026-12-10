@@ -42,6 +42,8 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   formatOnSave: false,
   restoreLastWorkspaceFolder: true,
   confirmCloseDirtyTab: true,
+  autoCheckUpdates: true,
+  skippedUpdateVersion: null,
   copilotEnabled: false,
   copilotInlineEnabled: true,
   copilotInlineTriggerMode: "auto",

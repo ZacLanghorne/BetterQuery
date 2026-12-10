@@ -105,6 +105,7 @@ export const tauriApi = {
   windowConfirmClose: () => invoke<void>("window_confirm_close"),
   appGetAboutInfo: () => invoke<AppAboutInfo>("app_get_about_info"),
   appCheckUpdate: () => invoke<UpdateCheckResult>("app_check_update"),
+  appLaunchWingetUpgrade: () => invoke<string>("app_launch_winget_upgrade"),
 
   dryRunQuery: (request: {
     sql: string;

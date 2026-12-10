@@ -53,6 +53,7 @@ import { useExplorerStore } from "./store/useExplorerStore";
 import { useFilesStore } from "./store/useFilesStore";
 import { useSettingsStore } from "./store/useSettingsStore";
 import { useToastStore } from "./store/useToastStore";
+import { useUpdateStore } from "./store/useUpdateStore";
 import { useWorkspaceStore } from "./store/useWorkspaceStore";
 
 export function App() {
@@ -150,6 +151,7 @@ export function App() {
   const draggingEditorSplitRef = useRef(false);
   const draggingSidebarRef = useRef(false);
   const restoredFolderRef = useRef(false);
+  const checkedUpdatesOnBootRef = useRef(false);
 
   useEffect(() => {
     void initAuth();
@@ -230,6 +232,13 @@ export function App() {
     settings.lastWorkspaceFolder,
     openFolder,
   ]);
+
+  // Run 24h-throttled background update check once settings load
+  useEffect(() => {
+    if (!settingsLoaded || checkedUpdatesOnBootRef.current) return;
+    checkedUpdatesOnBootRef.current = true;
+    void useUpdateStore.getState().runStartupCheck();
+  }, [settingsLoaded]);
 
   // Global keyboard shortcuts
   useEffect(() => {

@@ -77,6 +77,9 @@ export interface AppSettings {
   formatOnSave: boolean;
   restoreLastWorkspaceFolder: boolean;
   confirmCloseDirtyTab: boolean;
+  // Updates
+  autoCheckUpdates: boolean;
+  skippedUpdateVersion: string | null;
   // GitHub Copilot
   copilotEnabled: boolean;
   copilotInlineEnabled: boolean;
@@ -579,6 +582,8 @@ export interface QueryParameterInput {
   value: string;
 }
 
+export type InstallChannel = "msstore" | "unpackaged";
+
 export interface AppAboutInfo {
   version: string;
   platform: string;
@@ -587,6 +592,10 @@ export interface AppAboutInfo {
   releasesUrl: string;
   issuesUrl: string;
   privacyPolicyUrl: string;
+  installChannel: InstallChannel;
+  wingetPackageId: string;
+  wingetUpgradeCommand: string;
+  storeUrl: string | null;
 }
 
 export interface UpdateCheckResult {

@@ -156,6 +156,11 @@ pub struct AppSettings {
     pub restore_last_workspace_folder: bool,
     #[serde(default = "default_true")]
     pub confirm_close_dirty_tab: bool,
+    // Updates
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
     // GitHub Copilot
     #[serde(default)]
     pub copilot_enabled: bool,
@@ -209,6 +214,8 @@ impl Default for AppSettings {
             format_on_save: false,
             restore_last_workspace_folder: true,
             confirm_close_dirty_tab: true,
+            auto_check_updates: true,
+            skipped_update_version: None,
             copilot_enabled: false,
             copilot_inline_enabled: true,
             copilot_inline_trigger_mode: "auto".to_string(),
@@ -788,6 +795,8 @@ mod tests {
         .expect("explicit null json");
         assert_eq!(unlimited.default_row_limit, None);
         assert_eq!(unlimited.autocomplete_debounce_ms, 0);
+        assert!(unlimited.auto_check_updates);
+        assert_eq!(unlimited.skipped_update_version, None);
 
         let updated = save_settings(
             &db,
@@ -803,6 +812,8 @@ mod tests {
                 auto_capitalize_keywords: true,
                 auto_save_on_run: true,
                 formatter_comma_style: "leading".to_string(),
+                auto_check_updates: false,
+                skipped_update_version: Some("1.2.0".to_string()),
                 ..AppSettings::default()
             },
         )
@@ -814,6 +825,8 @@ mod tests {
         assert!(updated.auto_capitalize_keywords);
         assert!(updated.auto_save_on_run);
         assert_eq!(updated.formatter_comma_style, "leading");
+        assert!(!updated.auto_check_updates);
+        assert_eq!(updated.skipped_update_version.as_deref(), Some("1.2.0"));
 
         let loaded = get_settings(&db).expect("load settings");
         assert!((loaded.cost_per_tib_usd - 7.50).abs() < f64::EPSILON);
@@ -827,6 +840,8 @@ mod tests {
         assert!(loaded.auto_capitalize_keywords);
         assert!(loaded.auto_save_on_run);
         assert_eq!(loaded.formatter_comma_style, "leading");
+        assert!(!loaded.auto_check_updates);
+        assert_eq!(loaded.skipped_update_version.as_deref(), Some("1.2.0"));
 
         let clamped = save_settings(
             &db,

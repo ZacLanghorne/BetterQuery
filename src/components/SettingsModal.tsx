@@ -15,6 +15,7 @@ import {
   Search,
   ShieldCheck,
   Sparkles,
+  Terminal,
   Wand2,
   X,
 } from "lucide-react";
@@ -28,7 +29,7 @@ import {
 } from "../lib/bq-sql-formatter";
 import { buildChatModelPickerState } from "../lib/copilot-chat-parser";
 import { summarizeCopilotQuota } from "../lib/copilot-quota";
-import { normalizeIpcError, tauriApi } from "../lib/tauri-api";
+import { normalizeIpcError } from "../lib/tauri-api";
 import { useCopilotStore } from "../store/useCopilotStore";
 import {
   type CopilotInlineTriggerMode,
@@ -38,14 +39,13 @@ import {
   useSettingsStore,
 } from "../store/useSettingsStore";
 import { useToastStore } from "../store/useToastStore";
-import { useWorkspaceStore } from "../store/useWorkspaceStore";
+import { useUpdateStore } from "../store/useUpdateStore";
+import { isTabDirty, useWorkspaceStore } from "../store/useWorkspaceStore";
 import type {
-  AppAboutInfo,
   AppSettings,
   ColumnAutocompleteOrder,
   FormatterCommaStyle,
   SqlCaseStyle,
-  UpdateCheckResult,
 } from "../types/ipc";
 
 const GIB = 1024 ** 3;
@@ -265,13 +265,20 @@ export function SettingsModal({
   const [rowLimitPreset, setRowLimitPreset] = useState("200");
   const [customRowLimit, setCustomRowLimit] = useState("200");
   const [saving, setSaving] = useState(false);
+  const [copiedWingetCmd, setCopiedWingetCmd] = useState(false);
 
-  const [aboutInfo, setAboutInfo] = useState<AppAboutInfo | null>(null);
-  const [checkingUpdate, setCheckingUpdate] = useState(false);
-  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(
-    null
-  );
-  const [updateError, setUpdateError] = useState<string | null>(null);
+  const {
+    aboutInfo,
+    checking: checkingUpdate,
+    updateResult,
+    error: updateError,
+    launchingUpgrade,
+    loadAboutInfo,
+    checkForUpdates,
+    launchWingetUpgrade,
+  } = useUpdateStore();
+  const { tabs } = useWorkspaceStore();
+  const dirtyTabCount = tabs.filter(isTabDirty).length;
 
   const hydrateDraft = (source: AppSettings) => {
     setDraft({ ...DEFAULT_APP_SETTINGS, ...source });
@@ -325,10 +332,7 @@ export function SettingsModal({
         void loadCopilotQuota();
       }
     });
-    void tauriApi
-      .appGetAboutInfo()
-      .then((info) => setAboutInfo(info))
-      .catch(() => {});
+    void loadAboutInfo();
   }, [
     openModal,
     initialCategory,
@@ -336,6 +340,7 @@ export function SettingsModal({
     refreshCopilotStatus,
     loadCopilotModels,
     loadCopilotQuota,
+    loadAboutInfo,
   ]);
 
   useEffect(() => {
@@ -1167,13 +1172,41 @@ export function SettingsModal({
       category: "about",
       title: "Application Version",
       description: aboutInfo
-        ? `BetterQuery ${aboutInfo.version} running on ${aboutInfo.platform} (${aboutInfo.arch}).`
+        ? `BetterQuery ${aboutInfo.version} running on ${aboutInfo.platform} (${aboutInfo.arch}) · ${
+            aboutInfo.installChannel === "msstore"
+              ? "WinGet / Microsoft Store"
+              : "Standalone / WinGet"
+          }.`
         : "Installed BetterQuery build version and platform details.",
-      keywords: "about version build platform architecture",
+      keywords: "about version build platform architecture winget store",
       render: () => (
-        <span className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 font-mono-code text-xs text-zinc-100">
-          v{aboutInfo?.version ?? "—"}
-        </span>
+        <div className="flex items-center gap-1.5">
+          {aboutInfo && (
+            <span className="rounded-md border border-zinc-800 bg-zinc-900/70 px-2 py-1 text-[11px] text-zinc-400">
+              {aboutInfo.installChannel === "msstore"
+                ? "WinGet / Store"
+                : "Standalone"}
+            </span>
+          )}
+          <span className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 font-mono-code text-xs text-zinc-100">
+            v{aboutInfo?.version ?? "—"}
+          </span>
+        </div>
+      ),
+    },
+    {
+      id: "about-auto-check-updates",
+      category: "about",
+      title: "Auto-Check Updates on Startup",
+      description:
+        "Quietly check for a new BetterQuery release once every 24 hours when the app starts.",
+      keywords: "about update auto startup check winget",
+      render: () => (
+        <ToggleSwitch
+          checked={draft.autoCheckUpdates}
+          onChange={(v) => setField("autoCheckUpdates", v)}
+          label="Auto-Check Updates"
+        />
       ),
     },
     {
@@ -1182,25 +1215,12 @@ export function SettingsModal({
       title: "Check for Updates",
       description:
         "Query GitHub Releases on demand to see whether a newer BetterQuery version is published.",
-      keywords: "about update release check version github",
+      keywords: "about update release check version github winget",
       render: () => (
         <button
           type="button"
           disabled={checkingUpdate}
-          onClick={() => {
-            setCheckingUpdate(true);
-            setUpdateError(null);
-            void tauriApi
-              .appCheckUpdate()
-              .then((res) => {
-                setUpdateResult(res);
-                setCheckingUpdate(false);
-              })
-              .catch((err) => {
-                setUpdateError(normalizeIpcError(err).message);
-                setCheckingUpdate(false);
-              });
-          }}
+          onClick={() => void checkForUpdates({ manual: true })}
           className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
         >
           <RefreshCw
@@ -1650,11 +1670,11 @@ export function SettingsModal({
                 )}
 
                 {activeCategory === "about" && (updateResult || updateError) && (
-                  <div className="mt-4 space-y-2 rounded-lg border border-zinc-800 bg-zinc-900/50 p-3.5 text-xs">
+                  <div className="mt-4 space-y-2.5 rounded-lg border border-zinc-800 bg-zinc-900/50 p-3.5 text-xs">
                     {updateError ? (
                       <div className="text-rose-300">{updateError}</div>
                     ) : updateResult?.updateAvailable ? (
-                      <div className="space-y-2">
+                      <div className="space-y-2.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div>
                             <div className="font-medium text-emerald-300">
@@ -1667,25 +1687,98 @@ export function SettingsModal({
                                 : ""}
                             </div>
                           </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={launchingUpgrade}
+                              onClick={() => {
+                                void launchWingetUpgrade()
+                                  .then(() =>
+                                    showToast(
+                                      "Opened WinGet upgrade terminal. BetterQuery may close automatically while updating.",
+                                      "info",
+                                      5000
+                                    )
+                                  )
+                                  .catch((err) =>
+                                    showToast(
+                                      normalizeIpcError(err).message,
+                                      "error",
+                                      6000
+                                    )
+                                  );
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded bg-emerald-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                            >
+                              <Terminal className="h-3 w-3" />
+                              <span>
+                                {launchingUpgrade
+                                  ? "Launching..."
+                                  : "Upgrade with WinGet"}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  await openUrl(updateResult.releaseUrl);
+                                } catch {
+                                  window.open(
+                                    updateResult.releaseUrl,
+                                    "_blank",
+                                    "noopener,noreferrer"
+                                  );
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800"
+                            >
+                              <span>Open Release Page</span>
+                              <ExternalLink className="h-3 w-3" />
+                            </button>
+                          </div>
+                        </div>
+
+                        {dirtyTabCount > 0 && (
+                          <div className="rounded border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+                            {dirtyTabCount} unsaved file
+                            {dirtyTabCount === 1 ? "" : "s"} open — save your
+                            work before running WinGet upgrade.
+                          </div>
+                        )}
+
+                        <div className="flex items-center justify-between gap-2 rounded border border-zinc-800 bg-zinc-950/70 px-2.5 py-1.5">
+                          <code className="min-w-0 flex-1 truncate font-mono-code text-[11px] text-zinc-300">
+                            {aboutInfo?.wingetUpgradeCommand ??
+                              "winget upgrade --id 9PF8J6GW2Z0D --source msstore"}
+                          </code>
                           <button
                             type="button"
                             onClick={async () => {
-                              try {
-                                await openUrl(updateResult.releaseUrl);
-                              } catch {
-                                window.open(
-                                  updateResult.releaseUrl,
-                                  "_blank",
-                                  "noopener,noreferrer"
-                                );
-                              }
+                              const cmd =
+                                aboutInfo?.wingetUpgradeCommand ??
+                                "winget upgrade --id 9PF8J6GW2Z0D --source msstore";
+                              await navigator.clipboard.writeText(cmd);
+                              setCopiedWingetCmd(true);
+                              showToast(
+                                "Copied WinGet upgrade command",
+                                "success"
+                              );
+                              window.setTimeout(
+                                () => setCopiedWingetCmd(false),
+                                1800
+                              );
                             }}
-                            className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-emerald-500"
+                            className="inline-flex shrink-0 items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10px] font-medium text-zinc-200 hover:bg-zinc-800"
                           >
-                            <span>Open Release Page</span>
-                            <ExternalLink className="h-3 w-3" />
+                            {copiedWingetCmd ? (
+                              <Check className="h-3 w-3 text-emerald-400" />
+                            ) : (
+                              <Copy className="h-3 w-3 text-zinc-400" />
+                            )}
+                            <span>{copiedWingetCmd ? "Copied" : "Copy"}</span>
                           </button>
                         </div>
+
                         {updateResult.releaseNotes && (
                           <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap rounded border border-zinc-800 bg-zinc-950/70 p-2 text-[11px] leading-relaxed text-zinc-300">
                             {updateResult.releaseNotes}

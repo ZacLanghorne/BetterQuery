@@ -82,6 +82,7 @@ pub fn run() {
             commands::workspace::window_confirm_close,
             commands::workspace::app_get_about_info,
             commands::workspace::app_check_update,
+            commands::workspace::app_launch_winget_upgrade,
             commands::query::query_dry_run,
             commands::query::query_execute,
             commands::query::query_cancel,

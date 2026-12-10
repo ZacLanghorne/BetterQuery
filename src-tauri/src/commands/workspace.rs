@@ -4,6 +4,8 @@ use crate::db::workspace_repo::{
 };
 use crate::error::AppError;
 use crate::state::AppState;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -13,6 +15,9 @@ const ISSUES_URL: &str = "https://github.com/ZacLanghorne/BetterQuery/issues";
 const PRIVACY_URL: &str = "https://github.com/ZacLanghorne/BetterQuery/blob/main/PRIVACY.md";
 const LATEST_RELEASE_API_URL: &str =
     "https://api.github.com/repos/ZacLanghorne/BetterQuery/releases/latest";
+const MS_STORE_PRODUCT_ID: &str = "9PF8J6GW2Z0D";
+const MS_STORE_WEB_URL: &str = "https://apps.microsoft.com/detail/9PF8J6GW2Z0D";
+const WINGET_COMMUNITY_ID: &str = "BetterQuery.BetterQuery";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,6 +29,10 @@ pub struct AppAboutInfo {
     pub releases_url: String,
     pub issues_url: String,
     pub privacy_policy_url: String,
+    pub install_channel: String,
+    pub winget_package_id: String,
+    pub winget_upgrade_command: String,
+    pub store_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -145,6 +154,7 @@ pub async fn window_confirm_close(
 
 #[tauri::command]
 pub fn app_get_about_info() -> AppAboutInfo {
+    let channel = detect_install_channel();
     AppAboutInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
         platform: std::env::consts::OS.to_string(),
@@ -153,6 +163,159 @@ pub fn app_get_about_info() -> AppAboutInfo {
         releases_url: RELEASES_URL.to_string(),
         issues_url: ISSUES_URL.to_string(),
         privacy_policy_url: PRIVACY_URL.to_string(),
+        install_channel: channel.to_string(),
+        winget_package_id: winget_package_id_for_channel(channel).to_string(),
+        winget_upgrade_command: build_winget_display_command(channel),
+        store_url: if channel == "msstore" {
+            Some(MS_STORE_WEB_URL.to_string())
+        } else {
+            None
+        },
+    }
+}
+
+pub fn classify_package_family_name_result(win32_error: u32) -> &'static str {
+    // ERROR_SUCCESS (0) or ERROR_INSUFFICIENT_BUFFER (122) means process has an MSIX package identity.
+    if win32_error == 0 || win32_error == 122 {
+        "msstore"
+    } else {
+        "unpackaged"
+    }
+}
+
+pub fn winget_package_id_for_channel(channel: &str) -> &'static str {
+    if channel == "msstore" {
+        MS_STORE_PRODUCT_ID
+    } else {
+        WINGET_COMMUNITY_ID
+    }
+}
+
+pub fn build_winget_display_command(channel: &str) -> String {
+    if channel == "msstore" {
+        format!("winget upgrade --id {MS_STORE_PRODUCT_ID} --source msstore")
+    } else {
+        format!("winget upgrade --id {WINGET_COMMUNITY_ID}")
+    }
+}
+
+pub fn build_winget_powershell_script(channel: &str) -> String {
+    let display = build_winget_display_command(channel);
+    let exec_line = if channel == "msstore" {
+        format!(
+            "winget upgrade --id {MS_STORE_PRODUCT_ID} --source msstore --accept-package-agreements --accept-source-agreements"
+        )
+    } else {
+        format!(
+            "winget upgrade --id {WINGET_COMMUNITY_ID} --accept-package-agreements --accept-source-agreements"
+        )
+    };
+    format!(
+        "Write-Host 'BetterQuery Updater: running {display}' -ForegroundColor Cyan\n\
+         {exec_line}\n\
+         if ($LASTEXITCODE -eq 0) {{\n\
+           Write-Host 'BetterQuery upgrade finished. You may relaunch BetterQuery now.' -ForegroundColor Green\n\
+         }} else {{\n\
+           Write-Host \"WinGet exited with code $LASTEXITCODE. If WinGet or Microsoft Store is restricted by policy, download the latest release from {RELEASES_URL}\" -ForegroundColor Yellow\n\
+         }}"
+    )
+}
+
+pub fn encode_powershell_utf16le_base64(script: &str) -> String {
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    BASE64_STANDARD.encode(bytes)
+}
+
+#[cfg(windows)]
+fn detect_install_channel() -> &'static str {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentPackageFamilyName(
+            package_family_name_length: *mut u32,
+            package_family_name: *mut u16,
+        ) -> u32;
+    }
+    let mut len: u32 = 0;
+    let code = unsafe { GetCurrentPackageFamilyName(&mut len, std::ptr::null_mut()) };
+    classify_package_family_name_result(code)
+}
+
+#[cfg(not(windows))]
+fn detect_install_channel() -> &'static str {
+    "unpackaged"
+}
+
+#[cfg(windows)]
+fn has_winget_cli() -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    if let Ok(output) = Command::new("where.exe")
+        .arg("winget")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        if output.status.success() {
+            return true;
+        }
+    }
+
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let fallback = PathBuf::from(local_app_data)
+            .join("Microsoft")
+            .join("WindowsApps")
+            .join("winget.exe");
+        if fallback.is_file() {
+            return true;
+        }
+    }
+
+    false
+}
+
+#[tauri::command]
+pub fn app_launch_winget_upgrade() -> Result<String, AppError> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+        if !has_winget_cli() {
+            return Err(AppError::Config(
+                "WinGet (winget.exe) was not found on this machine. Please download the update from GitHub Releases or install App Installer."
+                    .to_string(),
+            ));
+        }
+
+        let channel = detect_install_channel();
+        let display = build_winget_display_command(channel);
+        let script = build_winget_powershell_script(channel);
+        let encoded = encode_powershell_utf16le_base64(&script);
+
+        Command::new("powershell.exe")
+            .args(["-NoLogo", "-NoExit", "-EncodedCommand", &encoded])
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn()
+            .map_err(|e| {
+                AppError::Internal(format!("Failed to launch WinGet upgrade terminal: {e}"))
+            })?;
+
+        Ok(display)
+    }
+
+    #[cfg(not(windows))]
+    {
+        Err(AppError::Config(
+            "WinGet upgrade is only supported on Windows.".to_string(),
+        ))
     }
 }
 
@@ -231,5 +394,43 @@ mod tests {
         assert!(!is_newer_semver("0.2.1", "v0.2.0"));
         assert!(!is_newer_semver("1.0.0", "v1.0.0-rc.1"));
         assert!(!is_newer_semver("0.2.0", "invalid"));
+    }
+
+    #[test]
+    fn classifies_install_channel_and_builds_winget_commands() {
+        assert_eq!(classify_package_family_name_result(0), "msstore");
+        assert_eq!(classify_package_family_name_result(122), "msstore");
+        assert_eq!(classify_package_family_name_result(15700), "unpackaged");
+
+        assert_eq!(winget_package_id_for_channel("msstore"), "9PF8J6GW2Z0D");
+        assert_eq!(
+            winget_package_id_for_channel("unpackaged"),
+            "BetterQuery.BetterQuery"
+        );
+
+        assert_eq!(
+            build_winget_display_command("msstore"),
+            "winget upgrade --id 9PF8J6GW2Z0D --source msstore"
+        );
+        assert_eq!(
+            build_winget_display_command("unpackaged"),
+            "winget upgrade --id BetterQuery.BetterQuery"
+        );
+
+        let script = build_winget_powershell_script("msstore");
+        assert!(script.contains(
+            "winget upgrade --id 9PF8J6GW2Z0D --source msstore --accept-package-agreements --accept-source-agreements"
+        ));
+        assert!(script.contains("$LASTEXITCODE"));
+
+        let encoded = encode_powershell_utf16le_base64("Write-Host 'hi'");
+        let decoded_bytes = BASE64_STANDARD.decode(encoded).expect("valid base64");
+        let (chunks, remainder) = decoded_bytes.as_chunks::<2>();
+        assert!(remainder.is_empty());
+        let u16_units: Vec<u16> = chunks
+            .iter()
+            .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
+            .collect();
+        assert_eq!(String::from_utf16(&u16_units).unwrap(), "Write-Host 'hi'");
     }
 }
