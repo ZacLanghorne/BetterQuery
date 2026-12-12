@@ -4,6 +4,7 @@ import {
   findMarkdownLinkAtPosition,
   findSqlMarkdownBlockAtOffset,
   findSqlMarkdownBlocks,
+  findTaskCheckboxColumn,
   isOffsetInsideSqlMarkdown,
 } from "./sql-markdown-blocks";
 
@@ -129,5 +130,44 @@ describe("sql-markdown-blocks", () => {
 
     expect(findMarkdownLinkAtPosition(sql, 2, 62)).toBeNull();
     expect(findMarkdownLinkAtPosition(sql, 4, 15)).toBeNull();
+  });
+
+  it("locates task checkbox columns for standard, indented, blockquote/callout, and single-line blocks", () => {
+    expect(findTaskCheckboxColumn("- [ ] todo", 0)).toBe(4);
+    expect(findTaskCheckboxColumn("    * [x] done", 2)).toBe(8);
+    expect(findTaskCheckboxColumn("  > - [ ] note task", 2)).toBe(8);
+    expect(findTaskCheckboxColumn("> > + [X] nested callout", 0)).toBe(8);
+    expect(findTaskCheckboxColumn("- [ ]", 0)).toBe(4);
+
+    const singleLine = "/*md - [ ] quick */";
+    const singleBlocks = findSqlMarkdownBlocks(singleLine);
+    expect(singleBlocks).toHaveLength(1);
+    const singleCol = findTaskCheckboxColumn(
+      singleLine,
+      singleBlocks[0].markdownLineColumnOffsets[0]
+    );
+    expect(singleCol).toBe(9);
+    expect(singleLine[singleCol! - 1]).toBe(" ");
+
+    const indentedSingle = "  /*md - [x] quick */";
+    const indBlocks = findSqlMarkdownBlocks(indentedSingle);
+    expect(indBlocks).toHaveLength(1);
+    const indCol = findTaskCheckboxColumn(
+      indentedSingle,
+      indBlocks[0].markdownLineColumnOffsets[0]
+    );
+    expect(indCol).toBe(11);
+    expect(indentedSingle[indCol! - 1]).toBe("x");
+
+    const singleEmpty = "/*md - [ ] */";
+    const emptyBlocks = findSqlMarkdownBlocks(singleEmpty);
+    const emptyCol = findTaskCheckboxColumn(
+      singleEmpty,
+      emptyBlocks[0].markdownLineColumnOffsets[0]
+    );
+    expect(emptyCol).toBe(9);
+
+    expect(findTaskCheckboxColumn("- plain item", 0)).toBeNull();
+    expect(findTaskCheckboxColumn("> [!NOTE]", 0)).toBeNull();
   });
 });

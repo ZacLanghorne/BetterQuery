@@ -9,6 +9,8 @@ import {
   Search,
   Star,
   TerminalSquare,
+  Trash2,
+  Zap,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import {
@@ -18,10 +20,10 @@ import {
   formatDurationMs,
 } from "../../lib/format";
 import { openSaveQueryFavouriteModal } from "../explorer/SaveQueryFavouriteModal";
-import { tauriApi } from "../../lib/tauri-api";
+import { normalizeIpcError, tauriApi } from "../../lib/tauri-api";
 import { useToastStore } from "../../store/useToastStore";
 import { useWorkspaceStore } from "../../store/useWorkspaceStore";
-import type { QueryHistoryEntry } from "../../types/ipc";
+import type { HistoryStatusFilter, QueryHistoryEntry } from "../../types/ipc";
 import {
   ContextMenu,
   type ContextMenuItem,
@@ -29,28 +31,67 @@ import {
 } from "../ui/ContextMenu";
 import { JobHistoryStatsModal } from "./JobHistoryStatsModal";
 
+const STATUS_FILTER_OPTIONS: { value: HistoryStatusFilter; label: string }[] = [
+  { value: "all", label: "All" },
+  { value: "success", label: "Success" },
+  { value: "error", label: "Failed" },
+  { value: "cached", label: "Cached" },
+  { value: "cancelled", label: "Cancelled" },
+];
+
 export function QueryHistoryTab() {
   const { createTab } = useWorkspaceStore();
   const { showToast } = useToastStore();
   const [entries, setEntries] = useState<QueryHistoryEntry[]>([]);
   const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<HistoryStatusFilter>("all");
   const [loading, setLoading] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
   const [statsOpen, setStatsOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
-  const loadHistory = useCallback(async (q: string) => {
-    setLoading(true);
-    try {
-      const list = await tauriApi.historyList(100, q);
-      setEntries(list);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const loadHistory = useCallback(
+    async (q: string, filter: HistoryStatusFilter) => {
+      setLoading(true);
+      try {
+        const list = await tauriApi.historyList(100, q, filter);
+        setEntries(list);
+      } finally {
+        setLoading(false);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
-    void loadHistory(search);
-  }, [loadHistory, search]);
+    void loadHistory(search, statusFilter);
+  }, [loadHistory, search, statusFilter]);
+
+  useEffect(() => {
+    if (!confirmClear) return;
+    const timer = window.setTimeout(() => setConfirmClear(false), 4000);
+    return () => window.clearTimeout(timer);
+  }, [confirmClear]);
+
+  const handleClearHistory = async () => {
+    setClearing(true);
+    try {
+      const deleted = await tauriApi.historyClear();
+      setEntries([]);
+      setConfirmClear(false);
+      showToast(
+        deleted > 0
+          ? `Cleared ${deleted.toLocaleString()} history entr${deleted === 1 ? "y" : "ies"}`
+          : "History is already empty",
+        "success"
+      );
+    } catch (err) {
+      showToast(normalizeIpcError(err).message, "error", 4000);
+    } finally {
+      setClearing(false);
+    }
+  };
 
   const handleOpenBigQueryJob = useCallback(async (item: QueryHistoryEntry) => {
     if (!item.jobId) return;
@@ -153,8 +194,8 @@ export function QueryHistoryTab() {
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex items-center gap-2 border-b border-zinc-800 bg-zinc-900/30 px-3 py-2">
-        <div className="relative max-w-sm flex-1">
+      <div className="flex flex-wrap items-center gap-2 border-b border-zinc-800 bg-zinc-900/30 px-3 py-2">
+        <div className="relative min-w-[180px] max-w-sm flex-1">
           <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-zinc-500" />
           <input
             type="text"
@@ -164,10 +205,26 @@ export function QueryHistoryTab() {
             className="w-full rounded-md border border-zinc-800 bg-zinc-950 py-1.5 pr-3 pl-8 text-xs text-zinc-200 placeholder:text-zinc-600 focus:border-sky-500 focus:outline-none"
           />
         </div>
+        <div className="inline-flex rounded-md border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
+          {STATUS_FILTER_OPTIONS.map((opt) => (
+            <button
+              key={opt.value}
+              type="button"
+              onClick={() => setStatusFilter(opt.value)}
+              className={`rounded px-2 py-1 font-medium transition ${
+                statusFilter === opt.value
+                  ? "bg-sky-600 text-white"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
         <button
           type="button"
           onClick={() => setStatsOpen(true)}
-          title="View daily GB processed, cost, and job stats"
+          title="View hourly & daily GB processed, cost, and job stats"
           className="flex items-center gap-1.5 rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 hover:border-sky-500/40 hover:bg-sky-500/10 hover:text-sky-200"
         >
           <BarChart3 className="h-3.5 w-3.5 text-sky-400" />
@@ -175,18 +232,52 @@ export function QueryHistoryTab() {
         </button>
         <button
           type="button"
-          onClick={() => void loadHistory(search)}
+          onClick={() => void loadHistory(search, statusFilter)}
           className="flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
         >
           <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
           <span>Refresh</span>
         </button>
+        {confirmClear ? (
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              disabled={clearing}
+              onClick={() => void handleClearHistory()}
+              className="flex items-center gap-1 rounded border border-rose-500/50 bg-rose-500/20 px-2.5 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/30 disabled:opacity-50"
+            >
+              <Trash2 className="h-3 w-3" />
+              <span>{clearing ? "Clearing..." : "Confirm clear?"}</span>
+            </button>
+            <button
+              type="button"
+              disabled={clearing}
+              onClick={() => setConfirmClear(false)}
+              className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-400 hover:text-zinc-200"
+            >
+              Cancel
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            disabled={clearing}
+            onClick={() => setConfirmClear(true)}
+            title="Clear all saved query history"
+            className="flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-400 hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-200 disabled:opacity-50"
+          >
+            <Trash2 className="h-3 w-3" />
+            <span>Clear</span>
+          </button>
+        )}
       </div>
 
       <div className="min-h-0 flex-1 overflow-auto divide-y divide-zinc-900">
         {entries.length === 0 ? (
           <div className="flex h-full items-center justify-center text-xs text-zinc-500">
-            No query runs recorded yet.
+            {search.trim().length > 0 || statusFilter !== "all"
+              ? "No query runs match the current filter."
+              : "No query runs recorded yet."}
           </div>
         ) : (
           entries.map((item) => (
@@ -216,6 +307,12 @@ export function QueryHistoryTab() {
                     <span className="text-zinc-400">
                       {formatBytes(item.bytesProcessed)} (
                       {formatCostUsd(item.estimatedCostUsd)})
+                    </span>
+                  )}
+                  {item.cacheHit && (
+                    <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                      <Zap className="h-2.5 w-2.5" />
+                      Cached
                     </span>
                   )}
                   {item.sessionId && (

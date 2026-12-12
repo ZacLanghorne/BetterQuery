@@ -29,6 +29,7 @@ import type {
   FileStatResult,
   FileWriteResult,
   FsEntry,
+  HistoryStatusFilter,
   InspectUploadFileRequest,
   OAuthClientConfig,
   ObjectInspectorDetail,
@@ -101,16 +102,23 @@ export const tauriApi = {
   tabSave: (tab: WorkspaceTab) => invoke<WorkspaceTab>("tab_save", { tab }),
   tabDelete: (tabId: string) => invoke<void>("tab_delete", { tabId }),
   tabsSetActive: (tabId: string) => invoke<void>("tabs_set_active", { tabId }),
-  historyList: (limit = 100, search?: string) =>
+  historyList: (
+    limit = 100,
+    search?: string,
+    statusFilter?: HistoryStatusFilter
+  ) =>
     invoke<QueryHistoryEntry[]>("history_list", {
       limit,
       search: search ?? null,
+      statusFilter:
+        statusFilter && statusFilter !== "all" ? statusFilter : null,
     }),
   historyStats: (days: number | null) =>
     invoke<QueryHistoryStats>("history_stats", {
       days,
       tzOffsetSecs: -new Date().getTimezoneOffset() * 60,
     }),
+  historyClear: () => invoke<number>("history_clear"),
   setWindowTheme: (theme: string) => invoke<void>("window_set_theme", { theme }),
   windowConfirmClose: () => invoke<void>("window_confirm_close"),
   appGetAboutInfo: () => invoke<AppAboutInfo>("app_get_about_info"),

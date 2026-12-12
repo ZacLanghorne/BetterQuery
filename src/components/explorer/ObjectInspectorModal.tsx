@@ -94,13 +94,29 @@ export function ObjectInspectorModal() {
   useEffect(() => {
     if (!currentTarget) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        closeObjectInspector();
+      if (e.key !== "Escape") return;
+      if (activeTab === "schema" && colSearch.length > 0) {
+        e.preventDefault();
+        setColSearch("");
+        return;
       }
+      if (inspectorStack.length > 1) {
+        e.preventDefault();
+        void popObjectInspector();
+        return;
+      }
+      closeObjectInspector();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [currentTarget, closeObjectInspector]);
+  }, [
+    currentTarget,
+    activeTab,
+    colSearch,
+    inspectorStack.length,
+    popObjectInspector,
+    closeObjectInspector,
+  ]);
 
   const expandablePaths = useMemo(
     () => collectExpandableColumnPaths(inspectorDetail?.columns ?? []),

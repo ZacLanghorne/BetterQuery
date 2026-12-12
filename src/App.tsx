@@ -249,6 +249,33 @@ export function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
+      if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        (e.key.toLowerCase() === "m" || e.code === "KeyM")
+      ) {
+        const target = e.target instanceof HTMLElement ? e.target : null;
+        const isNonEditorInput =
+          target !== null &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.isContentEditable) &&
+          !target.closest(".monaco-editor");
+        if (isNonEditorInput) return;
+        e.preventDefault();
+        const settingsState = useSettingsStore.getState();
+        const next = !settingsState.settings.editorRenderMarkdown;
+        void settingsState.updateSettings({
+          ...settingsState.settings,
+          editorRenderMarkdown: next,
+        });
+        useToastStore
+          .getState()
+          .showToast(`SQL Markdown: ${next ? "Rendered" : "Raw"}`, "info");
+        return;
+      }
       if (!(e.ctrlKey || e.metaKey)) return;
       const key = e.key.toLowerCase();
       if (key === "k") {

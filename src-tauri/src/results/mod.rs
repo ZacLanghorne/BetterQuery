@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 const MAX_BUFFERED_RESULTS: usize = 50;
 const MAX_DISTINCT_TRACKED: usize = 200_000;
+const MAX_MEDIAN_VALUES: usize = 500_000;
 const NULL_VALUE: Value = Value::Null;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -119,6 +120,8 @@ pub struct ColumnSelectionStats {
     pub distinct_truncated: bool,
     pub sum: Option<f64>,
     pub avg: Option<f64>,
+    pub median: Option<f64>,
+    pub std_dev: Option<f64>,
     pub min: Option<f64>,
     pub max: Option<f64>,
     pub column_total_sum: Option<f64>,
@@ -138,6 +141,8 @@ pub struct SelectionStatsResponse {
     pub distinct_truncated: bool,
     pub sum: Option<f64>,
     pub avg: Option<f64>,
+    pub median: Option<f64>,
+    pub std_dev: Option<f64>,
     pub min: Option<f64>,
     pub max: Option<f64>,
     pub column_total_sum: Option<f64>,
@@ -525,14 +530,22 @@ pub fn slice_buffered_result(
 struct NumericAccum {
     count: usize,
     sum: f64,
+    mean: f64,
+    m2: f64,
     min: Option<f64>,
     max: Option<f64>,
+    values: Vec<f64>,
+    values_truncated: bool,
 }
 
 impl NumericAccum {
     fn push(&mut self, v: f64) {
         self.count += 1;
         self.sum += v;
+        let delta = v - self.mean;
+        self.mean += delta / (self.count as f64);
+        let delta2 = v - self.mean;
+        self.m2 += delta * delta2;
         self.min = Some(match self.min {
             Some(cur) if cur <= v => cur,
             _ => v,
@@ -541,6 +554,14 @@ impl NumericAccum {
             Some(cur) if cur >= v => cur,
             _ => v,
         });
+        if !self.values_truncated {
+            if self.values.len() < MAX_MEDIAN_VALUES {
+                self.values.push(v);
+            } else {
+                self.values.clear();
+                self.values_truncated = true;
+            }
+        }
     }
 
     fn avg(&self) -> Option<f64> {
@@ -549,6 +570,33 @@ impl NumericAccum {
 
     fn sum_opt(&self) -> Option<f64> {
         (self.count > 0).then_some(self.sum)
+    }
+
+    fn std_dev(&self) -> Option<f64> {
+        if self.count < 2 {
+            return None;
+        }
+        Some((self.m2.max(0.0) / ((self.count - 1) as f64)).sqrt())
+    }
+
+    fn median(&mut self) -> Option<f64> {
+        if self.values_truncated || self.values.is_empty() {
+            return None;
+        }
+        let n = self.values.len();
+        let mid = n / 2;
+        if n % 2 == 1 {
+            let (_, med, _) = self.values.select_nth_unstable_by(mid, f64::total_cmp);
+            Some(*med)
+        } else {
+            let (lower, upper_min, _) = self.values.select_nth_unstable_by(mid, f64::total_cmp);
+            let lower_max = lower
+                .iter()
+                .copied()
+                .max_by(f64::total_cmp)
+                .unwrap_or(*upper_min);
+            Some((lower_max + *upper_min) / 2.0)
+        }
     }
 }
 
@@ -564,6 +612,8 @@ fn empty_selection_stats() -> SelectionStatsResponse {
         distinct_truncated: false,
         sum: None,
         avg: None,
+        median: None,
+        std_dev: None,
         min: None,
         max: None,
         column_total_sum: None,
@@ -717,15 +767,17 @@ pub fn compute_stats_for_buffered(
         if selected_rows == visible_rows {
             col_total_sums[offset_c] = col_nums[offset_c].sum_opt();
         } else {
-            let mut total_acc = NumericAccum::default();
+            let mut total_sum = 0.0_f64;
+            let mut total_count = 0usize;
             for v_row in 0..visible_rows {
                 let orig_idx = filtered_indices.as_ref().map_or(v_row, |v| v[v_row]);
                 let cell = resolve_row_value(&buffered.rows[orig_idx], *col_idx, field_path);
                 if let Some(num) = value_as_f64(cell) {
-                    total_acc.push(num);
+                    total_sum += num;
+                    total_count += 1;
                 }
             }
-            col_total_sums[offset_c] = total_acc.sum_opt();
+            col_total_sums[offset_c] = (total_count > 0).then_some(total_sum);
         }
     }
 
@@ -733,7 +785,8 @@ pub fn compute_stats_for_buffered(
         .into_iter()
         .enumerate()
         .map(|(offset_c, (col_idx, _, column_name, field_type))| {
-            let sel_sum = col_nums[offset_c].sum_opt();
+            let col_num = &mut col_nums[offset_c];
+            let sel_sum = col_num.sum_opt();
             let col_total = col_total_sums[offset_c];
             let pct_of_column_total = match (sel_sum, col_total) {
                 (Some(s), Some(t)) if t.abs() > 1e-12 => Some((s / t) * 100.0),
@@ -746,13 +799,15 @@ pub fn compute_stats_for_buffered(
                 total_cells: selected_rows,
                 non_null_count: col_non_null[offset_c],
                 null_count: col_null[offset_c],
-                numeric_count: col_nums[offset_c].count,
+                numeric_count: col_num.count,
                 distinct_count: col_distinct[offset_c].len(),
                 distinct_truncated: col_distinct_truncated[offset_c],
                 sum: sel_sum,
-                avg: col_nums[offset_c].avg(),
-                min: col_nums[offset_c].min,
-                max: col_nums[offset_c].max,
+                avg: col_num.avg(),
+                median: col_num.median(),
+                std_dev: col_num.std_dev(),
+                min: col_num.min,
+                max: col_num.max,
                 column_total_sum: col_total,
                 pct_of_column_total,
             }
@@ -767,6 +822,8 @@ pub fn compute_stats_for_buffered(
     } else {
         (None, None)
     };
+    let global_median = global_num.median();
+    let global_std_dev = global_num.std_dev();
 
     SelectionStatsResponse {
         selected_rows,
@@ -779,6 +836,8 @@ pub fn compute_stats_for_buffered(
         distinct_truncated: global_distinct_truncated,
         sum: global_num.sum_opt(),
         avg: global_num.avg(),
+        median: global_median,
+        std_dev: global_std_dev,
         min: global_num.min,
         max: global_num.max,
         column_total_sum,
@@ -1067,12 +1126,16 @@ mod tests {
         assert!(!stats.distinct_truncated);
         assert!((stats.sum.unwrap() - 122.5).abs() < 1e-9);
         assert!((stats.avg.unwrap() - 30.625).abs() < 1e-9);
+        assert!((stats.median.unwrap() - 12.5).abs() < 1e-9);
+        assert!((stats.std_dev.unwrap() - 2189.0625_f64.sqrt()).abs() < 1e-9);
         assert!((stats.min.unwrap() - (-2.5)).abs() < 1e-9);
         assert!((stats.max.unwrap() - 100.0).abs() < 1e-9);
         assert_eq!(stats.total_visible_rows, 5);
         assert!((stats.column_total_sum.unwrap() - 122.5).abs() < 1e-9);
         assert!((stats.pct_of_column_total.unwrap() - 100.0).abs() < 1e-9);
         assert_eq!(stats.per_column.len(), 1);
+        assert!((stats.per_column[0].median.unwrap() - 12.5).abs() < 1e-9);
+        assert!((stats.per_column[0].std_dev.unwrap() - 2189.0625_f64.sqrt()).abs() < 1e-9);
 
         // Partial selection across rows 0..=1 ("12.5" + 100 = 112.5 out of 122.5)
         let partial_stats = compute_stats_for_buffered(
@@ -1158,6 +1221,8 @@ mod tests {
         );
         assert_eq!(zero_stats.column_total_sum, Some(0.0));
         assert_eq!(zero_stats.pct_of_column_total, None);
+        assert_eq!(zero_stats.median, Some(5.0));
+        assert_eq!(zero_stats.std_dev, None);
     }
 
     #[test]
@@ -1280,6 +1345,8 @@ mod tests {
         assert_eq!(stats.selected_cols, 2);
         assert_eq!(stats.numeric_count, 3);
         assert!((stats.sum.unwrap() - (42.36 + 30.26 + 47.61)).abs() < 1e-6);
+        assert!((stats.median.unwrap() - 42.36).abs() < 1e-9);
+        assert!(stats.std_dev.is_some());
         assert_eq!(stats.per_column[0].column_name, "address.city");
         assert_eq!(stats.per_column[0].field_type, "STRING");
         assert_eq!(stats.per_column[1].column_name, "address.geo.lat");

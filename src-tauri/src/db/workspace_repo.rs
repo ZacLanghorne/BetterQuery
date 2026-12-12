@@ -1,6 +1,6 @@
 use crate::db::Database;
 use crate::error::AppError;
-use chrono::{DateTime, Duration, FixedOffset, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Duration, FixedOffset, NaiveDate, TimeZone, Timelike, Utc};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -323,6 +323,20 @@ pub struct DailyHistoryPoint {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HourlyHistoryPoint {
+    pub hour: u32,
+    pub label: String,
+    pub run_count: u64,
+    pub success_count: u64,
+    pub error_count: u64,
+    pub cache_hit_count: u64,
+    pub bytes_processed: i64,
+    pub bytes_billed: i64,
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProjectHistoryBreakdown {
     pub billing_project_id: String,
     pub run_count: u64,
@@ -342,6 +356,7 @@ pub struct QueryHistoryStats {
     pub all_time: HistoryWindowSummary,
     pub selected_range: HistoryWindowSummary,
     pub daily: Vec<DailyHistoryPoint>,
+    pub today_hourly: Vec<HourlyHistoryPoint>,
     pub by_project: Vec<ProjectHistoryBreakdown>,
     pub heaviest_queries: Vec<QueryHistoryEntry>,
 }
@@ -778,12 +793,25 @@ pub fn list_query_history(
     db: &Database,
     limit: usize,
     search: Option<&str>,
+    status_filter: Option<&str>,
 ) -> Result<Vec<QueryHistoryEntry>, AppError> {
     let capped = limit.clamp(1, 500) as i64;
     let pattern = search
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| format!("%{s}%"));
+
+    let (status_eq, cached_only): (Option<&str>, i64) = match status_filter
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("success") => (Some("success"), 0),
+        Some("error") => (Some("error"), 0),
+        Some("cancelled") => (Some("cancelled"), 0),
+        Some("cached") => (None, 1),
+        _ => (None, 0),
+    };
 
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
@@ -792,16 +820,28 @@ pub fn list_query_history(
                     cache_hit, estimated_cost_usd, row_count, started_at, finished_at
              FROM query_history
              WHERE (?1 IS NULL OR sql_text LIKE ?1 OR COALESCE(job_id, '') LIKE ?1)
+               AND (?2 IS NULL OR status = ?2)
+               AND (?3 = 0 OR cache_hit != 0)
              ORDER BY started_at DESC
-             LIMIT ?2",
+             LIMIT ?4",
         )?;
-        let rows = stmt.query_map(params![pattern, capped], row_to_history_entry)?;
+        let rows = stmt.query_map(
+            params![pattern, status_eq, cached_only, capped],
+            row_to_history_entry,
+        )?;
 
         let mut list = Vec::new();
         for item in rows {
             list.push(item?);
         }
         Ok(list)
+    })
+}
+
+pub fn clear_query_history(db: &Database) -> Result<usize, AppError> {
+    db.with_conn(|conn| {
+        let deleted = conn.execute("DELETE FROM query_history", [])?;
+        Ok(deleted)
     })
 }
 
@@ -916,6 +956,7 @@ pub fn get_query_history_stats_at(
         let mut selected_acc = WindowAccum::default();
 
         let mut daily_map: BTreeMap<NaiveDate, WindowAccum> = BTreeMap::new();
+        let mut hourly_buckets: [WindowAccum; 24] = std::array::from_fn(|_| WindowAccum::default());
         let mut project_map: HashMap<String, WindowAccum> = HashMap::new();
         let mut earliest_selected_date: Option<NaiveDate> = None;
 
@@ -969,6 +1010,20 @@ pub fn get_query_history_stats_at(
                     cache_hit,
                     cost_usd,
                 );
+                let local_dt = DateTime::from_timestamp(started_at, 0)
+                    .unwrap_or_else(Utc::now)
+                    .with_timezone(&offset);
+                if local_dt.date_naive() == today_date {
+                    let hr = (local_dt.hour() as usize).min(23);
+                    hourly_buckets[hr].push(
+                        &status,
+                        elapsed_ms,
+                        bytes_processed,
+                        bytes_billed,
+                        cache_hit,
+                        cost_usd,
+                    );
+                }
             }
             if started_at >= last_7_start {
                 last_7_acc.push(
@@ -1065,6 +1120,22 @@ pub fn get_query_history_stats_at(
             cursor += Duration::days(1);
         }
 
+        let today_hourly: Vec<HourlyHistoryPoint> = hourly_buckets
+            .iter()
+            .enumerate()
+            .map(|(hr, acc)| HourlyHistoryPoint {
+                hour: hr as u32,
+                label: format!("{hr:02}:00"),
+                run_count: acc.run_count,
+                success_count: acc.success_count,
+                error_count: acc.error_count,
+                cache_hit_count: acc.cache_hit_count,
+                bytes_processed: acc.total_bytes_processed,
+                bytes_billed: acc.total_bytes_billed,
+                cost_usd: acc.total_cost_usd,
+            })
+            .collect();
+
         let mut by_project: Vec<ProjectHistoryBreakdown> = project_map
             .into_iter()
             .map(|(billing_project_id, acc)| ProjectHistoryBreakdown {
@@ -1107,6 +1178,7 @@ pub fn get_query_history_stats_at(
             all_time: all_time_acc.finish(),
             selected_range: selected_acc.finish(),
             daily,
+            today_hourly,
             by_project,
             heaviest_queries,
         })
@@ -1306,7 +1378,7 @@ mod tests {
         )
         .expect("insert history");
 
-        let found = list_query_history(&db, 50, Some("users")).expect("search history");
+        let found = list_query_history(&db, 50, Some("users"), None).expect("search history");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].session_id.as_deref(), Some("sess_1"));
     }
@@ -1420,6 +1492,12 @@ mod tests {
         assert_eq!(stats_7d.daily.len(), 7);
         assert_eq!(stats_7d.daily.last().unwrap().date, "2026-06-15");
         assert_eq!(stats_7d.daily.last().unwrap().bytes_processed, 2_000_000_000);
+        assert_eq!(stats_7d.today_hourly.len(), 24);
+        assert_eq!(stats_7d.today_hourly[13].label, "13:00");
+        assert_eq!(stats_7d.today_hourly[13].run_count, 2);
+        assert_eq!(stats_7d.today_hourly[13].cache_hit_count, 1);
+        assert_eq!(stats_7d.today_hourly[13].bytes_processed, 2_000_000_000);
+        assert_eq!(stats_7d.today_hourly[0].run_count, 0);
         assert_eq!(stats_7d.by_project.len(), 2);
         assert_eq!(stats_7d.by_project[0].billing_project_id, "proj-a");
         assert_eq!(stats_7d.heaviest_queries[0].job_id.as_deref(), Some("job_0"));
@@ -1429,5 +1507,71 @@ mod tests {
         assert_eq!(stats_all.by_project.len(), 3);
         assert_eq!(stats_all.by_project[0].billing_project_id, "proj-c");
         assert_eq!(stats_all.heaviest_queries[0].job_id.as_deref(), Some("job_4"));
+    }
+
+    #[test]
+    fn filters_and_clears_query_history() {
+        let db = Database::open_in_memory().expect("db");
+        let rows = [
+            ("job_ok", "SELECT * FROM orders", "success", false, 100),
+            ("job_cached", "SELECT * FROM cached_users", "success", true, 200),
+            ("job_err", "SELECT * FROM broken_orders", "error", false, 300),
+            ("job_cancel", "SELECT * FROM slow_orders", "cancelled", false, 400),
+        ];
+
+        for (job_id, sql, status, cache_hit, ts) in rows {
+            insert_query_history(
+                &db,
+                &QueryHistoryInsert {
+                    profile_id: None,
+                    tab_id: None,
+                    job_id: Some(job_id.into()),
+                    billing_project_id: "proj-test".into(),
+                    location: Some("US".into()),
+                    session_id: None,
+                    sql_text: sql.into(),
+                    status: status.into(),
+                    error_message: None,
+                    elapsed_ms: 50,
+                    bytes_processed: Some(1024),
+                    bytes_billed: Some(1024),
+                    cache_hit,
+                    estimated_cost_usd: Some(0.0),
+                    row_count: Some(1),
+                    started_at: ts,
+                    finished_at: ts + 1,
+                },
+            )
+            .expect("insert history row");
+        }
+
+        assert_eq!(
+            list_query_history(&db, 50, None, Some("all")).unwrap().len(),
+            4
+        );
+        assert_eq!(
+            list_query_history(&db, 50, None, Some("success")).unwrap().len(),
+            2
+        );
+
+        let errs = list_query_history(&db, 50, None, Some("error")).unwrap();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].job_id.as_deref(), Some("job_err"));
+
+        let cancelled = list_query_history(&db, 50, None, Some("cancelled")).unwrap();
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].job_id.as_deref(), Some("job_cancel"));
+
+        let cached = list_query_history(&db, 50, None, Some("cached")).unwrap();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].job_id.as_deref(), Some("job_cached"));
+
+        let combined = list_query_history(&db, 50, Some("orders"), Some("error")).unwrap();
+        assert_eq!(combined.len(), 1);
+        assert_eq!(combined[0].job_id.as_deref(), Some("job_err"));
+
+        let deleted = clear_query_history(&db).expect("clear history");
+        assert_eq!(deleted, 4);
+        assert!(list_query_history(&db, 50, None, None).unwrap().is_empty());
     }
 }

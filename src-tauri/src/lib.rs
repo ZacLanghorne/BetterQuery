@@ -79,6 +79,7 @@ pub fn run() {
             commands::workspace::tabs_set_active,
             commands::workspace::history_list,
             commands::workspace::history_stats,
+            commands::workspace::history_clear,
             commands::workspace::window_set_theme,
             commands::workspace::window_confirm_close,
             commands::workspace::app_get_about_info,

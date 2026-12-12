@@ -417,3 +417,22 @@ export function findMarkdownLinkAtPosition(
   }
   return null;
 }
+
+/**
+ * Finds the 1-based Monaco column of the checkbox character (` ` / `x` / `X`)
+ * for a task list line starting at `markdownColOffset`. Supports optional blockquote
+ * prefixes (`> `) and single-line closing delimiters (`*\/`).
+ */
+export function findTaskCheckboxColumn(
+  rawLine: string,
+  markdownColOffset: number
+): number | null {
+  const safeOffset = Math.max(0, Math.min(rawLine.length, markdownColOffset));
+  const slice = rawLine.slice(safeOffset);
+  const match =
+    /^((?:\s*>\s*)*\s*[-*+]\s+\[)([ xX])(\](?:\s+.*|\s*\*\/.*|\s*$))/.exec(
+      slice
+    );
+  if (!match) return null;
+  return safeOffset + match[1].length + 1;
+}

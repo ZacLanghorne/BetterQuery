@@ -19,7 +19,6 @@ import {
 import { normalizeIpcError, tauriApi } from "../../lib/tauri-api";
 import { useWorkspaceStore } from "../../store/useWorkspaceStore";
 import type {
-  DailyHistoryPoint,
   HistoryWindowSummary,
   QueryHistoryStats,
 } from "../../types/ipc";
@@ -31,6 +30,18 @@ interface JobHistoryStatsModalProps {
 
 type ChartMetric = "bytes" | "cost" | "runs";
 
+interface ChartBarPoint {
+  key: string;
+  axisLabel: string;
+  tooltipLabel: string;
+  runCount: number;
+  successCount: number;
+  errorCount: number;
+  cacheHitCount: number;
+  bytesProcessed: number;
+  costUsd: number;
+}
+
 const RANGE_OPTIONS: { label: string; days: number | null }[] = [
   { label: "Today", days: 1 },
   { label: "7 Days", days: 7 },
@@ -39,7 +50,10 @@ const RANGE_OPTIONS: { label: string; days: number | null }[] = [
   { label: "All Time", days: null },
 ];
 
-function metricValue(point: DailyHistoryPoint, metric: ChartMetric): number {
+function metricValue(
+  point: { bytesProcessed: number; costUsd: number; runCount: number },
+  metric: ChartMetric
+): number {
   switch (metric) {
     case "cost":
       return point.costUsd;
@@ -79,7 +93,7 @@ export function JobHistoryStatsModal({
   const [stats, setStats] = useState<QueryHistoryStats | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [hoveredDay, setHoveredDay] = useState<DailyHistoryPoint | null>(null);
+  const [hoveredBar, setHoveredBar] = useState<ChartBarPoint | null>(null);
 
   const loadStats = useCallback(async (days: number | null) => {
     setLoading(true);
@@ -96,6 +110,7 @@ export function JobHistoryStatsModal({
 
   useEffect(() => {
     if (!open) return;
+    setHoveredBar(null);
     void loadStats(rangeDays);
   }, [open, rangeDays, loadStats]);
 
@@ -108,13 +123,43 @@ export function JobHistoryStatsModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, onClose]);
 
-  const maxDailyMetric = useMemo(() => {
-    if (!stats || stats.daily.length === 0) return 0;
-    return stats.daily.reduce(
+  const isHourly = rangeDays === 1;
+
+  const chartPoints = useMemo<ChartBarPoint[]>(() => {
+    if (!stats) return [];
+    if (isHourly) {
+      return stats.todayHourly.map((h) => ({
+        key: `hr-${h.hour}`,
+        axisLabel: h.label,
+        tooltipLabel: `Today ${h.label}–${String(h.hour).padStart(2, "0")}:59`,
+        runCount: h.runCount,
+        successCount: h.successCount,
+        errorCount: h.errorCount,
+        cacheHitCount: h.cacheHitCount,
+        bytesProcessed: h.bytesProcessed,
+        costUsd: h.costUsd,
+      }));
+    }
+    return stats.daily.map((d) => ({
+      key: d.date,
+      axisLabel: formatShortDate(d.date),
+      tooltipLabel: d.date,
+      runCount: d.runCount,
+      successCount: d.successCount,
+      errorCount: d.errorCount,
+      cacheHitCount: d.cacheHitCount,
+      bytesProcessed: d.bytesProcessed,
+      costUsd: d.costUsd,
+    }));
+  }, [stats, isHourly]);
+
+  const maxChartMetric = useMemo(() => {
+    if (chartPoints.length === 0) return 0;
+    return chartPoints.reduce(
       (max, p) => Math.max(max, metricValue(p, metric)),
       0
     );
-  }, [stats, metric]);
+  }, [chartPoints, metric]);
 
   const maxProjectBytes = useMemo(() => {
     if (!stats || stats.byProject.length === 0) return 0;
@@ -309,17 +354,21 @@ export function JobHistoryStatsModal({
                 </div>
               )}
 
-              {/* Daily Trend Chart */}
+              {/* Usage Trend Chart (Hourly Today / Daily Multi-Day) */}
               <div className="rounded-lg border border-zinc-800 bg-zinc-900/30 p-3.5">
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="font-semibold text-zinc-100">
-                      Daily Usage Over Time
+                      {isHourly ? "Hourly Usage Today" : "Daily Usage Over Time"}
                     </div>
                     <div className="text-[11px] text-zinc-500">
-                      {hoveredDay
-                        ? `${hoveredDay.date}: ${formatBytes(hoveredDay.bytesProcessed)} · ${formatCostUsd(hoveredDay.costUsd)} · ${hoveredDay.runCount} run${hoveredDay.runCount === 1 ? "" : "s"}${hoveredDay.cacheHitCount > 0 ? ` (${hoveredDay.cacheHitCount} cached)` : ""}${hoveredDay.errorCount > 0 ? ` · ${hoveredDay.errorCount} failed` : ""}`
-                        : `Showing ${stats.daily.length} day${stats.daily.length === 1 ? "" : "s"} · Hover a bar for daily breakdown`}
+                      {hoveredBar
+                        ? `${hoveredBar.tooltipLabel}: ${formatBytes(hoveredBar.bytesProcessed)} · ${formatCostUsd(hoveredBar.costUsd)} · ${hoveredBar.runCount} run${hoveredBar.runCount === 1 ? "" : "s"}${hoveredBar.cacheHitCount > 0 ? ` (${hoveredBar.cacheHitCount} cached)` : ""}${hoveredBar.errorCount > 0 ? ` · ${hoveredBar.errorCount} failed` : ""}`
+                        : isHourly
+                          ? "24-hour breakdown (local time) · Hover a bar for hourly details"
+                          : rangeDays === null && stats.daily.length >= 90
+                            ? `Showing last ${stats.daily.length} days (All Time totals above) · Hover a bar for daily breakdown`
+                            : `Showing ${stats.daily.length} day${stats.daily.length === 1 ? "" : "s"} · Hover a bar for daily breakdown`}
                     </div>
                   </div>
                   <div className="inline-flex rounded-md border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]">
@@ -346,25 +395,29 @@ export function JobHistoryStatsModal({
                   </div>
                 </div>
 
-                {stats.daily.length === 0 || maxDailyMetric === 0 ? (
+                {chartPoints.length === 0 || maxChartMetric === 0 ? (
                   <div className="flex h-36 items-center justify-center rounded border border-dashed border-zinc-800 text-[11px] text-zinc-500">
                     No {metric === "runs" ? "query runs" : "processed bytes"} recorded in this timeframe.
                   </div>
                 ) : (
                   <div>
-                    <div className="flex h-36 items-end gap-1 border-b border-zinc-800 pb-1">
-                      {stats.daily.map((point) => {
+                    <div
+                      className={`flex h-36 items-end gap-1 border-b border-zinc-800 pb-1 ${
+                        chartPoints.length <= 3 ? "justify-center" : ""
+                      }`}
+                    >
+                      {chartPoints.map((point) => {
                         const val = metricValue(point, metric);
                         const pct =
-                          maxDailyMetric > 0 ? (val / maxDailyMetric) * 100 : 0;
+                          maxChartMetric > 0 ? (val / maxChartMetric) * 100 : 0;
                         const heightPct = val > 0 ? Math.max(4, pct) : 0;
                         return (
                           <div
-                            key={point.date}
-                            onMouseEnter={() => setHoveredDay(point)}
-                            onMouseLeave={() => setHoveredDay(null)}
-                            title={`${point.date}: ${formatMetricValue(val, metric)} (${point.runCount} runs)`}
-                            className="group flex h-full min-w-[4px] flex-1 flex-col justify-end"
+                            key={point.key}
+                            onMouseEnter={() => setHoveredBar(point)}
+                            onMouseLeave={() => setHoveredBar(null)}
+                            title={`${point.tooltipLabel}: ${formatMetricValue(val, metric)} (${point.runCount} runs)`}
+                            className="group flex h-full min-w-[4px] max-w-20 flex-1 flex-col justify-end"
                           >
                             <div
                               style={{ height: `${heightPct}%` }}
@@ -381,17 +434,33 @@ export function JobHistoryStatsModal({
                         );
                       })}
                     </div>
-                    <div className="mt-1 flex items-center justify-between font-mono-code text-[10px] text-zinc-500">
-                      <span>{formatShortDate(stats.daily[0].date)}</span>
-                      <span>
-                        Peak: {formatMetricValue(maxDailyMetric, metric)}
-                      </span>
-                      <span>
-                        {formatShortDate(
-                          stats.daily[stats.daily.length - 1].date
-                        )}
-                      </span>
-                    </div>
+                    {isHourly ? (
+                      <div className="mt-1 flex items-center justify-between font-mono-code text-[10px] text-zinc-500">
+                        <span>00:00</span>
+                        <span>12:00</span>
+                        <span>
+                          Peak: {formatMetricValue(maxChartMetric, metric)}
+                        </span>
+                        <span>23:00</span>
+                      </div>
+                    ) : chartPoints.length === 1 ? (
+                      <div className="mt-1 flex items-center justify-between font-mono-code text-[10px] text-zinc-500">
+                        <span>Today ({chartPoints[0].axisLabel})</span>
+                        <span>
+                          Peak: {formatMetricValue(maxChartMetric, metric)}
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="mt-1 flex items-center justify-between font-mono-code text-[10px] text-zinc-500">
+                        <span>{chartPoints[0].axisLabel}</span>
+                        <span>
+                          Peak: {formatMetricValue(maxChartMetric, metric)}
+                        </span>
+                        <span>
+                          {chartPoints[chartPoints.length - 1].axisLabel}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

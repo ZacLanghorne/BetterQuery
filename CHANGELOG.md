@@ -4,6 +4,23 @@ All notable changes to BetterQuery are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-12
+
+### Added
+- **Direct Data Uploader (CSV, TSV, Excel, Parquet)**: Stream local CSV, TSV, Excel (`.xlsx`/`.xls`/`.xlsb` with worksheet picker and header toggle), and Apache Parquet files directly to BigQuery via resumable upload into either permanent tables (auto-resolving target dataset location) or `_SESSION` temporary tables (with automatic 0-byte session bootstrapping), live progress/cancellation, and OS drag-and-drop support.
+- **Plain-Text Inline SQL Markdown Rendering (`/*md ... */`)**: Render standalone `/*md ... */` comment blocks as live interactive Markdown cards (headings, tables, fenced code, GitHub callouts, clickable links, and toggleable task-list checkboxes) while keeping scripts 100% plain-text valid BigQuery SQL. Clicking anywhere in a card places the editor cursor at the exact source line/column; supports `Ctrl+Shift+M` insert/wrap, `/*md` + `Enter` auto-close, `Esc` to collapse, global `Alt+M` toggle, **Settings → Editor** toggle, formatter preservation, and SQL autocomplete suppression inside notes.
+- **Job History Usage & Spend Stats + History Filters**: Added a **Stats** modal in the History tab displaying Today / 7d / 30d / 90d / All Time processed bytes, billed bytes, estimated USD spend, cache-hit/success rates, an interactive **Hourly Usage Today** (`00:00`–`23:00`) and multi-day trend chart, billing project breakdown, and top heaviest queries with 1-click **Open**. Added status/cache filter chips (`All`, `Success`, `Failed`, `Cached`, `Cancelled`), `Cached` badges, and a 2-step **Clear** history action in the History tab.
+- **Expanded Calculations Drawer Metrics**: Added **Median** (50th percentile), **Std Dev** (sample `STDEV.S`), **`% of Column Total`** (respecting active grid filters), and **`% of Rows`** to the results grid Calculations drawer and clipboard summary.
+- **Object Inspector Expandable `STRUCT` Tree & Parent-Preserving Filter**: Made `STRUCT`/`RECORD` columns collapsible/expandable with child counts and **Expand all / Collapse all** controls; filtering columns now returns matching nested fields alongside their full ancestor `STRUCT` hierarchy, and `Escape` steps cleanly through clearing search → stepping back in inspection history → closing.
+
+### Changed
+- **Blank Startup Editor**: Removed the default sample query so fresh workspaces open cleanly to an empty `Query 1` editor tab.
+
+### Fixed
+- **GitHub Copilot Explanatory SQL Rendering**: Prevented Copilot Chat from turning purely explanatory/illustrative SQL blocks into editable Diff Proposals when no `-- betterquery-edit:` target is requested, and aligned proposal lookups by segment index.
+- **Cross-Region Permanent Uploads & Excel Sheet Switching**: Allowed the backend to resolve target dataset regions when uploading permanent tables across regions, and preserved the Excel **First row is header** preview option when switching sheets.
+- **SQL Markdown Checkbox Toggling**: Fixed checkbox toggling inside blockquotes, GitHub callouts, and single-line `/*md ... */` blocks.
+
 ## [1.1.0] - 2026-12-10
 
 ### Added

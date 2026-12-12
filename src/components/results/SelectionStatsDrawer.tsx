@@ -43,6 +43,8 @@ export function SelectionStatsDrawer({
           ]
         : []),
       `Average: ${formatStatNumber(stats.avg)}`,
+      `Median: ${formatStatNumber(stats.median)}`,
+      `Std Dev (Sample): ${formatStatNumber(stats.stdDev)}`,
       `Min: ${formatStatNumber(stats.min)}`,
       `Max: ${formatStatNumber(stats.max)}`,
     ];
@@ -93,6 +95,8 @@ export function SelectionStatsDrawer({
             Select cells in the results grid to see live calculations (
             <span className="text-zinc-200">SUM</span>,{" "}
             <span className="text-zinc-200">AVERAGE</span>,{" "}
+            <span className="text-zinc-200">MEDIAN</span>,{" "}
+            <span className="text-zinc-200">STD DEV</span>,{" "}
             <span className="text-zinc-200">MIN</span>,{" "}
             <span className="text-zinc-200">MAX</span>, counts). Use click &amp;
             drag, <code className="text-zinc-300">Shift+Arrow</code>, or{" "}
@@ -124,10 +128,39 @@ export function SelectionStatsDrawer({
               ) : (
                 <div className="grid grid-cols-2 gap-2">
                   {[
-                    { label: "SUM", raw: stats.sum },
-                    { label: "AVERAGE", raw: stats.avg },
-                    { label: "MIN", raw: stats.min },
-                    { label: "MAX", raw: stats.max },
+                    {
+                      label: "SUM",
+                      raw: stats.sum,
+                      title: "Click to copy exact value",
+                    },
+                    {
+                      label: "AVERAGE",
+                      raw: stats.avg,
+                      title: "Click to copy exact value",
+                    },
+                    {
+                      label: "MEDIAN",
+                      raw: stats.median,
+                      title: "Median (50th percentile) — click to copy exact value",
+                    },
+                    {
+                      label: "STD DEV",
+                      raw: stats.stdDev,
+                      title:
+                        stats.stdDev !== null
+                          ? "Sample standard deviation (STDEV.S) — click to copy exact value"
+                          : "Requires at least 2 numeric values",
+                    },
+                    {
+                      label: "MIN",
+                      raw: stats.min,
+                      title: "Click to copy exact value",
+                    },
+                    {
+                      label: "MAX",
+                      raw: stats.max,
+                      title: "Click to copy exact value",
+                    },
                   ].map((item) => {
                     const formatted = formatStatNumber(item.raw);
                     return (
@@ -141,8 +174,8 @@ export function SelectionStatsDrawer({
                             item.raw !== null ? String(item.raw) : formatted
                           )
                         }
-                        title="Click to copy exact value"
-                        className="group rounded-lg border border-zinc-800 bg-zinc-900/50 p-2 text-left transition hover:border-zinc-700 hover:bg-zinc-900"
+                        title={item.title}
+                        className="group rounded-lg border border-zinc-800 bg-zinc-900/50 p-2 text-left transition hover:border-zinc-700 hover:bg-zinc-900 disabled:opacity-60"
                       >
                         <div className="flex items-center justify-between text-[10px] text-zinc-500">
                           <span>{item.label}</span>
@@ -241,6 +274,14 @@ export function SelectionStatsDrawer({
                           <div className="truncate text-zinc-300">
                             <span className="text-zinc-500">AVG </span>
                             {formatStatNumber(col.avg)}
+                          </div>
+                          <div className="truncate text-zinc-300">
+                            <span className="text-zinc-500">MED </span>
+                            {formatStatNumber(col.median)}
+                          </div>
+                          <div className="truncate text-zinc-300">
+                            <span className="text-zinc-500">SD </span>
+                            {formatStatNumber(col.stdDev)}
                           </div>
                           <div className="truncate text-zinc-300">
                             <span className="text-zinc-500">MIN </span>

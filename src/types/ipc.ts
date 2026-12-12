@@ -139,8 +139,27 @@ export interface HistoryWindowSummary {
   avgElapsedMs: number;
 }
 
+export type HistoryStatusFilter =
+  | "all"
+  | "success"
+  | "error"
+  | "cancelled"
+  | "cached";
+
 export interface DailyHistoryPoint {
   date: string;
+  runCount: number;
+  successCount: number;
+  errorCount: number;
+  cacheHitCount: number;
+  bytesProcessed: number;
+  bytesBilled: number;
+  costUsd: number;
+}
+
+export interface HourlyHistoryPoint {
+  hour: number;
+  label: string;
   runCount: number;
   successCount: number;
   errorCount: number;
@@ -167,6 +186,7 @@ export interface QueryHistoryStats {
   allTime: HistoryWindowSummary;
   selectedRange: HistoryWindowSummary;
   daily: DailyHistoryPoint[];
+  todayHourly: HourlyHistoryPoint[];
   byProject: ProjectHistoryBreakdown[];
   heaviestQueries: QueryHistoryEntry[];
 }
@@ -263,6 +283,8 @@ export interface ColumnSelectionStats {
   distinctTruncated: boolean;
   sum: number | null;
   avg: number | null;
+  median: number | null;
+  stdDev: number | null;
   min: number | null;
   max: number | null;
   columnTotalSum: number | null;
@@ -280,6 +302,8 @@ export interface SelectionStatsResponse {
   distinctTruncated: boolean;
   sum: number | null;
   avg: number | null;
+  median: number | null;
+  stdDev: number | null;
   min: number | null;
   max: number | null;
   columnTotalSum: number | null;

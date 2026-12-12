@@ -4,6 +4,7 @@ import { BIGQUERY_LANGUAGE_ID } from "../../lib/bq-sql-language";
 import {
   blockIntersectsLineRange,
   findSqlMarkdownBlocks,
+  findTaskCheckboxColumn,
   type SqlMarkdownBlock,
 } from "../../lib/sql-markdown-blocks";
 import {
@@ -467,9 +468,9 @@ export function SqlMarkdownLiveBlocks({
         return;
       }
       const lineText = model.getLineContent(modelLine);
-      const match = /^(\s*[-*+]\s+\[)([ xX])(\]\s+.*)$/.exec(lineText);
-      if (!match) return;
-      const bracketCol = match[1].length + 1;
+      const baseOffset = block.markdownLineColumnOffsets[lineIndex] ?? 0;
+      const bracketCol = findTaskCheckboxColumn(lineText, baseOffset);
+      if (bracketCol === null) return;
       const range = new monaco.Range(
         modelLine,
         bracketCol,

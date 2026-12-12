@@ -475,7 +475,13 @@ export function UploadDataModal() {
   const handleSheetChange = (nextSheet: string) => {
     setSheetName(nextSheet);
     if (filePath) {
-      void runInspect(filePath, { sheet: nextSheet });
+      void runInspect(filePath, {
+        sheet: nextSheet,
+        csv: {
+          ...csvOptions,
+          skipLeadingRows: excelHasHeader ? 1 : 0,
+        },
+      });
     }
   };
 
@@ -550,10 +556,18 @@ export function UploadDataModal() {
     });
 
     try {
-      const effectiveLocation =
+      const trimmedDataset = datasetId.trim();
+      const matchedDataset =
+        datasets.find((d) => d.datasetId === trimmedDataset) ??
+        datasets.find(
+          (d) => d.datasetId.toLowerCase() === trimmedDataset.toLowerCase()
+        );
+      const selectedDatasetLocation = matchedDataset?.location?.trim() || null;
+
+      const effectiveLocation: string | null =
         destinationKind === "session_temp"
           ? activeSessionLocation || location || "US"
-          : location || profile.defaultLocation || "US";
+          : selectedDatasetLocation;
 
       const res = await tauriApi.uploadTableData({
         uploadId,
@@ -579,7 +593,7 @@ export function UploadDataModal() {
       if (res.destinationKind === "session_temp" && res.sessionId) {
         adoptActiveSession(
           res.sessionId,
-          res.location || effectiveLocation,
+          res.location || effectiveLocation || "US",
           res.fqn
         );
       } else if (res.destinationKind === "permanent") {
