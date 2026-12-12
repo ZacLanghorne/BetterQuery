@@ -60,6 +60,7 @@ export interface AppSettings {
   autocompleteColumnOrder: ColumnAutocompleteOrder;
   autocompleteDebounceMs: number;
   autoCapitalizeKeywords: boolean;
+  editorRenderMarkdown: boolean;
   // SQL Formatter
   formatterKeywordCase: SqlCaseStyle;
   formatterFunctionCase: SqlCaseStyle;

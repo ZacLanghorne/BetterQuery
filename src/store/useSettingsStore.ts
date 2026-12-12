@@ -28,6 +28,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   autocompleteColumnOrder: "schema",
   autocompleteDebounceMs: 0,
   autoCapitalizeKeywords: false,
+  editorRenderMarkdown: true,
   formatterKeywordCase: "upper",
   formatterFunctionCase: "upper",
   formatterIndentSize: 2,

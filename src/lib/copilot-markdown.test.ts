@@ -50,7 +50,7 @@ describe("copilot-markdown", () => {
     );
     const emNodes = nodes.filter((n) => n.kind === "em");
     expect(emNodes).toHaveLength(1);
-    expect(emNodes[0].kind === "em" ? emNodes[0].children[0] : null).toEqual({
+    expect(emNodes[0].kind === "em" ? emNodes[0].children[0] : null).toMatchObject({
       kind: "text",
       text: "this note",
     });
@@ -81,5 +81,115 @@ describe("copilot-markdown", () => {
     );
     expect(partial).toHaveLength(1);
     expect(partial[0].kind).toBe("paragraph");
+  });
+
+  it("parses fenced code blocks, task lists with lineIndex, and GitHub callouts", () => {
+    const md = [
+      "> [!NOTE]",
+      "> Check partition date first.",
+      "",
+      "- [x] Validate schema",
+      "- [ ] Verify row count",
+      "",
+      "```sql",
+      "SELECT 1 AS ok;",
+      "```",
+    ].join("\n");
+
+    const blocks = parseMarkdownBlocks(md);
+    expect(blocks.map((b) => b.kind)).toEqual([
+      "callout",
+      "task_list",
+      "code_block",
+    ]);
+
+    if (blocks[0].kind === "callout") {
+      expect(blocks[0].variant).toBe("note");
+      expect(blocks[0].blocks).toHaveLength(1);
+    }
+    if (blocks[1].kind === "task_list") {
+      expect(blocks[1].items).toHaveLength(2);
+      expect(blocks[1].items[0]).toMatchObject({ checked: true, lineIndex: 3 });
+      expect(blocks[1].items[1]).toMatchObject({ checked: false, lineIndex: 4 });
+    }
+    if (blocks[2].kind === "code_block") {
+      expect(blocks[2].language).toBe("sql");
+      expect(blocks[2].code).toBe("SELECT 1 AS ok;");
+      expect(blocks[2].lines).toEqual([
+        { lineIndex: 7, colStart: 0, text: "SELECT 1 AS ok;" },
+      ]);
+    }
+  });
+
+  it("tracks exact lineIndex, colStart/colEnd, and inline sourceOffsets for click-to-cursor", () => {
+    const md = [
+      "## Revenue",
+      "Check **total** `col_a` [Docs](https://example.com)",
+      "",
+      "> [!NOTE]",
+      "> Verify `table_x` first.",
+      "",
+      "| Col A | Empty | Col C |",
+      "| --- | --- | --- |",
+      "| `val_1` |   | third |",
+    ].join("\n");
+
+    const blocks = parseMarkdownBlocks(md);
+    expect(blocks.map((b) => b.kind)).toEqual([
+      "heading",
+      "paragraph",
+      "callout",
+      "table",
+    ]);
+
+    const heading = blocks[0];
+    if (heading.kind === "heading") {
+      expect(heading).toMatchObject({ lineIndex: 0, colStart: 3, colEnd: 10 });
+    }
+
+    const para = blocks[1];
+    if (para.kind === "paragraph") {
+      expect(para.lines[0]).toMatchObject({
+        lineIndex: 1,
+        colStart: 0,
+        colEnd: 51,
+      });
+      const codeNode = para.lines[0].nodes.find((n) => n.kind === "code");
+      expect(codeNode).toMatchObject({ text: "col_a", sourceOffset: 17 });
+      const linkNode = para.lines[0].nodes.find((n) => n.kind === "link");
+      expect(linkNode).toMatchObject({ label: "Docs", sourceOffset: 25 });
+    }
+
+    const callout = blocks[2];
+    if (callout.kind === "callout" && callout.blocks[0].kind === "paragraph") {
+      expect(callout.blocks[0].lines[0]).toMatchObject({
+        lineIndex: 4,
+        colStart: 2,
+      });
+    }
+
+    const table = blocks[3];
+    if (table.kind === "table") {
+      expect(table.headers[0]).toMatchObject({
+        lineIndex: 6,
+        colStart: 2,
+        colEnd: 7,
+      });
+      expect(table.rows[0][0]).toMatchObject({
+        lineIndex: 8,
+        colStart: 2,
+        colEnd: 9,
+      });
+      // Empty cell lands inside the middle cell
+      expect(table.rows[0][1].lineIndex).toBe(8);
+      expect(table.rows[0][1].colStart).toBe(table.rows[0][1].colEnd);
+      expect(table.rows[0][1].colStart).toBeGreaterThan(10);
+      expect(table.rows[0][1].colStart).toBeLessThan(14);
+      expect(table.rows[0][2]).toMatchObject({
+        lineIndex: 8,
+        colStart: 16,
+        colEnd: 21,
+      });
+    }
   });
 });

@@ -12,6 +12,7 @@ import {
   type SqlLanguage,
 } from "sql-formatter";
 import type { FormatterCommaStyle, SqlCaseStyle } from "../types/ipc";
+import { findSqlMarkdownBlocks } from "./sql-markdown-blocks";
 
 export const UPPERCASE_KEYWORDS = new Set([
   "SELECT", "FROM", "WHERE", "GROUP", "BY", "HAVING", "ORDER", "ASC", "DESC",
@@ -579,6 +580,50 @@ export function applyLeadingCommas(formattedSql: string): string {
   return lines.join("\n");
 }
 
+interface ProtectedMarkdownBlocks {
+  maskedSql: string;
+  restore: (formattedSql: string) => string;
+}
+
+function protectSqlMarkdownBlocks(sql: string): ProtectedMarkdownBlocks {
+  const blocks = findSqlMarkdownBlocks(sql);
+  if (blocks.length === 0) {
+    return {
+      maskedSql: sql,
+      restore: (formattedSql) => formattedSql,
+    };
+  }
+
+  let nonce = "__BQ_MD_BLOCK_";
+  while (sql.includes(nonce)) {
+    nonce += "_";
+  }
+
+  const tokens: string[] = [];
+  let masked = "";
+  let cursor = 0;
+
+  blocks.forEach((block, idx) => {
+    const token = `/*${nonce}${idx}__*/`;
+    tokens.push(token);
+    masked += sql.slice(cursor, block.startOffset);
+    masked += token;
+    cursor = block.endOffset;
+  });
+  masked += sql.slice(cursor);
+
+  return {
+    maskedSql: masked,
+    restore: (formattedSql) => {
+      let out = formattedSql;
+      for (let i = 0; i < blocks.length; i++) {
+        out = out.replace(tokens[i], () => blocks[i].rawBlock);
+      }
+      return out;
+    },
+  };
+}
+
 /**
  * Formats BigQuery Standard SQL using `sql-formatter` (`language: "bigquery"`)
  * merged with optional JSON overrides, returning detailed parse/format status.
@@ -592,12 +637,17 @@ export function formatBigQuerySqlDetailed(
   }
 
   const resolved = resolveEffectiveFormatterConfig(options);
+  const protectedBlocks = protectSqlMarkdownBlocks(sql);
 
   try {
-    let formatted = formatWithSqlFormatter(sql, resolved.sqlFormatterOptions);
+    let formatted = formatWithSqlFormatter(
+      protectedBlocks.maskedSql,
+      resolved.sqlFormatterOptions
+    );
     if (resolved.commaStyle === "leading") {
       formatted = applyLeadingCommas(formatted);
     }
+    formatted = protectedBlocks.restore(formatted);
     return {
       formatted: formatted.trim(),
       configError: resolved.configError,

@@ -125,6 +125,8 @@ pub struct AppSettings {
     pub autocomplete_debounce_ms: u32,
     #[serde(default)]
     pub auto_capitalize_keywords: bool,
+    #[serde(default = "default_true")]
+    pub editor_render_markdown: bool,
     // SQL Formatter
     #[serde(default = "default_upper")]
     pub formatter_keyword_case: String,
@@ -200,6 +202,7 @@ impl Default for AppSettings {
             autocomplete_column_order: "schema".to_string(),
             autocomplete_debounce_ms: 0,
             auto_capitalize_keywords: false,
+            editor_render_markdown: true,
             formatter_keyword_case: "upper".to_string(),
             formatter_function_case: "upper".to_string(),
             formatter_indent_size: 2,
@@ -786,6 +789,7 @@ mod tests {
         assert_eq!(legacy.max_result_tabs, 20);
         assert!(legacy.restore_last_workspace_folder);
         assert!(!legacy.auto_capitalize_keywords);
+        assert!(legacy.editor_render_markdown);
         assert_eq!(legacy.autocomplete_column_order, "schema");
 
         // Explicit null means Unlimited
@@ -810,6 +814,7 @@ mod tests {
                 autocomplete_column_order: "alphabetical".to_string(),
                 autocomplete_debounce_ms: 250,
                 auto_capitalize_keywords: true,
+                editor_render_markdown: false,
                 auto_save_on_run: true,
                 formatter_comma_style: "leading".to_string(),
                 auto_check_updates: false,
@@ -823,6 +828,7 @@ mod tests {
         assert_eq!(updated.autocomplete_column_order, "alphabetical");
         assert_eq!(updated.autocomplete_debounce_ms, 250);
         assert!(updated.auto_capitalize_keywords);
+        assert!(!updated.editor_render_markdown);
         assert!(updated.auto_save_on_run);
         assert_eq!(updated.formatter_comma_style, "leading");
         assert!(!updated.auto_check_updates);
@@ -838,6 +844,7 @@ mod tests {
         assert_eq!(loaded.autocomplete_column_order, "alphabetical");
         assert_eq!(loaded.autocomplete_debounce_ms, 250);
         assert!(loaded.auto_capitalize_keywords);
+        assert!(!loaded.editor_render_markdown);
         assert!(loaded.auto_save_on_run);
         assert_eq!(loaded.formatter_comma_style, "leading");
         assert!(!loaded.auto_check_updates);
