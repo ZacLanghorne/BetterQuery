@@ -136,4 +136,28 @@ describe("formatBigQuerySql (sql-formatter bigquery dialect)", () => {
     expect(detailed.configError).not.toBeNull();
     expect(detailed.formatted).toBe("SELECT\n  1;");
   });
+
+  it("preserves /*md ... */ markdown blocks verbatim across trailing and leading comma formatting", () => {
+    const mdBlock = [
+      "/*md",
+      "# Title",
+      "",
+      "- Parent item",
+      "  - Nested item",
+      "",
+      "| A | B |",
+      "| --- | --- |",
+      "| 1 | 2 |",
+      "*/",
+    ].join("\n");
+
+    const input = `${mdBlock}\nselect a, b from t where x = 1;`;
+    const formattedTrailing = formatBigQuerySql(input, { commaStyle: "trailing" });
+    expect(formattedTrailing).toContain(mdBlock);
+    expect(formattedTrailing).toContain("SELECT\n  a,\n  b\nFROM\n  t");
+
+    const formattedLeading = formatBigQuerySql(input, { commaStyle: "leading" });
+    expect(formattedLeading).toContain(mdBlock);
+    expect(formattedLeading).toContain("SELECT\n  a\n  , b");
+  });
 });

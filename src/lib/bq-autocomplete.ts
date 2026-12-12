@@ -13,6 +13,7 @@ import {
   extractReferencedTables,
 } from "./bq-sql-context";
 import { BIGQUERY_LANGUAGE_ID } from "./bq-sql-language";
+import { isOffsetInsideSqlMarkdown } from "./sql-markdown-blocks";
 import { resolveFavouriteDisplay } from "./favourites-tree";
 import { prepareSnippetForInsertion } from "./sql-snippets";
 import {
@@ -40,6 +41,10 @@ export function registerBigQueryCompletionProvider(): void {
     triggerCharacters: [".", "`", " "],
     provideCompletionItems: async (model, position, context, token) => {
       if (token.isCancellationRequested) {
+        return { suggestions: [] };
+      }
+
+      if (isOffsetInsideSqlMarkdown(model.getValue(), model.getOffsetAt(position))) {
         return { suggestions: [] };
       }
 

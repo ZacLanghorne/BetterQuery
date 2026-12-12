@@ -1,4 +1,6 @@
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
+  BookOpen,
   Clipboard,
   Command,
   Copy,
@@ -60,6 +62,10 @@ import {
   rankFavouriteSnippets,
 } from "../../lib/sql-snippets";
 import { findSqlObjectReferenceAtColumn } from "../../lib/sql-object-ref";
+import {
+  findMarkdownLinkAtPosition,
+  findSqlMarkdownBlocks,
+} from "../../lib/sql-markdown-blocks";
 import { prefetchSchemasForSql } from "../../lib/table-schema-prefetch";
 import { openSaveQueryFavouriteModal } from "../explorer/SaveQueryFavouriteModal";
 import { runAndExportQuery } from "../../lib/result-export";
@@ -74,6 +80,10 @@ import {
 import { useToastStore } from "../../store/useToastStore";
 import { useWorkspaceStore } from "../../store/useWorkspaceStore";
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from "../ui/ContextMenu";
+import {
+  setEditorHiddenAreas,
+  SqlMarkdownLiveBlocks,
+} from "./SqlMarkdownLiveBlocks";
 
 export interface SqlEditorProps {
   tabId: string;
@@ -87,9 +97,55 @@ function triggerSchemaPrefetch(sql: string): void {
   void prefetchSchemasForSql(sql, currentProfile.billingProjectId);
 }
 
+function insertOrWrapMarkdownNote(
+  instance: monaco.editor.IStandaloneCodeEditor
+): void {
+  const model = instance.getModel();
+  if (!model) return;
+  const sel = instance.getSelection();
+  if (sel && !sel.isEmpty()) {
+    const selectedText = model.getValueInRange(sel);
+    const wrapped = `/*md\n${selectedText}\n*/`;
+    instance.pushUndoStop();
+    instance.executeEdits("betterquery-insert-md", [
+      { range: sel, text: wrapped, forceMoveMarkers: true },
+    ]);
+    instance.pushUndoStop();
+    instance.focus();
+    return;
+  }
+
+  const pos = instance.getPosition() ?? model.getFullModelRange().getEndPosition();
+  const lineText = model.getLineContent(pos.lineNumber);
+  const indent = /^([ \t]*)/.exec(lineText)?.[1] ?? "";
+  const isEmptyOrWhitespaceLine = lineText.trim() === "";
+  const prefix = isEmptyOrWhitespaceLine ? "" : "\n";
+  const snippet = `${prefix}${indent}/*md\n${indent}# \n${indent}*/`;
+  const insertRange = new monaco.Range(
+    pos.lineNumber,
+    pos.column,
+    pos.lineNumber,
+    pos.column
+  );
+  const startOffset = model.getOffsetAt(pos);
+  instance.pushUndoStop();
+  instance.executeEdits("betterquery-insert-md", [
+    { range: insertRange, text: snippet, forceMoveMarkers: true },
+  ]);
+  instance.pushUndoStop();
+  const cursorOffset =
+    startOffset + prefix.length + indent.length + "/*md\n".length + indent.length + "# ".length;
+  const targetPos = model.getPositionAt(cursorOffset);
+  instance.setPosition(targetPos);
+  instance.revealPositionInCenterIfOutsideViewport(targetPos);
+  instance.focus();
+}
+
 export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
+  const [editorInstance, setEditorInstance] =
+    useState<monaco.editor.IStandaloneCodeEditor | null>(null);
   const dryRunTimerRef = useRef<number | null>(null);
   const schemaPrefetchTimerRef = useRef<number | null>(null);
   const tabIdRef = useRef<string>(tabId);
@@ -97,6 +153,7 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
   const paneRef = useRef<EditorPane>(pane);
   const isFocusedPaneRef = useRef<boolean>(isFocusedPane);
   const isAutoCapitalizingRef = useRef(false);
+  const isAutoClosingMdRef = useRef(false);
   const dropDecorationsRef =
     useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
   const ctrlHoverDecorationsRef =
@@ -116,6 +173,9 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
   } = useWorkspaceStore();
   const { profile } = useAuthStore();
   const { settings, effectiveTheme } = useSettingsStore();
+  const markdownRenderEnabled = settings.editorRenderMarkdown;
+  const markdownRenderEnabledRef = useRef(markdownRenderEnabled);
+  markdownRenderEnabledRef.current = markdownRenderEnabled;
 
   const activeTab = tabs.find((t) => t.id === tabId);
   tabIdRef.current = tabId;
@@ -161,6 +221,7 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
       },
     });
     editorRef.current = instance;
+    setEditorInstance(instance);
 
     const syncCursorAndSelection = () => {
       const id = tabIdRef.current;
@@ -327,6 +388,69 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
       },
     });
 
+    instance.addAction({
+      id: "betterquery.insert-markdown-note",
+      label: "Insert or Wrap Selection in Markdown Note",
+      keybindings: [
+        monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyM,
+      ],
+      run: () => {
+        insertOrWrapMarkdownNote(instance);
+      },
+    });
+
+    instance.addAction({
+      id: "betterquery.toggle-markdown-render",
+      label: "Toggle SQL Markdown Rendering",
+      keybindings: [monaco.KeyMod.Alt | monaco.KeyCode.KeyM],
+      run: () => {
+        const settingsState = useSettingsStore.getState();
+        const next = !settingsState.settings.editorRenderMarkdown;
+        void settingsState.updateSettings({
+          ...settingsState.settings,
+          editorRenderMarkdown: next,
+        });
+        useToastStore
+          .getState()
+          .showToast(
+            `SQL Markdown: ${next ? "Rendered" : "Raw"}`,
+            "info"
+          );
+      },
+    });
+
+    instance.addAction({
+      id: "betterquery.collapse-markdown-block",
+      label: "Collapse Active Markdown Note",
+      keybindings: [monaco.KeyCode.Escape],
+      precondition:
+        "!suggestWidgetVisible && !findInputFocussed && !inSnippetMode && !parameterHintsVisible && !inlineSuggestionVisible",
+      run: () => {
+        if (!markdownRenderEnabledRef.current) return;
+        const model = instance.getModel();
+        const pos = instance.getPosition();
+        if (!model || !pos || model.getLanguageId() !== BIGQUERY_LANGUAGE_ID) {
+          return;
+        }
+        const block = findSqlMarkdownBlocks(model.getValue()).find(
+          (b) => pos.lineNumber >= b.startLine && pos.lineNumber <= b.endLine
+        );
+        if (!block) return;
+        const targetLine =
+          block.endLine < model.getLineCount()
+            ? block.endLine + 1
+            : block.startLine > 1
+              ? block.startLine - 1
+              : null;
+        if (targetLine === null) return;
+        instance.setPosition({ lineNumber: targetLine, column: 1 });
+        instance.revealPositionInCenterIfOutsideViewport({
+          lineNumber: targetLine,
+          column: 1,
+        });
+      },
+    });
+
     const focusSub = instance.onDidFocusEditorWidget(() => {
       if (!isFocusedPaneRef.current) {
         useWorkspaceStore.getState().focusPane(paneRef.current);
@@ -339,6 +463,62 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
       if (!id || !model) return;
 
       const currentSettings = useSettingsStore.getState().settings;
+
+      // Smart `/*md` + Enter auto-close for plain-text Markdown blocks
+      if (
+        !isAutoClosingMdRef.current &&
+        !e.isUndoing &&
+        !e.isRedoing &&
+        !e.isFlush &&
+        model.getLanguageId() === BIGQUERY_LANGUAGE_ID &&
+        e.changes.length === 1
+      ) {
+        const change = e.changes[0];
+        if (change.text === "\n" || change.text === "\r\n") {
+          const prevLineNum = change.range.startLineNumber;
+          const prevLineText = model.getLineContent(prevLineNum);
+          if (/^[ \t]*\/\*md[ \t]*$/i.test(prevLineText)) {
+            const newLineNum = prevLineNum + 1;
+            if (newLineNum <= model.getLineCount()) {
+              const afterText = model.getValueInRange({
+                startLineNumber: newLineNum,
+                startColumn: 1,
+                endLineNumber: model.getLineCount(),
+                endColumn: model.getLineMaxColumn(model.getLineCount()),
+              });
+              const nextClose = afterText.indexOf("*/");
+              const nextOpen = afterText.indexOf("/*");
+              const needsClose =
+                nextClose === -1 || (nextOpen !== -1 && nextOpen < nextClose);
+              if (needsClose) {
+                const indent = /^([ \t]*)/.exec(prevLineText)?.[1] ?? "";
+                const maxCol = model.getLineMaxColumn(newLineNum);
+                isAutoClosingMdRef.current = true;
+                try {
+                  instance.executeEdits("betterquery-md-autoclose", [
+                    {
+                      range: new monaco.Range(
+                        newLineNum,
+                        maxCol,
+                        newLineNum,
+                        maxCol
+                      ),
+                      text: `\n${indent}*/`,
+                      forceMoveMarkers: false,
+                    },
+                  ]);
+                  instance.setPosition({
+                    lineNumber: newLineNum,
+                    column: indent.length + 1,
+                  });
+                } finally {
+                  isAutoClosingMdRef.current = false;
+                }
+              }
+            }
+          }
+        }
+      }
 
       if (
         currentSettings.autoCapitalizeKeywords &&
@@ -687,6 +867,15 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
       handleApplySqlEditEvent
     );
 
+    const handleInsertMarkdownNoteEvent = () => {
+      if (!isFocusedPaneRef.current) return;
+      insertOrWrapMarkdownNote(instance);
+    };
+    window.addEventListener(
+      "betterquery:insert-markdown-note",
+      handleInsertMarkdownNoteEvent
+    );
+
     const clearDropHighlight = () => {
       dropDecorationsRef.current?.clear();
       setDropHintLabel(null);
@@ -794,6 +983,24 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
       );
     };
 
+    const resolveCtrlMdLinkHit = (
+      position: monaco.IPosition | null | undefined
+    ) => {
+      const model = instance.getModel();
+      if (
+        !model ||
+        !position ||
+        model.getLanguageId() !== BIGQUERY_LANGUAGE_ID
+      ) {
+        return null;
+      }
+      return findMarkdownLinkAtPosition(
+        model.getValue(),
+        position.lineNumber,
+        position.column
+      );
+    };
+
     const clearCtrlHover = () => {
       ctrlHoverDecorationsRef.current?.clear();
     };
@@ -801,6 +1008,25 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
     const mouseMoveSub = instance.onMouseMove((e) => {
       if (!(e.event.ctrlKey || e.event.metaKey) || !e.target.position) {
         clearCtrlHover();
+        return;
+      }
+      const mdLink = resolveCtrlMdLinkHit(e.target.position);
+      if (mdLink) {
+        if (!ctrlHoverDecorationsRef.current) {
+          ctrlHoverDecorationsRef.current =
+            instance.createDecorationsCollection([]);
+        }
+        ctrlHoverDecorationsRef.current.set([
+          {
+            range: new monaco.Range(
+              e.target.position.lineNumber,
+              mdLink.startColumn,
+              e.target.position.lineNumber,
+              mdLink.endColumn
+            ),
+            options: { inlineClassName: "bq-ctrl-link" },
+          },
+        ]);
         return;
       }
       const hit = resolveCtrlObjectHit(e.target.position);
@@ -834,6 +1060,16 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
         !e.event.leftButton ||
         !e.target.position
       ) {
+        return;
+      }
+      const mdLink = resolveCtrlMdLinkHit(e.target.position);
+      if (mdLink) {
+        e.event.preventDefault();
+        e.event.stopPropagation();
+        clearCtrlHover();
+        void openUrl(mdLink.href).catch(() => {
+          window.open(mdLink.href, "_blank", "noopener,noreferrer");
+        });
         return;
       }
       const hit = resolveCtrlObjectHit(e.target.position);
@@ -879,6 +1115,10 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
         "betterquery:apply-sql-edit",
         handleApplySqlEditEvent
       );
+      window.removeEventListener(
+        "betterquery:insert-markdown-note",
+        handleInsertMarkdownNoteEvent
+      );
       window.removeEventListener("keyup", handleCtrlKeyUp);
       el.removeEventListener("dragenter", handleDragOverOrEnter, true);
       el.removeEventListener("dragover", handleDragOverOrEnter, true);
@@ -897,6 +1137,7 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
       if (schemaPrefetchTimerRef.current !== null) {
         window.clearTimeout(schemaPrefetchTimerRef.current);
       }
+      setEditorHiddenAreas(instance, [], "betterquery-sql-markdown");
       const closingId = attachedTabIdRef.current || tabIdRef.current;
       if (closingId && instance.getModel()) {
         saveTabViewState(closingId, instance.saveViewState());
@@ -910,6 +1151,7 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
       selSub.dispose();
       instance.dispose();
       editorRef.current = null;
+      setEditorInstance(null);
     };
   }, [setTabCursorOffset, setTabSelection, setTabSql]);
 
@@ -922,6 +1164,7 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
 
     if (!activeTab) {
       if (attachedTabIdRef.current && instance.getModel()) {
+        setEditorHiddenAreas(instance, [], "betterquery-sql-markdown");
         saveTabViewState(attachedTabIdRef.current, instance.saveViewState());
       }
       attachedTabIdRef.current = "";
@@ -931,6 +1174,7 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
 
     const prevAttachedId = attachedTabIdRef.current;
     if (prevAttachedId && prevAttachedId !== activeTab.id && instance.getModel()) {
+      setEditorHiddenAreas(instance, [], "betterquery-sql-markdown");
       saveTabViewState(prevAttachedId, instance.saveViewState());
     }
 
@@ -1349,6 +1593,18 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
         },
         {
           kind: "action",
+          id: "ed-insert-md-note",
+          label: hasSelection
+            ? "Wrap Selection as Markdown Note"
+            : "Insert Markdown Note",
+          icon: <BookOpen className="h-3.5 w-3.5 text-sky-400" />,
+          shortcut: "Ctrl+Shift+M",
+          onSelect: () => {
+            insertOrWrapMarkdownNote(instance);
+          },
+        },
+        {
+          kind: "action",
           id: "ed-export-from-query",
           label: "Export from Query",
           icon: <Download className="h-3.5 w-3.5 text-emerald-400" />,
@@ -1526,6 +1782,13 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
       className="relative h-full w-full"
     >
       <div ref={containerRef} className="h-full w-full" />
+      {markdownRenderEnabled && (
+        <SqlMarkdownLiveBlocks
+          editor={editorInstance}
+          activeTabId={tabId}
+          fontSize={Math.max(10, Math.min(24, settings.editorFontSize || 13.5))}
+        />
+      )}
       {dropHintLabel && (
         <div className="pointer-events-none absolute top-2 right-3 z-20 rounded-md border border-sky-500/50 bg-zinc-950/90 px-2.5 py-1 text-[11px] font-medium text-sky-200 shadow-lg backdrop-blur-xs">
           Drop to insert:{" "}

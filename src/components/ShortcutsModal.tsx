@@ -29,6 +29,14 @@ const SHORTCUT_GROUPS: {
         description: "Format BigQuery Standard SQL",
       },
       {
+        keys: "Ctrl + Shift + M",
+        description: "Insert or wrap selection in Markdown note (/*md ... */)",
+      },
+      {
+        keys: "Alt + M",
+        description: "Toggle SQL Markdown rendering (Rendered / Raw)",
+      },
+      {
         keys: "Ctrl + Alt + Space",
         description: "Insert favourite SQL template / snippet at cursor",
       },

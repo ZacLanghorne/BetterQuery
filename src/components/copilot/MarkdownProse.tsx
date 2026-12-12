@@ -87,10 +87,10 @@ function renderBlockNode(block: MarkdownBlockNode, key: string): React.ReactNode
     case "paragraph":
       return (
         <p key={key} className="leading-relaxed text-zinc-200">
-          {block.lines.map((lineNodes, lineIdx) => (
+          {block.lines.map((lineSpan, lineIdx) => (
             <Fragment key={`${key}-l-${lineIdx}`}>
               {lineIdx > 0 && <br />}
-              {renderInlineNodes(lineNodes, `${key}-l-${lineIdx}`)}
+              {renderInlineNodes(lineSpan.nodes, `${key}-l-${lineIdx}`)}
             </Fragment>
           ))}
         </p>
@@ -100,7 +100,7 @@ function renderBlockNode(block: MarkdownBlockNode, key: string): React.ReactNode
         <ul key={key} className="list-disc space-y-0.5 pl-4 text-zinc-200">
           {block.items.map((item, idx) => (
             <li key={`${key}-li-${idx}`}>
-              {renderInlineNodes(item, `${key}-li-${idx}`)}
+              {renderInlineNodes(item.nodes, `${key}-li-${idx}`)}
             </li>
           ))}
         </ul>
@@ -114,7 +114,7 @@ function renderBlockNode(block: MarkdownBlockNode, key: string): React.ReactNode
         >
           {block.items.map((item, idx) => (
             <li key={`${key}-oi-${idx}`}>
-              {renderInlineNodes(item, `${key}-oi-${idx}`)}
+              {renderInlineNodes(item.nodes, `${key}-oi-${idx}`)}
             </li>
           ))}
         </ol>
@@ -130,6 +130,47 @@ function renderBlockNode(block: MarkdownBlockNode, key: string): React.ReactNode
           )}
         </blockquote>
       );
+    case "callout":
+      return (
+        <div
+          key={key}
+          className="space-y-1 rounded border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-zinc-200"
+        >
+          <div className="text-[10px] font-semibold uppercase tracking-wide text-sky-300">
+            {block.variant}
+          </div>
+          {block.blocks.map((inner, idx) =>
+            renderBlockNode(inner, `${key}-co-${idx}`)
+          )}
+        </div>
+      );
+    case "task_list":
+      return (
+        <ul key={key} className="space-y-0.5 pl-1 text-zinc-200">
+          {block.items.map((item, idx) => (
+            <li key={`${key}-tl-${idx}`} className="flex items-start gap-1.5">
+              <input
+                type="checkbox"
+                checked={item.checked}
+                readOnly
+                className="mt-0.5 h-3 w-3 rounded border-zinc-600 accent-sky-500"
+              />
+              <span className={item.checked ? "line-through text-zinc-400" : ""}>
+                {renderInlineNodes(item.children, `${key}-tl-${idx}`)}
+              </span>
+            </li>
+          ))}
+        </ul>
+      );
+    case "code_block":
+      return (
+        <pre
+          key={key}
+          className="overflow-x-auto rounded border border-zinc-800 bg-zinc-950/90 px-2.5 py-1.5 font-mono-code text-[11px] text-zinc-200"
+        >
+          <code>{block.code}</code>
+        </pre>
+      );
     case "hr":
       return <hr key={key} className="border-zinc-800" />;
     case "table":
@@ -143,7 +184,7 @@ function renderBlockNode(block: MarkdownBlockNode, key: string): React.ReactNode
                     key={`${key}-th-${idx}`}
                     className="border-b border-zinc-800 px-2 py-1 font-semibold"
                   >
-                    {renderInlineNodes(h, `${key}-th-${idx}`)}
+                    {renderInlineNodes(h.nodes, `${key}-th-${idx}`)}
                   </th>
                 ))}
               </tr>
@@ -156,7 +197,7 @@ function renderBlockNode(block: MarkdownBlockNode, key: string): React.ReactNode
                       key={`${key}-td-${rIdx}-${cIdx}`}
                       className="px-2 py-1 text-zinc-300"
                     >
-                      {renderInlineNodes(cell, `${key}-td-${rIdx}-${cIdx}`)}
+                      {renderInlineNodes(cell.nodes, `${key}-td-${rIdx}-${cIdx}`)}
                     </td>
                   ))}
                 </tr>

@@ -548,6 +548,21 @@ export function SettingsModal({
 
     // Editor
     {
+      id: "render-markdown",
+      category: "editor",
+      title: "Render Markdown Comments (/*md ... */)",
+      description:
+        "Render standalone /*md ... */ comment blocks as formatted cards in the SQL editor. Click any card to edit plain-text source, or toggle anytime with Alt+M.",
+      keywords: "markdown md comments notes cards docs render alt+m",
+      render: () => (
+        <ToggleSwitch
+          checked={draft.editorRenderMarkdown}
+          onChange={(v) => setField("editorRenderMarkdown", v)}
+          label="Render Markdown Comments"
+        />
+      ),
+    },
+    {
       id: "auto-cap",
       category: "editor",
       title: "Auto-Capitalize SQL Keywords",
