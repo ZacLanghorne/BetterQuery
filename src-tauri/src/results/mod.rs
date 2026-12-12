@@ -121,6 +121,8 @@ pub struct ColumnSelectionStats {
     pub avg: Option<f64>,
     pub min: Option<f64>,
     pub max: Option<f64>,
+    pub column_total_sum: Option<f64>,
+    pub pct_of_column_total: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,6 +140,10 @@ pub struct SelectionStatsResponse {
     pub avg: Option<f64>,
     pub min: Option<f64>,
     pub max: Option<f64>,
+    pub column_total_sum: Option<f64>,
+    pub pct_of_column_total: Option<f64>,
+    pub total_visible_rows: usize,
+    pub column_total_truncated: bool,
     pub per_column: Vec<ColumnSelectionStats>,
 }
 
@@ -560,6 +566,10 @@ fn empty_selection_stats() -> SelectionStatsResponse {
         avg: None,
         min: None,
         max: None,
+        column_total_sum: None,
+        pct_of_column_total: None,
+        total_visible_rows: 0,
+        column_total_truncated: false,
         per_column: vec![],
     }
 }
@@ -699,25 +709,64 @@ pub fn compute_stats_for_buffered(
         }
     }
 
-    let per_column = targets
+    let mut col_total_sums: Vec<Option<f64>> = vec![None; selected_cols];
+    for (offset_c, (col_idx, field_path, _, _)) in targets.iter().enumerate() {
+        if col_nums[offset_c].count == 0 {
+            continue;
+        }
+        if selected_rows == visible_rows {
+            col_total_sums[offset_c] = col_nums[offset_c].sum_opt();
+        } else {
+            let mut total_acc = NumericAccum::default();
+            for v_row in 0..visible_rows {
+                let orig_idx = filtered_indices.as_ref().map_or(v_row, |v| v[v_row]);
+                let cell = resolve_row_value(&buffered.rows[orig_idx], *col_idx, field_path);
+                if let Some(num) = value_as_f64(cell) {
+                    total_acc.push(num);
+                }
+            }
+            col_total_sums[offset_c] = total_acc.sum_opt();
+        }
+    }
+
+    let per_column: Vec<ColumnSelectionStats> = targets
         .into_iter()
         .enumerate()
-        .map(|(offset_c, (col_idx, _, column_name, field_type))| ColumnSelectionStats {
-            col_idx,
-            column_name,
-            field_type,
-            total_cells: selected_rows,
-            non_null_count: col_non_null[offset_c],
-            null_count: col_null[offset_c],
-            numeric_count: col_nums[offset_c].count,
-            distinct_count: col_distinct[offset_c].len(),
-            distinct_truncated: col_distinct_truncated[offset_c],
-            sum: col_nums[offset_c].sum_opt(),
-            avg: col_nums[offset_c].avg(),
-            min: col_nums[offset_c].min,
-            max: col_nums[offset_c].max,
+        .map(|(offset_c, (col_idx, _, column_name, field_type))| {
+            let sel_sum = col_nums[offset_c].sum_opt();
+            let col_total = col_total_sums[offset_c];
+            let pct_of_column_total = match (sel_sum, col_total) {
+                (Some(s), Some(t)) if t.abs() > 1e-12 => Some((s / t) * 100.0),
+                _ => None,
+            };
+            ColumnSelectionStats {
+                col_idx,
+                column_name,
+                field_type,
+                total_cells: selected_rows,
+                non_null_count: col_non_null[offset_c],
+                null_count: col_null[offset_c],
+                numeric_count: col_nums[offset_c].count,
+                distinct_count: col_distinct[offset_c].len(),
+                distinct_truncated: col_distinct_truncated[offset_c],
+                sum: sel_sum,
+                avg: col_nums[offset_c].avg(),
+                min: col_nums[offset_c].min,
+                max: col_nums[offset_c].max,
+                column_total_sum: col_total,
+                pct_of_column_total,
+            }
         })
         .collect();
+
+    let (column_total_sum, pct_of_column_total) = if per_column.len() == 1 {
+        (
+            per_column[0].column_total_sum,
+            per_column[0].pct_of_column_total,
+        )
+    } else {
+        (None, None)
+    };
 
     SelectionStatsResponse {
         selected_rows,
@@ -732,6 +781,10 @@ pub fn compute_stats_for_buffered(
         avg: global_num.avg(),
         min: global_num.min,
         max: global_num.max,
+        column_total_sum,
+        pct_of_column_total,
+        total_visible_rows: visible_rows,
+        column_total_truncated: buffered.truncated,
         per_column,
     }
 }
@@ -1016,7 +1069,31 @@ mod tests {
         assert!((stats.avg.unwrap() - 30.625).abs() < 1e-9);
         assert!((stats.min.unwrap() - (-2.5)).abs() < 1e-9);
         assert!((stats.max.unwrap() - 100.0).abs() < 1e-9);
+        assert_eq!(stats.total_visible_rows, 5);
+        assert!((stats.column_total_sum.unwrap() - 122.5).abs() < 1e-9);
+        assert!((stats.pct_of_column_total.unwrap() - 100.0).abs() < 1e-9);
         assert_eq!(stats.per_column.len(), 1);
+
+        // Partial selection across rows 0..=1 ("12.5" + 100 = 112.5 out of 122.5)
+        let partial_stats = compute_stats_for_buffered(
+            &res,
+            &SelectionStatsRequest {
+                result_id: res.result_id.clone(),
+                min_row: 0,
+                max_row: 1,
+                min_col: 1,
+                max_col: 1,
+                sort_col: None,
+                sort_field_path: vec![],
+                sort_dir: None,
+                filters: None,
+                selected_columns: None,
+            },
+        );
+        assert!((partial_stats.sum.unwrap() - 112.5).abs() < 1e-9);
+        assert!((partial_stats.column_total_sum.unwrap() - 122.5).abs() < 1e-9);
+        let expected_pct = (112.5 / 122.5) * 100.0;
+        assert!((partial_stats.pct_of_column_total.unwrap() - expected_pct).abs() < 1e-9);
 
         // Filtered by col 0 contains "US-" (rows 0, 2, 4) across cols 0..=1
         let filtered_stats = compute_stats_for_buffered(
@@ -1046,6 +1123,41 @@ mod tests {
         assert_eq!(filtered_stats.per_column.len(), 2);
         assert_eq!(filtered_stats.per_column[0].numeric_count, 0);
         assert_eq!(filtered_stats.per_column[1].numeric_count, 2);
+        assert_eq!(filtered_stats.per_column[0].pct_of_column_total, None);
+        assert!((filtered_stats.per_column[1].pct_of_column_total.unwrap() - 100.0).abs() < 1e-9);
+
+        // Zero-sum column yields None for pct_of_column_total (no division by zero)
+        let zero_res = BufferedResult {
+            result_id: "res_zero".into(),
+            tab_id: "t1".into(),
+            schema: vec![ColumnSchema {
+                name: "delta".into(),
+                field_type: "INT64".into(),
+                mode: "NULLABLE".into(),
+                fields: vec![],
+            }],
+            rows: vec![vec![serde_json::json!(5)], vec![serde_json::json!(-5)]],
+            total_rows: 2,
+            truncated: false,
+            remote_continuation: None,
+        };
+        let zero_stats = compute_stats_for_buffered(
+            &zero_res,
+            &SelectionStatsRequest {
+                result_id: "res_zero".into(),
+                min_row: 0,
+                max_row: 0,
+                min_col: 0,
+                max_col: 0,
+                sort_col: None,
+                sort_field_path: vec![],
+                sort_dir: None,
+                filters: None,
+                selected_columns: None,
+            },
+        );
+        assert_eq!(zero_stats.column_total_sum, Some(0.0));
+        assert_eq!(zero_stats.pct_of_column_total, None);
     }
 
     #[test]

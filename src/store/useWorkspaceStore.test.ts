@@ -141,6 +141,9 @@ describe("useWorkspaceStore", () => {
       appliedRowLimit: null,
     });
 
+    useWorkspaceStore
+      .getState()
+      .setTabSql(tab1Id, "CREATE TEMP TABLE t AS SELECT 1;");
     await useWorkspaceStore.getState().executeQuery(tab1Id);
     for (const tid of [tab1Id, tab2Id, tab3Id]) {
       const t = useWorkspaceStore.getState().tabs.find((x) => x.id === tid)!;
@@ -967,5 +970,14 @@ describe("useWorkspaceStore", () => {
     state = useWorkspaceStore.getState();
     expect(state.sessionId).toBeNull();
     expect(state.sessionTempTables).toEqual([]);
+  });
+
+  it("opens to a blank editor on first startup when no persisted tabs exist", async () => {
+    vi.mocked(tauriApi.tabsLoad).mockResolvedValueOnce([]);
+    await useWorkspaceStore.getState().initTabs("p1", "US");
+    const state = useWorkspaceStore.getState();
+    expect(state.tabs).toHaveLength(1);
+    expect(state.tabs[0].title).toBe("Query 1");
+    expect(state.tabs[0].sql).toBe("");
   });
 });

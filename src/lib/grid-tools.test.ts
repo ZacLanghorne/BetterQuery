@@ -5,6 +5,7 @@ import {
   formatFilterLiteralForValue,
   formatSelectionAsTsv,
   formatStatNumber,
+  formatStatPercent,
 } from "./grid-tools";
 
 describe("grid-tools", () => {
@@ -36,6 +37,15 @@ describe("grid-tools", () => {
     expect(formatStatNumber(12500)).toBe("12,500");
     expect(formatStatNumber(0.1 + 0.2)).toBe("0.3");
     expect(formatStatNumber(-42.125)).toBe("-42.125");
+  });
+
+  it("formats calculation percentages cleanly", () => {
+    expect(formatStatPercent(null)).toBe("—");
+    expect(formatStatPercent(undefined)).toBe("—");
+    expect(formatStatPercent(Number.NaN)).toBe("—");
+    expect(formatStatPercent(0)).toBe("0%");
+    expect(formatStatPercent(100)).toBe("100%");
+    expect(formatStatPercent(34.2849)).toBe("34.28%");
   });
 
   it("generates filter queries from cell values", () => {

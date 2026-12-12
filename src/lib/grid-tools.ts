@@ -80,6 +80,16 @@ export function formatStatNumber(value: number | null | undefined): string {
   });
 }
 
+export function formatStatPercent(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return "—";
+  }
+  const rounded = Number(value.toFixed(2));
+  return `${rounded.toLocaleString("en-US", {
+    maximumFractionDigits: 2,
+  })}%`;
+}
+
 export function formatFilterLiteralForValue(val: unknown): string {
   if (val === null || val === undefined) {
     return "null";

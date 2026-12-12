@@ -127,6 +127,50 @@ export interface QueryHistoryEntry {
   finishedAt: number;
 }
 
+export interface HistoryWindowSummary {
+  runCount: number;
+  successCount: number;
+  errorCount: number;
+  cancelledCount: number;
+  cacheHitCount: number;
+  totalBytesProcessed: number;
+  totalBytesBilled: number;
+  totalCostUsd: number;
+  avgElapsedMs: number;
+}
+
+export interface DailyHistoryPoint {
+  date: string;
+  runCount: number;
+  successCount: number;
+  errorCount: number;
+  cacheHitCount: number;
+  bytesProcessed: number;
+  bytesBilled: number;
+  costUsd: number;
+}
+
+export interface ProjectHistoryBreakdown {
+  billingProjectId: string;
+  runCount: number;
+  bytesProcessed: number;
+  bytesBilled: number;
+  costUsd: number;
+  cacheHitCount: number;
+}
+
+export interface QueryHistoryStats {
+  rangeDays: number | null;
+  today: HistoryWindowSummary;
+  last7Days: HistoryWindowSummary;
+  last30Days: HistoryWindowSummary;
+  allTime: HistoryWindowSummary;
+  selectedRange: HistoryWindowSummary;
+  daily: DailyHistoryPoint[];
+  byProject: ProjectHistoryBreakdown[];
+  heaviestQueries: QueryHistoryEntry[];
+}
+
 export interface SqlDiagnostic {
   line: number | null;
   column: number | null;
@@ -221,6 +265,8 @@ export interface ColumnSelectionStats {
   avg: number | null;
   min: number | null;
   max: number | null;
+  columnTotalSum: number | null;
+  pctOfColumnTotal: number | null;
 }
 
 export interface SelectionStatsResponse {
@@ -236,6 +282,10 @@ export interface SelectionStatsResponse {
   avg: number | null;
   min: number | null;
   max: number | null;
+  columnTotalSum: number | null;
+  pctOfColumnTotal: number | null;
+  totalVisibleRows: number;
+  columnTotalTruncated: boolean;
   perColumn: ColumnSelectionStats[];
 }
 

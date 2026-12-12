@@ -1,6 +1,8 @@
 import {
   ArrowLeft,
   Check,
+  ChevronDown,
+  ChevronRight,
   Code2,
   Copy,
   Database,
@@ -21,13 +23,17 @@ import {
 import { useEffect, useMemo, useState } from "react";
 import { buildSelectQueryForResource } from "../../lib/context-menu-utils";
 import { formatBytes } from "../../lib/format";
+import {
+  buildInspectorColumnRows,
+  collectExpandableColumnPaths,
+  type InspectorColumnFilterMode,
+} from "../../lib/inspector-column-tree";
 import { useExplorerStore } from "../../store/useExplorerStore";
 import { useToastStore } from "../../store/useToastStore";
 import { useWorkspaceStore } from "../../store/useWorkspaceStore";
 import { ResourceTypeIcon } from "./ResourceTree";
 
 type InspectorTab = "schema" | "details" | "ddl";
-type ColumnFilterMode = "all" | "keys" | "restricted";
 
 function formatTimestampMs(ms: number | null): string {
   if (!ms || !Number.isFinite(ms)) return "—";
@@ -54,7 +60,14 @@ export function ObjectInspectorModal() {
 
   const [activeTab, setActiveTab] = useState<InspectorTab>("schema");
   const [colSearch, setColSearch] = useState("");
-  const [colModeFilter, setColModeFilter] = useState<ColumnFilterMode>("all");
+  const [colModeFilter, setColModeFilter] =
+    useState<InspectorColumnFilterMode>("all");
+  const [expandedStructPaths, setExpandedStructPaths] = useState<
+    Record<string, boolean>
+  >({});
+  const [filterCollapsedPaths, setFilterCollapsedPaths] = useState<
+    Record<string, boolean>
+  >({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const currentTarget =
@@ -66,11 +79,17 @@ export function ObjectInspectorModal() {
     if (!currentTarget) return;
     setColSearch("");
     setColModeFilter("all");
+    setExpandedStructPaths({});
+    setFilterCollapsedPaths({});
   }, [
     currentTarget?.projectId,
     currentTarget?.datasetId,
     currentTarget?.resourceName,
   ]);
+
+  useEffect(() => {
+    setFilterCollapsedPaths({});
+  }, [colSearch, colModeFilter]);
 
   useEffect(() => {
     if (!currentTarget) return;
@@ -83,28 +102,67 @@ export function ObjectInspectorModal() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [currentTarget, closeObjectInspector]);
 
-  const filteredColumns = useMemo(() => {
-    const cols = inspectorDetail?.columns ?? [];
-    const q = colSearch.trim().toLowerCase();
-    return cols.filter((c) => {
-      if (
-        colModeFilter === "keys" &&
-        !c.isPartitionColumn &&
-        c.clusterOrder === null &&
-        !c.isPrimaryKey &&
-        !c.isForeignKey
-      ) {
-        return false;
+  const expandablePaths = useMemo(
+    () => collectExpandableColumnPaths(inspectorDetail?.columns ?? []),
+    [inspectorDetail?.columns]
+  );
+
+  const isFilteringColumns =
+    colSearch.trim().length > 0 || colModeFilter !== "all";
+
+  const visibleColumnRows = useMemo(
+    () =>
+      buildInspectorColumnRows(inspectorDetail?.columns ?? [], {
+        search: colSearch,
+        modeFilter: colModeFilter,
+        expandedPaths: expandedStructPaths,
+        filterCollapsedPaths,
+      }),
+    [
+      inspectorDetail?.columns,
+      colSearch,
+      colModeFilter,
+      expandedStructPaths,
+      filterCollapsedPaths,
+    ]
+  );
+
+  const toggleStructExpanded = (columnPath: string, currentlyExpanded: boolean) => {
+    if (isFilteringColumns) {
+      setFilterCollapsedPaths((prev) => ({
+        ...prev,
+        [columnPath]: currentlyExpanded,
+      }));
+      if (!currentlyExpanded) {
+        setExpandedStructPaths((prev) => ({ ...prev, [columnPath]: true }));
       }
-      if (colModeFilter === "restricted" && !c.isRestricted) {
-        return false;
+      return;
+    }
+    setExpandedStructPaths((prev) => ({
+      ...prev,
+      [columnPath]: !currentlyExpanded,
+    }));
+  };
+
+  const expandAllStructs = () => {
+    const next: Record<string, boolean> = {};
+    for (const path of expandablePaths) {
+      next[path] = true;
+    }
+    setExpandedStructPaths(next);
+    setFilterCollapsedPaths({});
+  };
+
+  const collapseAllStructs = () => {
+    setExpandedStructPaths({});
+    if (isFilteringColumns) {
+      const nextCollapsed: Record<string, boolean> = {};
+      for (const path of expandablePaths) {
+        nextCollapsed[path] = true;
       }
-      if (!q) return true;
-      const hay =
-        `${c.columnPath} ${c.formattedType} ${c.description ?? ""} ${c.policyTags.join(" ")}`.toLowerCase();
-      return hay.includes(q);
-    });
-  }, [inspectorDetail?.columns, colSearch, colModeFilter]);
+      setFilterCollapsedPaths(nextCollapsed);
+    }
+  };
 
   const counts = useMemo(() => {
     const cols = inspectorDetail?.columns ?? [];
@@ -421,7 +479,26 @@ export function ObjectInspectorModal() {
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2 text-[11px]">
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                    {expandablePaths.length > 0 && (
+                      <div className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[10px]">
+                        <button
+                          type="button"
+                          onClick={expandAllStructs}
+                          className="rounded px-1.5 py-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                        >
+                          Expand all
+                        </button>
+                        <span className="text-zinc-700">|</span>
+                        <button
+                          type="button"
+                          onClick={collapseAllStructs}
+                          className="rounded px-1.5 py-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                        >
+                          Collapse all
+                        </button>
+                      </div>
+                    )}
                     <div className="inline-flex rounded-md border border-zinc-800 bg-zinc-900 p-0.5">
                       {(
                         [
@@ -454,7 +531,7 @@ export function ObjectInspectorModal() {
                 </div>
 
                 <div className="min-h-0 flex-1 overflow-auto">
-                  {filteredColumns.length === 0 ? (
+                  {visibleColumnRows.length === 0 ? (
                     <div className="flex h-48 items-center justify-center text-xs text-zinc-500">
                       No columns match the current filter.
                     </div>
@@ -470,32 +547,81 @@ export function ObjectInspectorModal() {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-zinc-900">
-                        {filteredColumns.map((col) => (
-                          <tr
-                            key={`${col.columnPath}:${col.mode}`}
-                            className="align-top hover:bg-zinc-900/40"
-                          >
-                            <td
-                              style={{ paddingLeft: `${16 + col.depth * 16}px` }}
-                              className="py-2 pr-3 font-mono-code text-zinc-100"
-                              title={col.columnPath}
+                        {visibleColumnRows.map((row) => {
+                          const col = row.column;
+                          return (
+                            <tr
+                              key={`${col.columnPath}:${col.mode}`}
+                              className={`align-top hover:bg-zinc-900/40 ${
+                                row.isAncestorOnly ? "opacity-75" : ""
+                              }`}
                             >
-                              <div className="flex items-center gap-1.5">
-                                {col.depth > 0 && (
-                                  <span className="text-zinc-600">└</span>
-                                )}
-                                <span
-                                  className={
-                                    col.dataType.toUpperCase() === "RECORD" ||
-                                    col.dataType.toUpperCase() === "STRUCT"
-                                      ? "font-semibold text-amber-200"
-                                      : ""
-                                  }
-                                >
-                                  {col.name}
-                                </span>
-                              </div>
-                            </td>
+                              <td
+                                style={{ paddingLeft: `${12 + col.depth * 16}px` }}
+                                className="py-2 pr-3 font-mono-code text-zinc-100"
+                                title={col.columnPath}
+                              >
+                                <div className="flex items-center gap-1.5">
+                                  {row.hasChildren ? (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        toggleStructExpanded(
+                                          col.columnPath,
+                                          row.expanded
+                                        )
+                                      }
+                                      aria-label={
+                                        row.expanded
+                                          ? `Collapse ${col.name}`
+                                          : `Expand ${col.name}`
+                                      }
+                                      className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                                    >
+                                      {row.expanded ? (
+                                        <ChevronDown className="h-3.5 w-3.5" />
+                                      ) : (
+                                        <ChevronRight className="h-3.5 w-3.5" />
+                                      )}
+                                    </button>
+                                  ) : (
+                                    <span className="inline-block w-4 shrink-0" />
+                                  )}
+                                  {col.depth > 0 && (
+                                    <span className="text-zinc-600">└</span>
+                                  )}
+                                  {row.hasChildren ? (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        toggleStructExpanded(
+                                          col.columnPath,
+                                          row.expanded
+                                        )
+                                      }
+                                      className="text-left font-semibold text-amber-200 hover:underline"
+                                    >
+                                      {col.name}
+                                    </button>
+                                  ) : (
+                                    <span
+                                      className={
+                                        col.dataType.toUpperCase() === "RECORD" ||
+                                        col.dataType.toUpperCase() === "STRUCT"
+                                          ? "font-semibold text-amber-200"
+                                          : ""
+                                      }
+                                    >
+                                      {col.name}
+                                    </span>
+                                  )}
+                                  {row.hasChildren && (
+                                    <span className="rounded bg-zinc-900 px-1.5 py-0.2 font-sans text-[10px] font-normal text-zinc-500 ring-1 ring-zinc-800">
+                                      {row.childCount}
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
                             <td className="px-3 py-2 font-mono-code text-[11px] text-sky-300">
                               {col.formattedType}
                             </td>
@@ -564,23 +690,24 @@ export function ObjectInspectorModal() {
                                 )}
                               </div>
                             </td>
-                            <td className="px-4 py-2 text-[11px] leading-relaxed text-zinc-400">
-                              {col.description && (
-                                <div>{col.description}</div>
-                              )}
-                              {col.defaultValueExpression && (
-                                <div className="mt-0.5 font-mono-code text-[10px] text-zinc-500">
-                                  DEFAULT {col.defaultValueExpression}
-                                </div>
-                              )}
-                              {col.collation && (
-                                <div className="mt-0.5 font-mono-code text-[10px] text-zinc-500">
-                                  COLLATE {col.collation}
-                                </div>
-                              )}
-                            </td>
-                          </tr>
-                        ))}
+                              <td className="px-4 py-2 text-[11px] leading-relaxed text-zinc-400">
+                                {col.description && (
+                                  <div>{col.description}</div>
+                                )}
+                                {col.defaultValueExpression && (
+                                  <div className="mt-0.5 font-mono-code text-[10px] text-zinc-500">
+                                    DEFAULT {col.defaultValueExpression}
+                                  </div>
+                                )}
+                                {col.collation && (
+                                  <div className="mt-0.5 font-mono-code text-[10px] text-zinc-500">
+                                    COLLATE {col.collation}
+                                  </div>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   )}

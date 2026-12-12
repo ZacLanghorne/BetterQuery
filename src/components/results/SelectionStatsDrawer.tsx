@@ -1,5 +1,5 @@
 import { Copy, Sigma, X } from "lucide-react";
-import { formatStatNumber } from "../../lib/grid-tools";
+import { formatStatNumber, formatStatPercent } from "../../lib/grid-tools";
 import { useToastStore } from "../../store/useToastStore";
 import type { SelectionStatsResponse } from "../../types/ipc";
 
@@ -37,6 +37,11 @@ export function SelectionStatsDrawer({
       `Distinct: ${stats.distinctCount.toLocaleString()}${stats.distinctTruncated ? "+" : ""}`,
       `Numeric Cells: ${stats.numericCount.toLocaleString()}`,
       `Sum: ${formatStatNumber(stats.sum)}`,
+      ...(stats.selectedCols === 1 && stats.pctOfColumnTotal !== null
+        ? [
+            `% of Col Total: ${formatStatPercent(stats.pctOfColumnTotal)} (of ${formatStatNumber(stats.columnTotalSum)})`,
+          ]
+        : []),
       `Average: ${formatStatNumber(stats.avg)}`,
       `Min: ${formatStatNumber(stats.min)}`,
       `Max: ${formatStatNumber(stats.max)}`,
@@ -98,7 +103,11 @@ export function SelectionStatsDrawer({
             <div className="flex items-center justify-between rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5 text-[11px] text-zinc-300">
               <span>Selected Range</span>
               <span className="font-mono-code text-sky-300">
-                {stats.selectedRows.toLocaleString()} × {stats.selectedCols}
+                {stats.selectedRows.toLocaleString()}
+                {stats.totalVisibleRows > 0
+                  ? ` / ${stats.totalVisibleRows.toLocaleString()} (${formatStatPercent((stats.selectedRows / stats.totalVisibleRows) * 100)})`
+                  : ""}{" "}
+                × {stats.selectedCols}
               </span>
             </div>
 
@@ -145,6 +154,34 @@ export function SelectionStatsDrawer({
                       </button>
                     );
                   })}
+                  {stats.selectedCols === 1 &&
+                    stats.pctOfColumnTotal !== null && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void copyStatValue(
+                            "% OF COL TOTAL",
+                            formatStatPercent(stats.pctOfColumnTotal)
+                          )
+                        }
+                        title={`Share of total ${formatStatNumber(stats.columnTotalSum)}${stats.columnTotalTruncated ? " (loaded rows)" : ""} — click to copy`}
+                        className="group col-span-2 rounded-lg border border-sky-500/30 bg-sky-500/10 p-2 text-left transition hover:border-sky-500/50 hover:bg-sky-500/15"
+                      >
+                        <div className="flex items-center justify-between text-[10px] text-sky-300">
+                          <span>% OF COL TOTAL</span>
+                          <Copy className="h-2.5 w-2.5 opacity-0 group-hover:opacity-100" />
+                        </div>
+                        <div className="mt-0.5 flex items-baseline justify-between gap-2">
+                          <span className="font-mono-code text-xs font-semibold text-zinc-100">
+                            {formatStatPercent(stats.pctOfColumnTotal)}
+                          </span>
+                          <span className="truncate font-mono-code text-[10px] text-zinc-400">
+                            of {formatStatNumber(stats.columnTotalSum)}
+                            {stats.columnTotalTruncated ? " (loaded)" : ""}
+                          </span>
+                        </div>
+                      </button>
+                    )}
                 </div>
               )}
             </div>
@@ -213,6 +250,16 @@ export function SelectionStatsDrawer({
                             <span className="text-zinc-500">MAX </span>
                             {formatStatNumber(col.max)}
                           </div>
+                          {col.pctOfColumnTotal !== null && (
+                            <div className="col-span-2 truncate text-sky-300">
+                              <span className="text-zinc-500">% OF TOTAL </span>
+                              {formatStatPercent(col.pctOfColumnTotal)}
+                              <span className="text-zinc-500">
+                                {" "}
+                                (of {formatStatNumber(col.columnTotalSum)})
+                              </span>
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>

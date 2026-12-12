@@ -88,6 +88,7 @@ export interface CopilotProposalReplaceSpan {
 
 export interface CopilotSqlProposal {
   id: string;
+  segmentIndex: number;
   sql: string;
   applySql: string;
   target: CopilotEditTarget;
@@ -133,6 +134,7 @@ export function buildBigQueryChatPrompt(input: BigQueryChatPromptInput): string 
       "- `-- betterquery-edit: statement` when editing a single query/statement inside a multi-statement script (returns ONLY that single statement without omitting/deleting other queries).",
       "- `-- betterquery-edit: lines <start>-<end>` when replacing an explicit 1-based line range.",
       "- `-- betterquery-edit: full` ONLY when returning the complete, untruncated script (never omit unchanged queries under `full`).",
+      "When explaining SQL, answering questions, or showing illustrative examples that are NOT meant as an edit to apply, output a normal ```sql fenced block WITHOUT any `-- betterquery-edit:` directive.",
     ].join("\n"),
     `Active Tab: ${input.tabTitle}`,
   ];
@@ -486,7 +488,8 @@ export function extractSqlProposals(
   const proposals: CopilotSqlProposal[] = [];
   let idx = 0;
 
-  for (const seg of segments) {
+  for (let segIdx = 0; segIdx < segments.length; segIdx++) {
+    const seg = segments[segIdx];
     if (seg.kind !== "code") continue;
     const isSql =
       seg.language === "sql" ||
@@ -494,6 +497,8 @@ export function extractSqlProposals(
       seg.language === "bqsql" ||
       seg.language === "";
     if (!isSql || !seg.code.trim()) continue;
+    // Only treat a SQL block as an editor Diff proposal when Copilot explicitly tagged it with `-- betterquery-edit: ...`.
+    if (seg.editTarget === null) continue;
 
     let target: CopilotEditTarget = "full";
     let originalSql = fullScriptSql;
@@ -566,6 +571,7 @@ export function extractSqlProposals(
     idx += 1;
     proposals.push({
       id: `${messageId}-prop-${idx}`,
+      segmentIndex: segIdx,
       sql: seg.code,
       applySql,
       target,

@@ -1,5 +1,6 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
+  BarChart3,
   Clock,
   Copy,
   ExternalLink,
@@ -26,6 +27,7 @@ import {
   type ContextMenuItem,
   type ContextMenuState,
 } from "../ui/ContextMenu";
+import { JobHistoryStatsModal } from "./JobHistoryStatsModal";
 
 export function QueryHistoryTab() {
   const { createTab } = useWorkspaceStore();
@@ -33,6 +35,7 @@ export function QueryHistoryTab() {
   const [entries, setEntries] = useState<QueryHistoryEntry[]>([]);
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(false);
+  const [statsOpen, setStatsOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
   const loadHistory = useCallback(async (q: string) => {
@@ -163,6 +166,15 @@ export function QueryHistoryTab() {
         </div>
         <button
           type="button"
+          onClick={() => setStatsOpen(true)}
+          title="View daily GB processed, cost, and job stats"
+          className="flex items-center gap-1.5 rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 hover:border-sky-500/40 hover:bg-sky-500/10 hover:text-sky-200"
+        >
+          <BarChart3 className="h-3.5 w-3.5 text-sky-400" />
+          <span>Stats</span>
+        </button>
+        <button
+          type="button"
           onClick={() => void loadHistory(search)}
           className="flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
         >
@@ -274,6 +286,10 @@ export function QueryHistoryTab() {
       </div>
 
       <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
+      <JobHistoryStatsModal
+        open={statsOpen}
+        onClose={() => setStatsOpen(false)}
+      />
     </div>
   );
 }

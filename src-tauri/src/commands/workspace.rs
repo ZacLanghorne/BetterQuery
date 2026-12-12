@@ -1,6 +1,7 @@
 use crate::db::workspace_repo::{
-    delete_tab, get_or_create_active_profile, get_settings, list_query_history, list_tabs,
-    save_settings, set_active_tab, upsert_tab, AppSettings, QueryHistoryEntry, WorkspaceTab,
+    delete_tab, get_or_create_active_profile, get_query_history_stats, get_settings,
+    list_query_history, list_tabs, save_settings, set_active_tab, upsert_tab, AppSettings,
+    QueryHistoryEntry, QueryHistoryStats, WorkspaceTab,
 };
 use crate::error::AppError;
 use crate::state::AppState;
@@ -134,6 +135,15 @@ pub async fn history_list(
     search: Option<String>,
 ) -> Result<Vec<QueryHistoryEntry>, AppError> {
     list_query_history(&state.db, limit.unwrap_or(100), search.as_deref())
+}
+
+#[tauri::command]
+pub async fn history_stats(
+    state: State<'_, AppState>,
+    days: Option<u32>,
+    tz_offset_secs: Option<i32>,
+) -> Result<QueryHistoryStats, AppError> {
+    get_query_history_stats(&state.db, days, tz_offset_secs.unwrap_or(0))
 }
 
 #[tauri::command]

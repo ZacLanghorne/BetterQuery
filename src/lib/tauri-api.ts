@@ -35,6 +35,7 @@ import type {
   PagedResult,
   QueryExecutionResult,
   QueryHistoryEntry,
+  QueryHistoryStats,
   QueryParameterInput,
   ResourceSchemaDetail,
   ResultWindowResponse,
@@ -104,6 +105,11 @@ export const tauriApi = {
     invoke<QueryHistoryEntry[]>("history_list", {
       limit,
       search: search ?? null,
+    }),
+  historyStats: (days: number | null) =>
+    invoke<QueryHistoryStats>("history_stats", {
+      days,
+      tzOffsetSecs: -new Date().getTimezoneOffset() * 60,
     }),
   setWindowTheme: (theme: string) => invoke<void>("window_set_theme", { theme }),
   windowConfirmClose: () => invoke<void>("window_confirm_close"),

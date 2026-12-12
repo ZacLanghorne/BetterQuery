@@ -119,9 +119,56 @@ describe("splitMarkdownSegments & extractSqlProposals", () => {
     expect(proposals[0].diff.removedLines).toBeGreaterThan(0);
   });
 
+  it("treats explanatory SQL blocks without -- betterquery-edit as snippets rather than diff proposals", () => {
+    const reply = [
+      "Here is how `QUALIFY` works in BigQuery:",
+      "",
+      "```sql",
+      "SELECT user_id, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY ts DESC) AS rn",
+      "FROM `proj.ds.events`",
+      "QUALIFY rn = 1;",
+      "```",
+    ].join("\n");
+
+    const proposals = extractSqlProposals(
+      reply,
+      "SELECT * FROM `proj.ds.other`;",
+      null,
+      "msg-explain"
+    );
+    expect(proposals).toHaveLength(0);
+  });
+
+  it("matches proposals by exact segmentIndex when explanatory SQL precedes an edit proposal", () => {
+    const reply = [
+      "First, this shows the pattern:",
+      "",
+      "```sql",
+      "SELECT 1 AS example;",
+      "```",
+      "",
+      "Here is the fix for your query:",
+      "",
+      "```sql",
+      "-- betterquery-edit: full",
+      "SELECT id FROM `proj.ds.events`;",
+      "```",
+    ].join("\n");
+
+    const proposals = extractSqlProposals(
+      reply,
+      "SELECT * FROM `proj.ds.events`;",
+      null,
+      "msg-mixed"
+    );
+    expect(proposals).toHaveLength(1);
+    expect(proposals[0].segmentIndex).toBe(3);
+    expect(proposals[0].target).toBe("full");
+  });
+
   it("ignores SQL blocks identical to the baseline", () => {
     const proposals = extractSqlProposals(
-      "```sql\nSELECT 1\n```",
+      "```sql\n-- betterquery-edit: full\nSELECT 1\n```",
       "SELECT 1",
       null,
       "msg-2"
@@ -149,6 +196,7 @@ describe("splitMarkdownSegments & extractSqlProposals", () => {
       "Optimized Query 2 to prune columns:",
       "",
       "```sql",
+      "-- betterquery-edit: statement",
       "SELECT customer_id, email",
       "FROM `proj.core.customers`",
       "WHERE status = 'active'",

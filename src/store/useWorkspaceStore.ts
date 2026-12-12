@@ -34,24 +34,6 @@ import {
   useSettingsStore,
 } from "./useSettingsStore";
 
-const DEFAULT_SQL = `-- BetterQuery
--- Press Ctrl+Enter to run highlighted selection or statement under cursor.
--- Open a local folder in the Files sidebar (Ctrl+Shift+E) or press Ctrl+S to save scripts.
-
-SELECT
-  word,
-  SUM(word_count) AS total_occurrences
-FROM
-  \`bigquery-public-data.samples.shakespeare\`
-WHERE
-  LENGTH(word) > 5
-GROUP BY
-  word
-ORDER BY
-  total_occurrences DESC
-LIMIT 50;
-`;
-
 export type DryRunStatus = "idle" | "validating" | "valid" | "error";
 
 export interface TabRuntimeState {
@@ -570,7 +552,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       id: firstId,
       profileId,
       title: "Query 1",
-      sqlContent: DEFAULT_SQL,
+      sqlContent: "",
       sortOrder: 0,
       location: loc,
       maxBytesBilled: null,

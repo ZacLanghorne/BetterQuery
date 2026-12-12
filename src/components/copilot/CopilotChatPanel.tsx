@@ -362,7 +362,6 @@ export function CopilotChatPanel({
     dryRuns: Record<string, CopilotProposalDryRun>
   ) => {
     const segments = splitMarkdownSegments(content);
-    let sqlBlockIndex = 0;
 
     return (
       <div className="space-y-2 text-xs leading-relaxed">
@@ -376,7 +375,9 @@ export function CopilotChatPanel({
             seg.language === "bigquery" ||
             seg.language === "bqsql" ||
             seg.language === "";
-          const matchedProposal = isSql ? proposals[sqlBlockIndex++] : undefined;
+          const matchedProposal = isSql
+            ? proposals.find((p) => p.segmentIndex === i)
+            : undefined;
           if (matchedProposal) {
             return renderProposalCard(
               messageId,
