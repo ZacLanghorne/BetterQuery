@@ -5,6 +5,41 @@ export const OS_FILE_DROP_EVENT = "betterquery://os-file-drop";
 export const OS_FILE_DROP_MESSAGE_TYPE = "betterquery:os-file-drop";
 export const OS_FILE_DROP_PANE_ATTR = "data-os-file-drop-pane";
 
+const UPLOADABLE_DATA_EXTENSIONS = new Set([
+  ".csv",
+  ".tsv",
+  ".xlsx",
+  ".xls",
+  ".xlsb",
+  ".parquet",
+]);
+
+export function isUploadableDataFilePath(path: string): boolean {
+  const clean = path.trim().toLowerCase();
+  for (const ext of UPLOADABLE_DATA_EXTENSIONS) {
+    if (clean.endsWith(ext) && clean.length > ext.length) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function partitionDroppedPaths(paths: readonly string[]): {
+  dataFiles: string[];
+  editorFiles: string[];
+} {
+  const dataFiles: string[] = [];
+  const editorFiles: string[] = [];
+  for (const path of paths) {
+    if (isUploadableDataFilePath(path)) {
+      dataFiles.push(path);
+    } else {
+      editorFiles.push(path);
+    }
+  }
+  return { dataFiles, editorFiles };
+}
+
 export interface OsFileDropEventPayload {
   paths: string[];
   pane: EditorPane;

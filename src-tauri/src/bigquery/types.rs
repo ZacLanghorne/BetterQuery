@@ -161,6 +161,135 @@ pub struct BqConnectionProperty {
     pub value: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BqDestinationTableRef {
+    pub project_id: String,
+    pub dataset_id: String,
+    pub table_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BqLoadJobInsertRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_reference: Option<BqJobReference>,
+    pub configuration: BqLoadJobConfiguration,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BqLoadJobConfiguration {
+    pub load: BqLoadConfiguration,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BqLoadConfiguration {
+    pub destination_table: BqDestinationTableRef,
+    pub source_format: String,
+    pub autodetect: bool,
+    pub write_disposition: String,
+    pub create_disposition: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub connection_properties: Vec<BqConnectionProperty>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field_delimiter: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_leading_rows: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_quoted_newlines: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_jagged_rows: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_bad_records: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
+}
+
+pub struct LoadJobCsvConfig<'a> {
+    pub field_delimiter: &'a str,
+    pub skip_leading_rows: u32,
+    pub quote: &'a str,
+    pub allow_quoted_newlines: bool,
+    pub allow_jagged_rows: bool,
+    pub max_bad_records: u32,
+    pub encoding: &'a str,
+}
+
+pub struct LoadJobRequestOptions<'a> {
+    pub billing_project_id: &'a str,
+    pub job_id: Option<&'a str>,
+    pub location: Option<&'a str>,
+    pub destination_project_id: &'a str,
+    pub destination_dataset_id: &'a str,
+    pub destination_table_id: &'a str,
+    pub source_format: &'a str,
+    pub write_disposition: &'a str,
+    pub session_id: Option<&'a str>,
+    pub csv: Option<LoadJobCsvConfig<'a>>,
+}
+
+pub fn build_load_job_request(opts: LoadJobRequestOptions<'_>) -> BqLoadJobInsertRequest {
+    let mut connection_properties = Vec::new();
+    if let Some(sid) = opts.session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        connection_properties.push(BqConnectionProperty {
+            key: "session_id".to_string(),
+            value: sid.to_string(),
+        });
+    }
+
+    let clean_loc = opts
+        .location
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToOwned::to_owned);
+
+    let job_reference = if opts.job_id.is_some() || clean_loc.is_some() {
+        Some(BqJobReference {
+            project_id: Some(opts.billing_project_id.to_string()),
+            job_id: opts.job_id.map(ToOwned::to_owned),
+            location: clean_loc,
+        })
+    } else {
+        None
+    };
+
+    let is_csv = opts.source_format.eq_ignore_ascii_case("CSV");
+    let csv_cfg = if is_csv { opts.csv } else { None };
+
+    BqLoadJobInsertRequest {
+        job_reference,
+        configuration: BqLoadJobConfiguration {
+            load: BqLoadConfiguration {
+                destination_table: BqDestinationTableRef {
+                    project_id: opts.destination_project_id.to_string(),
+                    dataset_id: opts.destination_dataset_id.to_string(),
+                    table_id: opts.destination_table_id.to_string(),
+                },
+                source_format: opts.source_format.to_ascii_uppercase(),
+                autodetect: true,
+                write_disposition: opts.write_disposition.to_string(),
+                create_disposition: "CREATE_IF_NEEDED".to_string(),
+                connection_properties,
+                field_delimiter: csv_cfg.as_ref().map(|c| c.field_delimiter.to_string()),
+                skip_leading_rows: csv_cfg.as_ref().map(|c| c.skip_leading_rows),
+                quote: csv_cfg.as_ref().map(|c| c.quote.to_string()),
+                allow_quoted_newlines: csv_cfg.as_ref().map(|c| c.allow_quoted_newlines),
+                allow_jagged_rows: csv_cfg.as_ref().map(|c| c.allow_jagged_rows),
+                max_bad_records: csv_cfg.as_ref().map(|c| c.max_bad_records),
+                encoding: csv_cfg
+                    .as_ref()
+                    .map(|c| c.encoding.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+            },
+        },
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BqJobResponse {
@@ -195,6 +324,16 @@ pub struct BqJobStatistics {
     pub total_bytes_processed: Option<String>,
     pub session_info: Option<BqSessionInfo>,
     pub query: Option<BqQueryStatistics>,
+    #[serde(default)]
+    pub load: Option<BqLoadStatistics>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BqLoadStatistics {
+    pub output_rows: Option<String>,
+    pub output_bytes: Option<String>,
+    pub bad_records: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -731,5 +870,77 @@ mod tests {
         }])
         .expect_err("invalid param name");
         assert!(err.to_string().contains("Invalid BigQuery parameter name"));
+    }
+
+    #[test]
+    fn builds_load_job_requests_for_session_permanent_and_parquet() {
+        let session_req = build_load_job_request(LoadJobRequestOptions {
+            billing_project_id: "bill-proj",
+            job_id: Some("bq_upload_1"),
+            location: Some("US"),
+            destination_project_id: "bill-proj",
+            destination_dataset_id: "_SESSION",
+            destination_table_id: "uploaded_sales",
+            source_format: "CSV",
+            write_disposition: "WRITE_TRUNCATE",
+            session_id: Some("sess_999"),
+            csv: Some(LoadJobCsvConfig {
+                field_delimiter: ",",
+                skip_leading_rows: 1,
+                quote: "\"",
+                allow_quoted_newlines: true,
+                allow_jagged_rows: false,
+                max_bad_records: 5,
+                encoding: "UTF-8",
+            }),
+        });
+        let session_json = serde_json::to_value(&session_req).expect("serialize session load");
+        assert_eq!(
+            session_json["configuration"]["load"]["destinationTable"]["datasetId"],
+            "_SESSION"
+        );
+        assert_eq!(
+            session_json["configuration"]["load"]["connectionProperties"][0],
+            serde_json::json!({ "key": "session_id", "value": "sess_999" })
+        );
+        assert_eq!(session_json["configuration"]["load"]["autodetect"], true);
+        assert_eq!(session_json["configuration"]["load"]["fieldDelimiter"], ",");
+        assert_eq!(session_json["configuration"]["load"]["skipLeadingRows"], 1);
+
+        let parquet_req = build_load_job_request(LoadJobRequestOptions {
+            billing_project_id: "bill-proj",
+            job_id: Some("bq_upload_2"),
+            location: Some("EU"),
+            destination_project_id: "wh-proj",
+            destination_dataset_id: "core_ds",
+            destination_table_id: "events",
+            source_format: "PARQUET",
+            write_disposition: "WRITE_APPEND",
+            session_id: None,
+            csv: Some(LoadJobCsvConfig {
+                field_delimiter: ",",
+                skip_leading_rows: 1,
+                quote: "\"",
+                allow_quoted_newlines: false,
+                allow_jagged_rows: false,
+                max_bad_records: 0,
+                encoding: "UTF-8",
+            }),
+        });
+        let parquet_json = serde_json::to_value(&parquet_req).expect("serialize parquet load");
+        assert_eq!(
+            parquet_json["configuration"]["load"]["destinationTable"]["projectId"],
+            "wh-proj"
+        );
+        assert!(parquet_json["configuration"]["load"]
+            .get("connectionProperties")
+            .is_none());
+        assert!(parquet_json["configuration"]["load"]
+            .get("fieldDelimiter")
+            .is_none());
+        assert_eq!(
+            parquet_json["configuration"]["load"]["sourceFormat"],
+            "PARQUET"
+        );
     }
 }

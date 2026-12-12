@@ -614,3 +614,89 @@ export interface FavouritesImportSummary {
   favouritesImported: number;
   favouritesSkipped: number;
 }
+
+export type UploadSourceFormat = "csv" | "excel" | "parquet";
+export type UploadDestinationKind = "session_temp" | "permanent";
+export type UploadWriteDisposition =
+  | "WRITE_EMPTY"
+  | "WRITE_TRUNCATE"
+  | "WRITE_APPEND";
+
+export interface CsvUploadOptions {
+  fieldDelimiter: string;
+  skipLeadingRows: number;
+  quote: string;
+  allowQuotedNewlines: boolean;
+  allowJaggedRows: boolean;
+  maxBadRecords: number;
+  encoding: string;
+}
+
+export interface InspectUploadFileRequest {
+  filePath: string;
+  formatOverride?: UploadSourceFormat | null;
+  sheetName?: string | null;
+  csvOptions?: CsvUploadOptions | null;
+}
+
+export interface UploadFilePreview {
+  filePath: string;
+  fileName: string;
+  sizeBytes: number;
+  detectedFormat: UploadSourceFormat;
+  suggestedTableName: string;
+  sheetNames: string[];
+  selectedSheet: string | null;
+  headers: string[];
+  previewRows: string[][];
+  truncatedPreview: boolean;
+  note: string | null;
+}
+
+export interface UploadTableRequest {
+  uploadId: string;
+  filePath: string;
+  sourceFormat: UploadSourceFormat;
+  destinationKind: UploadDestinationKind;
+  projectId?: string | null;
+  datasetId?: string | null;
+  tableId: string;
+  location?: string | null;
+  sessionId?: string | null;
+  writeDisposition: UploadWriteDisposition;
+  sheetName?: string | null;
+  excelHasHeader?: boolean | null;
+  csvOptions?: CsvUploadOptions | null;
+}
+
+export interface UploadProgressEvent {
+  uploadId: string;
+  phase:
+    | "bootstrapping_session"
+    | "converting_excel"
+    | "uploading"
+    | "loading"
+    | string;
+  bytesUploaded: number;
+  totalBytes: number;
+  message: string;
+}
+
+export interface UploadTableResult {
+  uploadId: string;
+  jobId: string;
+  billingProjectId: string;
+  destinationKind: UploadDestinationKind;
+  projectId: string;
+  datasetId: string;
+  tableId: string;
+  fqn: string;
+  location: string | null;
+  sessionId: string | null;
+  sessionCreated: boolean;
+  outputRows: number | null;
+  outputBytes: number | null;
+  badRecords: number | null;
+  elapsedMs: number;
+  consoleUrl: string;
+}

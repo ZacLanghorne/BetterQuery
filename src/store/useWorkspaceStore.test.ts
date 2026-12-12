@@ -62,6 +62,7 @@ describe("useWorkspaceStore", () => {
       sessionLocked: false,
       sessionAborting: false,
       sessionExpired: false,
+      sessionTempTables: [],
       preferredSessionMode: false,
       preferredLocation: "US",
       pendingGuardConfirmation: null,
@@ -932,5 +933,39 @@ describe("useWorkspaceStore", () => {
     expect(useWorkspaceStore.getState().activePane).toBe("left");
     expect(useWorkspaceStore.getState().leftTabId).toBe(leftFileTabId);
     expect(tauriApi.fsReadFile).toHaveBeenCalledTimes(2);
+  });
+
+  it("adopts a bootstrapped session across tabs, tracks uploaded temp tables, and clears them on end", async () => {
+    await useWorkspaceStore.getState().initTabs("p1", "US");
+    const t1 = useWorkspaceStore.getState().activeTabId;
+    const t2 = await useWorkspaceStore.getState().createTab("SELECT 2");
+
+    useWorkspaceStore
+      .getState()
+      .adoptActiveSession("sess_upload_1", "EU", "sales_temp");
+
+    let state = useWorkspaceStore.getState();
+    expect(state.sessionEnabled).toBe(true);
+    expect(state.sessionId).toBe("sess_upload_1");
+    expect(state.sessionLocation).toBe("EU");
+    expect(state.sessionLocked).toBe(true);
+    expect(state.sessionTempTables).toEqual(["sales_temp"]);
+    expect(state.tabs.find((t) => t.id === t1)?.sessionId).toBe(
+      "sess_upload_1"
+    );
+    expect(state.tabs.find((t) => t.id === t2)?.location).toBe("EU");
+
+    // Case-insensitive dedupe
+    useWorkspaceStore
+      .getState()
+      .adoptActiveSession("sess_upload_1", "EU", "SALES_TEMP");
+    expect(useWorkspaceStore.getState().sessionTempTables).toEqual([
+      "sales_temp",
+    ]);
+
+    await useWorkspaceStore.getState().endTabSession(t1);
+    state = useWorkspaceStore.getState();
+    expect(state.sessionId).toBeNull();
+    expect(state.sessionTempTables).toEqual([]);
   });
 });

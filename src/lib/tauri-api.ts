@@ -29,6 +29,7 @@ import type {
   FileStatResult,
   FileWriteResult,
   FsEntry,
+  InspectUploadFileRequest,
   OAuthClientConfig,
   ObjectInspectorDetail,
   PagedResult,
@@ -42,6 +43,9 @@ import type {
   SessionAbortResult,
   SortDirection,
   UpdateCheckResult,
+  UploadFilePreview,
+  UploadTableRequest,
+  UploadTableResult,
   WorkspaceTab,
 } from "../types/ipc";
 
@@ -416,4 +420,11 @@ export const tauriApi = {
   copilotChatDestroy: (conversationId: string) =>
     invoke<void>("copilot_chat_destroy", { conversationId }),
   copilotQuota: () => invoke<CopilotQuotaPayload | null>("copilot_quota"),
+
+  uploadInspectFile: (request: InspectUploadFileRequest) =>
+    invoke<UploadFilePreview>("upload_inspect_file", { request }),
+  uploadTableData: (request: UploadTableRequest) =>
+    invoke<UploadTableResult>("upload_table_data", { request }),
+  uploadCancel: (uploadId: string) =>
+    invoke<boolean>("upload_cancel", { uploadId }),
 };

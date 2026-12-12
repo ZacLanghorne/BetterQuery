@@ -183,6 +183,7 @@ interface WorkspaceState {
   sessionLocked: boolean;
   sessionAborting: boolean;
   sessionExpired: boolean;
+  sessionTempTables: string[];
   preferredSessionMode: boolean;
   preferredLocation: string;
   pendingGuardConfirmation: GuardConfirmationState | null;
@@ -233,6 +234,11 @@ interface WorkspaceState {
     queryParameters: QueryParameterInput[]
   ) => void;
   toggleTabSessionMode: (tabId: string) => void;
+  adoptActiveSession: (
+    sessionId: string,
+    location: string,
+    uploadedTempTable?: string
+  ) => void;
   endTabSession: (tabId: string) => Promise<void>;
   resetExpiredSession: (tabId: string) => void;
   triggerDryRun: (tabId: string, sqlOverride?: string) => Promise<void>;
@@ -505,6 +511,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   paneByTabId: {},
   initialized: false,
   ...EMPTY_SHARED_SESSION,
+  sessionTempTables: [],
   preferredSessionMode: false,
   preferredLocation: "US",
   pendingGuardConfirmation: null,
@@ -1176,6 +1183,38 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     });
   },
 
+  adoptActiveSession: (sessionId, location, uploadedTempTable) => {
+    const cleanSid = sessionId.trim();
+    if (!cleanSid) return;
+    const cleanLoc = location.trim() || "US";
+    const cleanTable = uploadedTempTable?.trim();
+    set((prev) => {
+      const nextShared: SharedSessionSlice = {
+        sessionEnabled: true,
+        sessionId: cleanSid,
+        sessionLocation: cleanLoc,
+        sessionLocked: true,
+        sessionAborting: false,
+        sessionExpired: false,
+      };
+      const existingTables = prev.sessionTempTables;
+      const nextTables =
+        cleanTable &&
+        !existingTables.some(
+          (t) => t.toLowerCase() === cleanTable.toLowerCase()
+        )
+          ? [...existingTables, cleanTable]
+          : existingTables;
+      return {
+        ...nextShared,
+        sessionTempTables: nextTables,
+        preferredSessionMode: true,
+        preferredLocation: cleanLoc,
+        tabs: prev.tabs.map((t) => applySharedSessionToTab(t, nextShared)),
+      };
+    });
+  },
+
   endTabSession: async (tabId) => {
     const state = get();
     const tab = state.tabs.find((t) => t.id === tabId);
@@ -1202,6 +1241,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     } finally {
       set((prev) => ({
         ...EMPTY_SHARED_SESSION,
+        sessionTempTables: [],
         preferredSessionMode: false,
         tabs: prev.tabs.map((t) =>
           applySharedSessionToTab(t, EMPTY_SHARED_SESSION)
@@ -1222,6 +1262,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       };
       return {
         ...nextShared,
+        sessionTempTables: [],
         tabs: prev.tabs.map((t) => {
           const synced = applySharedSessionToTab(t, nextShared);
           return t.id === tabId ? { ...synced, runError: null } : synced;

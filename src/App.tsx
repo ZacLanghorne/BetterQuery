@@ -28,6 +28,10 @@ import { ShortcutsModal } from "./components/ShortcutsModal";
 import { ErrorBoundary } from "./components/ui/ErrorBoundary";
 import { ToastHost } from "./components/ui/ToastHost";
 import {
+  openUploadDataModal,
+  UploadDataModal,
+} from "./components/upload/UploadDataModal";
+import {
   clearActiveDragPayload,
   readBetterQueryDrag,
 } from "./lib/drag-payload";
@@ -38,6 +42,7 @@ import {
   OS_FILE_DROP_PANE_ATTR,
   type OsFileDropEventPayload,
   parseOsFileDropPane,
+  partitionDroppedPaths,
   postOsFileDropToHost,
 } from "./lib/os-file-drop";
 import type { EditorPane } from "./lib/split-tabs";
@@ -468,7 +473,20 @@ export function App() {
           }
           const store = useWorkspaceStore.getState();
           const targetPane = store.splitEnabled ? event.payload.pane : undefined;
-          for (const filePath of paths) {
+          const { dataFiles, editorFiles } = partitionDroppedPaths(paths);
+          if (dataFiles.length > 0) {
+            openUploadDataModal({ filePath: dataFiles[0] });
+            if (dataFiles.length > 1) {
+              useToastStore
+                .getState()
+                .showToast(
+                  `Loaded first data file for upload (${dataFiles.length} data files dropped).`,
+                  "info",
+                  4000
+                );
+            }
+          }
+          for (const filePath of editorFiles) {
             try {
               await useWorkspaceStore
                 .getState()
@@ -686,7 +704,7 @@ export function App() {
                   {osFileDropPane === "left" && (
                     <div className="pointer-events-none absolute inset-2 z-30 flex items-center justify-center gap-2 rounded-lg border-2 border-dashed border-sky-400/70 bg-sky-500/10 text-xs font-medium text-sky-200 backdrop-blur-[1px]">
                       <FileCode2 className="h-4 w-4 text-sky-400" />
-                      <span>Drop file to open in Editor</span>
+                      <span>Drop SQL file to open or data file to upload</span>
                     </div>
                   )}
                 </div>
@@ -778,8 +796,8 @@ export function App() {
                               <FileCode2 className="h-4 w-4 text-sky-400" />
                               <span>
                                 {pane === "left"
-                                  ? "Drop file to open in Left Pane"
-                                  : "Drop file to open in Right Pane"}
+                                  ? "Drop SQL file to open in Left Pane, or data file to upload"
+                                  : "Drop SQL file to open in Right Pane, or data file to upload"}
                               </span>
                             </div>
                           )}
@@ -839,6 +857,7 @@ export function App() {
       />
       <ProjectPickerModal />
       <ObjectInspectorModal />
+      <UploadDataModal />
       <SettingsModal
         openModal={settingsOpen}
         initialCategory={settingsInitialCategory}

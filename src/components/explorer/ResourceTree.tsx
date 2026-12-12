@@ -56,6 +56,7 @@ import type {
   CachedResourceSummary,
 } from "../../types/ipc";
 import { ContextMenu, type ContextMenuState } from "../ui/ContextMenu";
+import { openUploadDataModal } from "../upload/UploadDataModal";
 import {
   buildExplorerContextMenuItems,
   type ExplorerContextTarget,
@@ -433,6 +434,22 @@ export function ResourceTree() {
         },
         inspectObject: (objTarget) => {
           void openObjectInspector(objTarget);
+        },
+        uploadToDataset: (projectId, datasetId) => {
+          openUploadDataModal({
+            destinationKind: "permanent",
+            projectId,
+            datasetId,
+          });
+        },
+        uploadToTable: (projectId, datasetId, tableId) => {
+          openUploadDataModal({
+            destinationKind: "permanent",
+            projectId,
+            datasetId,
+            tableId,
+            writeDisposition: "WRITE_APPEND",
+          });
         },
         toggleFavourite,
         copyText: async (text, label) => {

@@ -8,6 +8,7 @@ import {
   Star,
   TableProperties,
   TerminalSquare,
+  Upload,
 } from "lucide-react";
 import { buildSelectQueryForResource } from "../../lib/context-menu-utils";
 import { mapResourceTypeToFavKind } from "../../store/useExplorerStore";
@@ -38,6 +39,8 @@ export interface ExplorerContextDeps {
   refreshDataset: (projectId: string, datasetId: string) => Promise<void>;
   removeProject?: (projectId: string) => Promise<void>;
   inspectObject?: (target: ObjectInspectorTarget) => void;
+  uploadToDataset?: (projectId: string, datasetId: string) => void;
+  uploadToTable?: (projectId: string, datasetId: string, tableId: string) => void;
   toggleFavourite: (input: {
     kind: FavouriteKind;
     projectId: string;
@@ -138,6 +141,18 @@ export function buildExplorerContextMenuItems(
         icon: <RefreshCw className="h-3.5 w-3.5 text-sky-400" />,
         onSelect: () => deps.refreshDataset(target.projectId, target.datasetId),
       },
+      ...(deps.uploadToDataset
+        ? [
+            {
+              kind: "action" as const,
+              id: "upload-to-dataset",
+              label: "Upload Data to Dataset...",
+              icon: <Upload className="h-3.5 w-3.5 text-sky-400" />,
+              onSelect: () =>
+                deps.uploadToDataset?.(target.projectId, target.datasetId),
+            },
+          ]
+        : []),
       { kind: "separator", id: "sep-ds" },
       {
         kind: "action",
@@ -227,7 +242,23 @@ export function buildExplorerContextMenuItems(
         label: "Refresh columns",
         icon: <RefreshCw className="h-3.5 w-3.5 text-violet-400" />,
         onSelect: () => deps.selectResource(resTarget, true),
-      }
+      },
+      ...(target.resourceType.toUpperCase() === "TABLE" && deps.uploadToTable
+        ? [
+            {
+              kind: "action" as const,
+              id: "upload-to-table",
+              label: "Append / Overwrite Data...",
+              icon: <Upload className="h-3.5 w-3.5 text-sky-400" />,
+              onSelect: () =>
+                deps.uploadToTable?.(
+                  target.projectId,
+                  target.datasetId,
+                  target.resourceName
+                ),
+            },
+          ]
+        : [])
     );
   }
 

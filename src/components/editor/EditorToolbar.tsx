@@ -23,6 +23,7 @@ import {
   Square,
   Star,
   Trash2,
+  Upload,
   X,
   Zap,
 } from "lucide-react";
@@ -38,6 +39,7 @@ import {
   findUnconfiguredQueryParams,
 } from "../../lib/bq-query-params";
 import { openSaveQueryFavouriteModal } from "../explorer/SaveQueryFavouriteModal";
+import { openUploadDataModal } from "../upload/UploadDataModal";
 import {
   getStatementAtOffset,
   splitBigQueryStatements,
@@ -452,6 +454,23 @@ export function EditorToolbar() {
                   : ""}
               </span>
             )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              openUploadDataModal({
+                destinationKind:
+                  tab.sessionEnabled || tab.sessionId
+                    ? "session_temp"
+                    : "permanent",
+              })
+            }
+            title="Upload CSV, Excel, or Parquet to BigQuery"
+            className="flex h-7 items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 text-xs text-zinc-300 transition hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-100"
+          >
+            <Upload className="h-3.5 w-3.5 text-sky-400" />
+            <span className="hidden sm:inline">Upload</span>
           </button>
 
           {/* Consolidated Tab Execution Options Popover (Location, Row Limit, Guard, Cache) */}

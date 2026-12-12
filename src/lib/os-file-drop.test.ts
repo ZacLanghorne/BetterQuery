@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   isExternalOsFileDrag,
+  isUploadableDataFilePath,
   normalizeDroppedPaths,
   OS_FILE_DROP_MESSAGE_TYPE,
   parseOsFileDropPane,
+  partitionDroppedPaths,
   postOsFileDropToHost,
   serializeOsFileDropMessage,
 } from "./os-file-drop";
@@ -80,5 +82,28 @@ describe("os-file-drop helpers", () => {
       "C:\\sql\\models\\daily.sql",
       "C:\\sql\\models\\weekly.sql",
     ]);
+  });
+
+  it("identifies uploadable data files and partitions dropped paths", () => {
+    expect(isUploadableDataFilePath("C:\\data\\sales.CSV")).toBe(true);
+    expect(isUploadableDataFilePath("C:\\data\\metrics.tsv")).toBe(true);
+    expect(isUploadableDataFilePath("C:\\data\\workbook.xlsx")).toBe(true);
+    expect(isUploadableDataFilePath("C:\\data\\legacy.xls")).toBe(true);
+    expect(isUploadableDataFilePath("C:\\data\\binary.xlsb")).toBe(true);
+    expect(isUploadableDataFilePath("C:\\data\\events.parquet")).toBe(true);
+    expect(isUploadableDataFilePath("C:\\sql\\query.sql")).toBe(false);
+    expect(isUploadableDataFilePath(".csv")).toBe(false);
+
+    expect(
+      partitionDroppedPaths([
+        "C:\\sql\\query.sql",
+        "C:\\data\\sales.csv",
+        "C:\\data\\report.xlsx",
+        "C:\\notes\\readme.txt",
+      ])
+    ).toEqual({
+      dataFiles: ["C:\\data\\sales.csv", "C:\\data\\report.xlsx"],
+      editorFiles: ["C:\\sql\\query.sql", "C:\\notes\\readme.txt"],
+    });
   });
 });

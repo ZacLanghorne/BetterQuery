@@ -1,6 +1,7 @@
 pub mod error_parser;
 pub mod jobs;
 pub mod limit_rewriter;
+pub mod load;
 pub mod metadata;
 pub mod types;
 pub mod value_decoder;
@@ -15,6 +16,7 @@ use std::time::Duration;
 use tokio::time::sleep;
 
 pub const BQ_API_BASE: &str = "https://bigquery.googleapis.com/bigquery/v2";
+pub const BQ_UPLOAD_API_BASE: &str = "https://bigquery.googleapis.com/upload/bigquery/v2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RetryDecision {
@@ -59,6 +61,14 @@ pub struct BigQueryClient {
 impl BigQueryClient {
     pub fn new(http: reqwest::Client, auth: Arc<AuthManager>) -> Self {
         Self { http, auth }
+    }
+
+    pub(crate) fn http_client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    pub(crate) fn auth(&self) -> &Arc<AuthManager> {
+        &self.auth
     }
 
     pub async fn get_json(
