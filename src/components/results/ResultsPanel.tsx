@@ -78,6 +78,7 @@ export function ResultsPanel() {
   const [draftResultTabLabel, setDraftResultTabLabel] = useState("");
   const committingRenameRef = useRef(false);
   const cancelledRenameRef = useRef(false);
+  const copyMarkdownRef = useRef<(() => Promise<void>) | null>(null);
   const [runElapsedMs, setRunElapsedMs] = useState(0);
 
   const editorTab = tabs.find((t) => t.id === activeTabId);
@@ -581,6 +582,9 @@ export function ResultsPanel() {
                 <VirtualDataGrid
                   result={result}
                   onStatusChange={setGridStatus}
+                  onRegisterCopyMarkdown={(fn) => {
+                    copyMarkdownRef.current = fn;
+                  }}
                 />
               ) : !runError && !running ? (
                 <div className="flex h-full flex-col items-center justify-center gap-1.5 text-xs text-zinc-500">
@@ -725,6 +729,9 @@ export function ResultsPanel() {
               resultId={result.resultId}
               jobId={result.jobId}
               placement="up"
+              onCopyAsMarkdown={async () => {
+                await copyMarkdownRef.current?.();
+              }}
             />
             <button
               type="button"

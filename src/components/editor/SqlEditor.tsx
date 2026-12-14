@@ -2,6 +2,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   BookOpen,
   Clipboard,
+  Columns3,
   Command,
   Copy,
   Download,
@@ -66,7 +67,16 @@ import {
   findMarkdownLinkAtPosition,
   findSqlMarkdownBlocks,
 } from "../../lib/sql-markdown-blocks";
-import { prefetchSchemasForSql } from "../../lib/table-schema-prefetch";
+import {
+  ensureTableSchemaCached,
+  prefetchSchemasForSql,
+} from "../../lib/table-schema-prefetch";
+import { tauriApi } from "../../lib/tauri-api";
+import {
+  buildWildcardExpansionEdit,
+  findExpandableWildcardAtOffset,
+  type ExpandableWildcardTarget,
+} from "../../lib/bq-wildcard-expand";
 import { openSaveQueryFavouriteModal } from "../explorer/SaveQueryFavouriteModal";
 import { runAndExportQuery } from "../../lib/result-export";
 import { useAuthStore } from "../../store/useAuthStore";
@@ -139,6 +149,118 @@ function insertOrWrapMarkdownNote(
   instance.setPosition(targetPos);
   instance.revealPositionInCenterIfOutsideViewport(targetPos);
   instance.focus();
+}
+
+async function expandWildcardInEditor(
+  instance: monaco.editor.IStandaloneCodeEditor,
+  explicitTarget?: ExpandableWildcardTarget | null
+): Promise<void> {
+  const model = instance.getModel();
+  if (!model) return;
+
+  const fullSql = model.getValue();
+  const pos = instance.getPosition();
+  const sel = instance.getSelection();
+  const defaultProjectId = useAuthStore.getState().profile?.billingProjectId;
+  const showToast = useToastStore.getState().showToast;
+
+  const target =
+    explicitTarget ??
+    (pos
+      ? findExpandableWildcardAtOffset(
+          fullSql,
+          model.getOffsetAt(pos),
+          defaultProjectId,
+          sel && !sel.isEmpty()
+            ? {
+                startOffset: model.getOffsetAt(sel.getStartPosition()),
+                endOffset: model.getOffsetAt(sel.getEndPosition()),
+              }
+            : null
+        )
+      : null);
+
+  if (!target) {
+    showToast("Place the cursor on SELECT * or alias.* to expand columns", "info");
+    return;
+  }
+
+  try {
+    const tuples: [string, string, string][] = target.requiredTables.map((t) => [
+      t.projectId,
+      t.datasetId,
+      t.tableName,
+    ]);
+    let colMap =
+      tuples.length > 0 ? await tauriApi.explorerGetColumnsBatch(tuples) : {};
+
+    const missing = target.requiredTables.filter(
+      (t) =>
+        !t.tableName.includes("*") &&
+        (colMap[`${t.projectId}.${t.datasetId}.${t.tableName}`]?.length ?? 0) === 0
+    );
+    if (missing.length > 0) {
+      const loaded = await Promise.all(
+        missing.map((t) =>
+          ensureTableSchemaCached(t.projectId, t.datasetId, t.tableName, {
+            skipCacheCheck: true,
+          })
+        )
+      );
+      if (loaded.some(Boolean) && tuples.length > 0) {
+        colMap = await tauriApi.explorerGetColumnsBatch(tuples);
+      }
+    }
+
+    const fmtOpts = formatterOptionsFromSettings(
+      useSettingsStore.getState().settings
+    );
+    const edit = buildWildcardExpansionEdit(fullSql, target, colMap, {
+      defaultProjectId,
+      indentSize: fmtOpts.indentSize,
+      commaStyle: fmtOpts.commaStyle,
+    });
+
+    if (!edit) {
+      showToast(
+        "Could not resolve columns for wildcard — check that the referenced table or CTE has known columns.",
+        "info"
+      );
+      return;
+    }
+
+    const currentModel = instance.getModel();
+    if (!currentModel || currentModel !== model) return;
+    const currentSql = currentModel.getValue();
+    if (
+      currentSql.slice(edit.startOffset, edit.endOffset) !==
+      fullSql.slice(edit.startOffset, edit.endOffset)
+    ) {
+      showToast("SQL changed before wildcard expansion completed", "info");
+      return;
+    }
+
+    const startPos = currentModel.getPositionAt(edit.startOffset);
+    const endPos = currentModel.getPositionAt(edit.endOffset);
+    const range = new monaco.Range(
+      startPos.lineNumber,
+      startPos.column,
+      endPos.lineNumber,
+      endPos.column
+    );
+
+    instance.pushUndoStop();
+    instance.executeEdits("betterquery-expand-wildcard", [
+      { range, text: edit.replacementText, forceMoveMarkers: true },
+    ]);
+    instance.pushUndoStop();
+    instance.focus();
+  } catch (err) {
+    showToast(
+      `Failed to expand wildcard: ${err instanceof Error ? err.message : String(err)}`,
+      "error"
+    );
+  }
 }
 
 export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
@@ -297,6 +419,14 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
             forceMoveMarkers: true,
           },
         ]);
+      },
+    });
+
+    instance.addAction({
+      id: "betterquery.expand-wildcard",
+      label: "Expand Wildcard (*) to Columns",
+      run: () => {
+        void expandWildcardInEditor(instance);
       },
     });
 
@@ -1376,14 +1506,28 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
 
     const hasSelection = Boolean(sel && !sel.isEmpty());
     const refPos = target?.position ?? sel?.getStartPosition();
+    const fullSql = model.getValue();
+    const billingProjectId = useAuthStore.getState().profile?.billingProjectId;
     const refHit = refPos
       ? findSqlObjectReferenceAtColumn(
           model.getLineContent(refPos.lineNumber),
           refPos.column,
-          useAuthStore.getState().profile?.billingProjectId
+          billingProjectId
         )
       : null;
-    const fullSql = model.getValue();
+    const wildcardTarget = refPos
+      ? findExpandableWildcardAtOffset(
+          fullSql,
+          model.getOffsetAt(refPos),
+          billingProjectId,
+          hasSelection && sel
+            ? {
+                startOffset: model.getOffsetAt(sel.getStartPosition()),
+                endOffset: model.getOffsetAt(sel.getEndPosition()),
+              }
+            : null
+        )
+      : null;
     const hasSql = fullSql.trim().length > 0;
     const stmtCount = splitBigQueryStatements(fullSql).length;
     const runLabel = hasSelection
@@ -1502,8 +1646,23 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
                     resourceName: refHit.resourceName,
                   }),
               },
-              { kind: "separator" as const, id: "sep-ed-inspect" },
             ]
+          : []),
+        ...(wildcardTarget
+          ? [
+              {
+                kind: "action" as const,
+                id: "ed-expand-wildcard",
+                label: wildcardTarget.label,
+                icon: <Columns3 className="h-3.5 w-3.5 text-emerald-400" />,
+                onSelect: () => {
+                  void expandWildcardInEditor(instance, wildcardTarget);
+                },
+              },
+            ]
+          : []),
+        ...(refHit || wildcardTarget
+          ? [{ kind: "separator" as const, id: "sep-ed-context" }]
           : []),
         {
           kind: "action",

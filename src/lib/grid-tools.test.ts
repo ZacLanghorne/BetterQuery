@@ -3,6 +3,7 @@ import {
   decodeSeparatorInput,
   formatColumnNames,
   formatFilterLiteralForValue,
+  formatSelectionAsMarkdown,
   formatSelectionAsTsv,
   formatStatNumber,
   formatStatPercent,
@@ -74,5 +75,33 @@ describe("grid-tools", () => {
     expect(formatSelectionAsTsv(headers, rows, true)).toBe(
       'id\taddress.city\tmeta\n1\tBoston\t{"active":true}\n2\t\t'
     );
+  });
+
+  it("formats GFM markdown tables with padding, escaping, null safety, and 1-column support", () => {
+    const md = formatSelectionAsMarkdown(
+      ["id", "note", "meta"],
+      [
+        [1, "a|b\nc\r\nd", { k: 1 }],
+        [2, null, undefined],
+      ]
+    );
+    expect(md).toBe(
+      [
+        '| id  | note     | meta    |',
+        '| --- | -------- | ------- |',
+        '| 1   | a\\|b c d | {"k":1} |',
+        '| 2   |          |         |',
+      ].join("\n")
+    );
+
+    expect(formatSelectionAsMarkdown(["id"], [[1], [42]])).toBe(
+      ["| id  |", "| --- |", "| 1   |", "| 42  |"].join("\n")
+    );
+
+    expect(formatSelectionAsMarkdown(["col_a", "col_b"], [])).toBe(
+      ["| col_a | col_b |", "| ----- | ----- |"].join("\n")
+    );
+
+    expect(formatSelectionAsMarkdown([], [[1]])).toBe("");
   });
 });

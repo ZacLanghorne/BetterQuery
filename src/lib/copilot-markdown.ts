@@ -355,7 +355,8 @@ const UL_LINE_RE = /^(\s*[-*+]\s+)(.+?)\s*$/;
 const OL_LINE_RE = /^(\s*(\d+)\.\s+)(.+?)\s*$/;
 const QUOTE_LINE_RE = /^(\s*>\s?)(.*)$/;
 const CALLOUT_TAG_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$/i;
-const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
+const TABLE_SEP_RE =
+  /^\s*(?:\|\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\||\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?)\s*$/;
 
 function splitTableRowWithOffsets(
   line: string,
@@ -367,7 +368,13 @@ function splitTableRowWithOffsets(
   while (innerStart < innerEnd && /\s/.test(line[innerStart])) innerStart += 1;
   while (innerEnd > innerStart && /\s/.test(line[innerEnd - 1])) innerEnd -= 1;
   if (line[innerStart] === "|") innerStart += 1;
-  if (innerEnd > innerStart && line[innerEnd - 1] === "|") innerEnd -= 1;
+  if (
+    innerEnd > innerStart &&
+    line[innerEnd - 1] === "|" &&
+    (innerEnd - 2 < innerStart || line[innerEnd - 2] !== "\\")
+  ) {
+    innerEnd -= 1;
+  }
 
   const cells: MarkdownLineSpan[] = [];
   let segStart = innerStart;
@@ -400,6 +407,10 @@ function splitTableRowWithOffsets(
   };
 
   for (let i = innerStart; i < innerEnd; i++) {
+    if (line[i] === "\\" && i + 1 < innerEnd && line[i + 1] === "|") {
+      i += 1;
+      continue;
+    }
     if (line[i] === "|") {
       pushSegment(segStart, i);
       segStart = i + 1;
@@ -410,7 +421,12 @@ function splitTableRowWithOffsets(
 }
 
 function isTableRowCandidate(line: string): boolean {
-  return line.includes("|") && splitTableRowWithOffsets(line, 0, 0).length >= 2;
+  const trimmed = line.trim();
+  if (!trimmed.includes("|")) return false;
+  if (trimmed.startsWith("|") && trimmed.endsWith("|") && trimmed.length >= 2) {
+    return true;
+  }
+  return splitTableRowWithOffsets(line, 0, 0).length >= 2;
 }
 
 function isBlockStarter(lines: string[], idx: number): boolean {

@@ -12,7 +12,14 @@ import {
   detectCompletionContext,
   extractReferencedTables,
 } from "./bq-sql-context";
+import {
+  parseCtesAndScope,
+  resolveCteColumnsMap,
+  resolveSourceColumns,
+  type ResolvedColumn,
+} from "./bq-cte-parser";
 import { BIGQUERY_LANGUAGE_ID } from "./bq-sql-language";
+import type { CachedColumnInfo } from "../types/ipc";
 import { isOffsetInsideSqlMarkdown } from "./sql-markdown-blocks";
 import { resolveFavouriteDisplay } from "./favourites-tree";
 import { prepareSnippetForInsertion } from "./sql-snippets";
@@ -44,7 +51,9 @@ export function registerBigQueryCompletionProvider(): void {
         return { suggestions: [] };
       }
 
-      if (isOffsetInsideSqlMarkdown(model.getValue(), model.getOffsetAt(position))) {
+      const fullText = model.getValue();
+      const cursorOffset = model.getOffsetAt(position);
+      if (isOffsetInsideSqlMarkdown(fullText, cursorOffset)) {
         return { suggestions: [] };
       }
 
@@ -142,13 +151,25 @@ export function registerBigQueryCompletionProvider(): void {
       }
 
       if (ctx.kind === "table_search") {
+        const scope = parseCtesAndScope(fullText, cursorOffset, defaultProjectId);
+        const hasOpeningBacktick = /`[^`]*$/.test(linePrefix);
+        for (const cte of scope.visibleCtes) {
+          suggestions.push({
+            label: cte.name,
+            kind: monaco.languages.CompletionItemKind.Interface,
+            insertText: hasOpeningBacktick ? `${cte.name}\`` : cte.name,
+            detail: "CTE",
+            sortText: `0_cte_${cte.name.toLowerCase()}`,
+            range,
+          });
+        }
+
         try {
           const hits = await tauriApi.explorerSearchResources(ctx.prefix, 40);
           if (token.isCancellationRequested) {
             return { suggestions: [] };
           }
           for (const hit of hits) {
-            const hasOpeningBacktick = /`[^`]*$/.test(linePrefix);
             const insertText = hasOpeningBacktick
               ? `${hit.fqn}\``
               : `\`${hit.fqn}\``;
@@ -160,6 +181,7 @@ export function registerBigQueryCompletionProvider(): void {
                   : monaco.languages.CompletionItemKind.Class,
               insertText,
               detail: hit.resourceType,
+              sortText: `1_${hit.fqn.toLowerCase()}`,
               range,
             });
           }
@@ -169,25 +191,145 @@ export function registerBigQueryCompletionProvider(): void {
         return { suggestions };
       }
 
-      const fullText = model.getValue();
-      const refs = extractReferencedTables(fullText, defaultProjectId);
-      if (refs.length > 0) {
-        try {
-          const tuples: [string, string, string][] = refs.map((r) => [
-            r.projectId,
-            r.datasetId,
-            r.tableName,
+      const scope = parseCtesAndScope(fullText, cursorOffset, defaultProjectId);
+      const refs = extractReferencedTables(scope.statementSql, defaultProjectId);
+
+      // Collect unique BigQuery table tuples from both statement refs and activeSources
+      const tupleMap = new Map<string, [string, string, string]>();
+      for (const r of refs) {
+        tupleMap.set(`${r.projectId}.${r.datasetId}.${r.tableName}`, [
+          r.projectId,
+          r.datasetId,
+          r.tableName,
+        ]);
+      }
+      for (const src of scope.activeSources) {
+        if (src.kind === "table") {
+          tupleMap.set(`${src.projectId}.${src.datasetId}.${src.tableName}`, [
+            src.projectId,
+            src.datasetId,
+            src.tableName,
           ]);
-          let colMap = await tauriApi.explorerGetColumnsBatch(tuples);
+        }
+      }
+      const tuples = Array.from(tupleMap.values());
+
+      if (refs.length > 0 || scope.visibleCtes.length > 0 || scope.activeSources.length > 0) {
+        try {
+          let colMap: Record<string, CachedColumnInfo[]> =
+            tuples.length > 0
+              ? await tauriApi.explorerGetColumnsBatch(tuples)
+              : {};
           if (token.isCancellationRequested) {
             return { suggestions: [] };
           }
 
+          let cteColumnsMap = resolveCteColumnsMap(
+            scope.allCtes,
+            colMap,
+            defaultProjectId
+          );
+
+          const formatResolvedDetail = (col: ResolvedColumn): string => {
+            if (col.sourceKind === "cte") {
+              return col.dataType
+                ? `${col.dataType} · CTE ${col.sourceName}`
+                : `CTE · ${col.sourceName}`;
+            }
+            if (col.sourceKind === "subquery") {
+              return col.dataType
+                ? `${col.dataType} · subquery`
+                : "Subquery column";
+            }
+            return `${col.dataType ?? "COLUMN"} · ${col.sourceName}`;
+          };
+
           if (ctx.kind === "alias_columns") {
+            const targetAliasLower = ctx.alias.toLowerCase();
+            const matchedSource = scope.activeSources.find((s) => {
+              if (s.alias?.toLowerCase() === targetAliasLower) return true;
+              if (s.kind === "cte") {
+                return s.cteName.toLowerCase() === targetAliasLower;
+              }
+              if (s.kind === "table") {
+                return s.tableName.toLowerCase() === targetAliasLower;
+              }
+              return false;
+            });
+
+            if (matchedSource) {
+              if (matchedSource.kind === "table") {
+                const targetKey = `${matchedSource.projectId}.${matchedSource.datasetId}.${matchedSource.tableName}`;
+                let cols = colMap[targetKey] ?? [];
+                if (cols.length === 0 && !matchedSource.tableName.includes("*")) {
+                  const loaded = await ensureTableSchemaCached(
+                    matchedSource.projectId,
+                    matchedSource.datasetId,
+                    matchedSource.tableName,
+                    { skipCacheCheck: true }
+                  );
+                  if (loaded) {
+                    const refreshed = await tauriApi.explorerGetColumnsBatch([
+                      [
+                        matchedSource.projectId,
+                        matchedSource.datasetId,
+                        matchedSource.tableName,
+                      ],
+                    ]);
+                    cols = refreshed[targetKey] ?? [];
+                  }
+                }
+                cols.forEach((col, colIndex) => {
+                  suggestions.push({
+                    label: col.columnPath,
+                    kind: monaco.languages.CompletionItemKind.Field,
+                    insertText: col.columnPath,
+                    detail: `${col.dataType} (${col.mode})`,
+                    documentation: col.description ?? undefined,
+                    sortText: buildColumnSortText(
+                      columnOrder,
+                      0,
+                      col.ordinalPos,
+                      col.columnPath,
+                      colIndex
+                    ),
+                    range,
+                  });
+                });
+                return { suggestions };
+              }
+
+              const resolvedCols = resolveSourceColumns(
+                matchedSource,
+                cteColumnsMap,
+                colMap,
+                defaultProjectId
+              );
+              resolvedCols.forEach((col, colIndex) => {
+                suggestions.push({
+                  label: col.name,
+                  kind: monaco.languages.CompletionItemKind.Field,
+                  insertText: col.name,
+                  detail: formatResolvedDetail(col),
+                  documentation: col.description ?? undefined,
+                  sortText: buildColumnSortText(
+                    columnOrder,
+                    0,
+                    col.ordinalPos,
+                    col.name,
+                    colIndex
+                  ),
+                  range,
+                });
+              });
+              return { suggestions };
+            }
+
+            // Fallback to statement-level BigQuery table refs (e.g. UPDATE/MERGE)
             const targetRef = refs.find(
               (r) =>
-                r.alias?.toLowerCase() === ctx.alias.toLowerCase() ||
-                r.tableName.toLowerCase() === ctx.alias.toLowerCase()
+                r.alias?.toLowerCase() === targetAliasLower ||
+                r.tableName.toLowerCase() === targetAliasLower
             );
             if (targetRef) {
               const targetKey = `${targetRef.projectId}.${targetRef.datasetId}.${targetRef.tableName}`;
@@ -232,8 +374,11 @@ export function registerBigQueryCompletionProvider(): void {
             const key = `${r.projectId}.${r.datasetId}.${r.tableName}`;
             return (colMap[key]?.length ?? 0) === 0;
           });
-          if (hasMissingRef) {
-            const prefetchPromise = prefetchSchemasForSql(fullText, defaultProjectId);
+          if (hasMissingRef && tuples.length > 0) {
+            const prefetchPromise = prefetchSchemasForSql(
+              scope.statementSql,
+              defaultProjectId
+            );
             if (
               context.triggerKind === monaco.languages.CompletionTriggerKind.Invoke
             ) {
@@ -245,35 +390,70 @@ export function registerBigQueryCompletionProvider(): void {
               if (token.isCancellationRequested) {
                 return { suggestions: [] };
               }
+              cteColumnsMap = resolveCteColumnsMap(
+                scope.allCtes,
+                colMap,
+                defaultProjectId
+              );
             } else {
               void prefetchPromise;
             }
           }
 
           const seenCols = new Set<string>();
-          refs.forEach((ref, tableIndex) => {
-            const key = `${ref.projectId}.${ref.datasetId}.${ref.tableName}`;
-            const cols = colMap[key] ?? [];
-            cols.forEach((col, colIndex) => {
-              if (seenCols.has(col.columnPath)) return;
-              seenCols.add(col.columnPath);
-              suggestions.push({
-                label: col.columnPath,
-                kind: monaco.languages.CompletionItemKind.Field,
-                insertText: col.columnPath,
-                detail: `${col.dataType} · ${ref.tableName}`,
-                documentation: col.description ?? undefined,
-                sortText: buildColumnSortText(
-                  columnOrder,
-                  tableIndex,
-                  col.ordinalPos,
-                  col.columnPath,
-                  colIndex
-                ),
-                range,
+          if (scope.activeSources.length > 0) {
+            scope.activeSources.forEach((src, sourceIndex) => {
+              const cols = resolveSourceColumns(
+                src,
+                cteColumnsMap,
+                colMap,
+                defaultProjectId
+              );
+              cols.forEach((col, colIndex) => {
+                if (seenCols.has(col.name)) return;
+                seenCols.add(col.name);
+                suggestions.push({
+                  label: col.name,
+                  kind: monaco.languages.CompletionItemKind.Field,
+                  insertText: col.name,
+                  detail: formatResolvedDetail(col),
+                  documentation: col.description ?? undefined,
+                  sortText: buildColumnSortText(
+                    columnOrder,
+                    sourceIndex,
+                    col.ordinalPos,
+                    col.name,
+                    colIndex
+                  ),
+                  range,
+                });
               });
             });
-          });
+          } else {
+            refs.forEach((ref, tableIndex) => {
+              const key = `${ref.projectId}.${ref.datasetId}.${ref.tableName}`;
+              const cols = colMap[key] ?? [];
+              cols.forEach((col, colIndex) => {
+                if (seenCols.has(col.columnPath)) return;
+                seenCols.add(col.columnPath);
+                suggestions.push({
+                  label: col.columnPath,
+                  kind: monaco.languages.CompletionItemKind.Field,
+                  insertText: col.columnPath,
+                  detail: `${col.dataType} · ${ref.tableName}`,
+                  documentation: col.description ?? undefined,
+                  sortText: buildColumnSortText(
+                    columnOrder,
+                    tableIndex,
+                    col.ordinalPos,
+                    col.columnPath,
+                    colIndex
+                  ),
+                  range,
+                });
+              });
+            });
+          }
         } catch {
           // ignore
         }

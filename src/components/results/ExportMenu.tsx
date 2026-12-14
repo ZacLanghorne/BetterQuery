@@ -4,6 +4,7 @@ import {
   Download,
   FileJson,
   FileSpreadsheet,
+  FileText,
   Loader2,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -15,12 +16,14 @@ interface ExportMenuProps {
   resultId: string;
   jobId: string;
   placement?: "up" | "down";
+  onCopyAsMarkdown?: () => Promise<void>;
 }
 
 export function ExportMenu({
   resultId,
   jobId,
   placement = "down",
+  onCopyAsMarkdown,
 }: ExportMenuProps) {
   const [open, setOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -123,6 +126,22 @@ export function ExportMenu({
             <Download className="h-3.5 w-3.5 text-sky-400" />
             <span>Export as NDJSON</span>
           </button>
+          {onCopyAsMarkdown && (
+            <>
+              <div className="my-1 border-t border-zinc-800" />
+              <button
+                type="button"
+                onClick={() => {
+                  setOpen(false);
+                  void onCopyAsMarkdown();
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-zinc-200 hover:bg-zinc-900"
+              >
+                <FileText className="h-3.5 w-3.5 text-sky-400" />
+                <span>Copy as Markdown</span>
+              </button>
+            </>
+          )}
         </div>
       )}
     </div>

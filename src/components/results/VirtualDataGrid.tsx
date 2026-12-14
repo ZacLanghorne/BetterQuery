@@ -19,6 +19,7 @@ import {
   Eye,
   FileJson,
   FileSpreadsheet,
+  FileText,
   Filter,
   FilterX,
   FoldHorizontal,
@@ -43,6 +44,7 @@ import {
 } from "../../lib/grid-selection";
 import {
   formatFilterLiteralForValue,
+  formatSelectionAsMarkdown,
   formatSelectionAsTsv,
 } from "../../lib/grid-tools";
 import {
@@ -94,6 +96,7 @@ export interface GridStatusInfo {
 interface VirtualDataGridProps {
   result: QueryExecutionResult;
   onStatusChange?: (status: GridStatusInfo) => void;
+  onRegisterCopyMarkdown?: (fn: (() => Promise<void>) | null) => void;
 }
 
 interface SortTarget {
@@ -111,6 +114,7 @@ function sameFieldPath(a?: string[], b?: string[]): boolean {
 export function VirtualDataGrid({
   result,
   onStatusChange,
+  onRegisterCopyMarkdown,
 }: VirtualDataGridProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const blocksRef = useRef<Map<number, IndexedRow[]>>(new Map());
@@ -797,7 +801,7 @@ export function VirtualDataGrid({
         minCol: number;
         maxCol: number;
       },
-      format: "tsv" | "json",
+      format: "tsv" | "json" | "markdown",
       toastLabel?: string,
       includeHeaders = false
     ) => {
@@ -826,16 +830,18 @@ export function VirtualDataGrid({
       }
 
       const targetLeaves = leafColumns.slice(minCol, maxCol + 1);
-      if (format === "tsv") {
+      if (format === "tsv" || format === "markdown") {
         const headers = targetLeaves.map((leaf) => leaf.fullPathName);
         const rows = collectedRows.map((r) =>
           targetLeaves.map((leaf) =>
             extractCellValue(r.values, leaf.rootColIdx, leaf.fieldPath)
           )
         );
-        await navigator.clipboard.writeText(
-          formatSelectionAsTsv(headers, rows, includeHeaders)
-        );
+        const text =
+          format === "markdown"
+            ? formatSelectionAsMarkdown(headers, rows)
+            : formatSelectionAsTsv(headers, rows, includeHeaders);
+        await navigator.clipboard.writeText(text);
       } else {
         const objs = collectedRows.map((r) => {
           const out: Record<string, unknown> = {};
@@ -872,7 +878,7 @@ export function VirtualDataGrid({
   );
 
   const copySelection = useCallback(
-    async (format: "tsv" | "json", includeHeaders = false) => {
+    async (format: "tsv" | "json" | "markdown", includeHeaders = false) => {
       if (!selectionBounds) return;
       const rows = selectionBounds.maxRow - selectionBounds.minRow + 1;
       const cols = selectionBounds.maxCol - selectionBounds.minCol + 1;
@@ -881,13 +887,38 @@ export function VirtualDataGrid({
           ? "Copied cell"
           : `Copied ${rows.toLocaleString()} × ${cols} cells`;
       const label =
-        format === "tsv" && includeHeaders
-          ? `${baseLabel} with headers`
-          : baseLabel;
+        format === "markdown"
+          ? `${baseLabel} as Markdown`
+          : format === "tsv" && includeHeaders
+            ? `${baseLabel} with headers`
+            : baseLabel;
       await copyBounds(selectionBounds, format, label, includeHeaders);
     },
     [copyBounds, selectionBounds]
   );
+
+  const copyAllAsMarkdown = useCallback(async () => {
+    if (visibleRowCount === 0 || leafColumns.length === 0) {
+      showToast("No visible rows to copy as Markdown", "info");
+      return;
+    }
+    await copyBounds(
+      {
+        minRow: 0,
+        maxRow: visibleRowCount - 1,
+        minCol: 0,
+        maxCol: leafColumns.length - 1,
+      },
+      "markdown",
+      `Copied ${Math.min(visibleRowCount, MAX_CLIPBOARD_COPY_ROWS).toLocaleString()} row(s) as Markdown`
+    );
+  }, [copyBounds, leafColumns.length, showToast, visibleRowCount]);
+
+  useEffect(() => {
+    if (!onRegisterCopyMarkdown) return;
+    onRegisterCopyMarkdown(copyAllAsMarkdown);
+    return () => onRegisterCopyMarkdown(null);
+  }, [copyAllAsMarkdown, onRegisterCopyMarkdown]);
 
   const handleGridExport = useCallback(
     async (format: ExportFormat) => {
@@ -1194,6 +1225,18 @@ export function VirtualDataGrid({
         },
         {
           kind: "action",
+          id: "cell-copy-markdown",
+          label: "Copy Selection as Markdown",
+          icon: <FileText className="h-3.5 w-3.5 text-sky-400" />,
+          onSelect: () =>
+            copyBounds(
+              effectiveBounds,
+              "markdown",
+              "Copied selection as Markdown"
+            ),
+        },
+        {
+          kind: "action",
           id: "cell-copy-row-json",
           label: "Copy Row as JSON",
           icon: <FileJson className="h-3.5 w-3.5 text-zinc-400" />,
@@ -1208,6 +1251,14 @@ export function VirtualDataGrid({
               "json",
               "Copied row as JSON"
             ),
+        },
+        {
+          kind: "action",
+          id: "cell-copy-all-markdown",
+          label: "Copy Result Set as Markdown",
+          icon: <FileText className="h-3.5 w-3.5 text-emerald-400" />,
+          disabled: visibleRowCount === 0,
+          onSelect: copyAllAsMarkdown,
         },
         {
           kind: "action",
@@ -1956,6 +2007,28 @@ export function VirtualDataGrid({
             }`}
           >
             <Sigma className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              void (hasMultiCellSelection
+                ? copySelection("markdown")
+                : copyAllAsMarkdown())
+            }
+            disabled={visibleRowCount === 0}
+            title={
+              hasMultiCellSelection
+                ? "Copy selected cells as Markdown"
+                : "Copy result set as Markdown"
+            }
+            className="flex h-7 w-7 items-center justify-center rounded border border-transparent text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-40"
+          >
+            {copiedMode === "markdown" ? (
+              <Check className="h-3.5 w-3.5 text-emerald-400" />
+            ) : (
+              <FileText className="h-3.5 w-3.5" />
+            )}
           </button>
 
           {hasMultiCellSelection && (

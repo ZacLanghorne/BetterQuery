@@ -192,4 +192,36 @@ describe("copilot-markdown", () => {
       });
     }
   });
+
+  it("parses 1-column GFM tables and preserves cells with escaped pipes without breaking hr", () => {
+    const md = [
+      "| only_col |",
+      "| -------- |",
+      "| value    |",
+      "",
+      "---",
+      "",
+      "| col_a | col_b |",
+      "| ----- | ----- |",
+      "| x\\|y  | ok    |",
+    ].join("\n");
+
+    const blocks = parseMarkdownBlocks(md);
+    expect(blocks.map((b) => b.kind)).toEqual(["table", "hr", "table"]);
+
+    const single = blocks[0];
+    if (single.kind === "table") {
+      expect(single.headers).toHaveLength(1);
+      expect(single.rows).toHaveLength(1);
+    }
+
+    const escaped = blocks[2];
+    if (escaped.kind === "table") {
+      expect(escaped.headers).toHaveLength(2);
+      expect(escaped.rows[0]).toHaveLength(2);
+      expect(
+        escaped.rows[0][0].nodes.map((n) => ("text" in n ? n.text : "")).join("")
+      ).toBe("x|y");
+    }
+  });
 });
