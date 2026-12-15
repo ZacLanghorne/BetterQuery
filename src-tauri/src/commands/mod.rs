@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod copilot;
+pub mod eda;
 pub mod explorer;
 pub mod favourites;
 pub mod files;

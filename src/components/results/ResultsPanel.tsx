@@ -1,6 +1,7 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   AlertTriangle,
+  BarChart3,
   Check,
   ChevronDown,
   ChevronRight,
@@ -29,6 +30,7 @@ import { formatBytes, formatCostUsd, formatDurationMs } from "../../lib/format";
 import { exportLoadedResult, type ExportFormat } from "../../lib/result-export";
 import { normalizeIpcError } from "../../lib/tauri-api";
 import { useCopilotStore } from "../../store/useCopilotStore";
+import { useEdaStore } from "../../store/useEdaStore";
 import { useSettingsStore } from "../../store/useSettingsStore";
 import { useToastStore } from "../../store/useToastStore";
 import {
@@ -206,6 +208,23 @@ export function ResultsPanel() {
           label: "Rename Result Tab",
           icon: <Pencil className="h-3.5 w-3.5 text-zinc-400" />,
           onSelect: () => startRenameResultTab(entry),
+        },
+        {
+          kind: "action",
+          id: "res-eda",
+          label: "Explore Results (EDA)",
+          icon: <BarChart3 className="h-3.5 w-3.5 text-sky-400" />,
+          disabled: entry.result.schema.length === 0,
+          onSelect: () => {
+            void useEdaStore.getState().openForResult({
+              resultId: entry.result.resultId,
+              sql: entry.sql || entry.result.querySql || null,
+              location: entry.result.location,
+              sessionId: entry.result.sessionId,
+              label: entry.label,
+              appliedRowLimit: entry.result.appliedRowLimit,
+            });
+          },
         },
         ...(entry.sql.trim()
           ? [
@@ -725,6 +744,26 @@ export function ResultsPanel() {
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              disabled={!result || result.schema.length === 0}
+              onClick={() => {
+                if (!result || !activeResultTab) return;
+                void useEdaStore.getState().openForResult({
+                  resultId: result.resultId,
+                  sql: activeResultTab.sql || result.querySql || null,
+                  location: result.location,
+                  sessionId: result.sessionId,
+                  label: activeResultTab.label,
+                  appliedRowLimit: result.appliedRowLimit,
+                });
+              }}
+              title="Open Exploratory Data Analysis (EDA) on this result"
+              className="flex h-5 items-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 px-1.5 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-45"
+            >
+              <BarChart3 className="h-3 w-3 text-sky-400" />
+              <span>Explore (EDA)</span>
+            </button>
             <ExportMenu
               resultId={result.resultId}
               jobId={result.jobId}

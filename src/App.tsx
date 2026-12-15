@@ -11,6 +11,7 @@ import { SqlEditor } from "./components/editor/SqlEditor";
 import { TabBar } from "./components/editor/TabBar";
 import { UnsavedChangesModal } from "./components/editor/UnsavedChangesModal";
 import { DatabaseExplorer } from "./components/explorer/DatabaseExplorer";
+import { EdaWorkspace } from "./components/eda/EdaWorkspace";
 import { FavouritesSection } from "./components/explorer/FavouritesSection";
 import { ObjectInspectorModal } from "./components/explorer/ObjectInspectorModal";
 import { ProjectPickerModal } from "./components/explorer/ProjectPickerModal";
@@ -54,6 +55,7 @@ import {
 } from "./lib/workspace-layout";
 import { useAuthStore } from "./store/useAuthStore";
 import { useCopilotStore } from "./store/useCopilotStore";
+import { useEdaStore } from "./store/useEdaStore";
 import { useExplorerStore } from "./store/useExplorerStore";
 import { useFilesStore } from "./store/useFilesStore";
 import { useSettingsStore } from "./store/useSettingsStore";
@@ -108,6 +110,7 @@ export function App() {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const { initCopilotListeners, toggleChat: toggleCopilotChat } =
     useCopilotStore();
+  const edaOpen = useEdaStore((s) => s.open);
   const initialLayoutRef = useRef<ReturnType<typeof loadWorkspaceLayout> | null>(
     null
   );
@@ -334,6 +337,52 @@ export function App() {
       } else if (key === "/") {
         e.preventDefault();
         setShortcutsOpen((s) => !s);
+      } else if (
+        !e.altKey &&
+        (e.key === "=" ||
+          e.key === "+" ||
+          e.code === "Equal" ||
+          e.code === "NumpadAdd")
+      ) {
+        e.preventDefault();
+        void useSettingsStore
+          .getState()
+          .adjustEditorFontSize(1)
+          .then((sz) =>
+            useToastStore
+              .getState()
+              .showToast(`Editor font size: ${sz}px`, "info", 1400)
+          );
+      } else if (
+        !e.altKey &&
+        (e.key === "-" ||
+          e.key === "_" ||
+          e.code === "Minus" ||
+          e.code === "NumpadSubtract")
+      ) {
+        e.preventDefault();
+        void useSettingsStore
+          .getState()
+          .adjustEditorFontSize(-1)
+          .then((sz) =>
+            useToastStore
+              .getState()
+              .showToast(`Editor font size: ${sz}px`, "info", 1400)
+          );
+      } else if (
+        !e.altKey &&
+        !e.shiftKey &&
+        (e.key === "0" || e.code === "Digit0" || e.code === "Numpad0")
+      ) {
+        e.preventDefault();
+        void useSettingsStore
+          .getState()
+          .resetEditorFontSize()
+          .then((sz) =>
+            useToastStore
+              .getState()
+              .showToast(`Editor font size reset (${sz}px)`, "info", 1400)
+          );
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -578,7 +627,7 @@ export function App() {
   }, []);
 
   return (
-    <div className="flex h-screen w-screen flex-col bg-zinc-950 text-zinc-100">
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100">
       <HeaderBar
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((s) => !s)}
@@ -663,10 +712,16 @@ export function App() {
           </>
         )}
 
-        <div className="flex min-w-0 flex-1 flex-col">
-          {!splitEnabled && <TabBar pane="left" />}
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          {edaOpen ? (
+            <ErrorBoundary variant="panel" title="EDA Workspace Error">
+              <EdaWorkspace />
+            </ErrorBoundary>
+          ) : (
+            <>
+              {!splitEnabled && <TabBar pane="left" />}
 
-          <main ref={splitContainerRef} className="flex min-h-0 flex-1 flex-col">
+              <main ref={splitContainerRef} className="flex min-h-0 flex-1 flex-col">
             <section
               style={{ height: `${editorRatio * 100}%` }}
               className="flex min-h-0 flex-col"
@@ -857,6 +912,8 @@ export function App() {
               </ErrorBoundary>
             </section>
           </main>
+            </>
+          )}
         </div>
 
         <ErrorBoundary variant="panel" title="Copilot Panel Error">

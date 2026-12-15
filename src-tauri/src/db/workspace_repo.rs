@@ -83,6 +83,10 @@ fn default_max_result_tabs() -> u32 {
     20
 }
 
+fn default_eda_auto_run_max_bytes() -> i64 {
+    1_073_741_824
+}
+
 fn default_autocomplete_column_order() -> String {
     "schema".to_string()
 }
@@ -150,6 +154,8 @@ pub struct AppSettings {
     pub confirm_before_exceeding_guard: bool,
     #[serde(default = "default_max_result_tabs")]
     pub max_result_tabs: u32,
+    #[serde(default = "default_eda_auto_run_max_bytes")]
+    pub eda_auto_run_max_bytes: i64,
     // Files & Workspace
     #[serde(default)]
     pub auto_save_on_run: bool,
@@ -214,6 +220,7 @@ impl Default for AppSettings {
             dry_run_debounce_ms: 600,
             confirm_before_exceeding_guard: true,
             max_result_tabs: 20,
+            eda_auto_run_max_bytes: 1_073_741_824,
             auto_save_on_run: false,
             format_on_save: false,
             restore_last_workspace_folder: true,
@@ -629,6 +636,7 @@ pub fn get_settings(db: &Database) -> Result<AppSettings, AppError> {
 
 pub fn save_settings(db: &Database, mut settings: AppSettings) -> Result<AppSettings, AppError> {
     settings.autocomplete_debounce_ms = settings.autocomplete_debounce_ms.min(2000);
+    settings.eda_auto_run_max_bytes = settings.eda_auto_run_max_bytes.max(0);
     let now = Utc::now().timestamp();
     let json = serde_json::to_string(&settings)?;
     db.with_conn(|conn| {
@@ -1234,6 +1242,7 @@ mod tests {
         .expect("explicit null json");
         assert_eq!(unlimited.default_row_limit, None);
         assert_eq!(unlimited.autocomplete_debounce_ms, 0);
+        assert_eq!(unlimited.eda_auto_run_max_bytes, 1_073_741_824);
         assert!(unlimited.auto_check_updates);
         assert_eq!(unlimited.skipped_update_version, None);
 
@@ -1289,12 +1298,15 @@ mod tests {
             &db,
             AppSettings {
                 autocomplete_debounce_ms: 5000,
+                eda_auto_run_max_bytes: -100,
                 ..AppSettings::default()
             },
         )
         .expect("save clamped settings");
         assert_eq!(clamped.autocomplete_debounce_ms, 2000);
+        assert_eq!(clamped.eda_auto_run_max_bytes, 0);
         assert_eq!(get_settings(&db).unwrap().autocomplete_debounce_ms, 2000);
+        assert_eq!(get_settings(&db).unwrap().eda_auto_run_max_bytes, 0);
     }
 
     #[test]

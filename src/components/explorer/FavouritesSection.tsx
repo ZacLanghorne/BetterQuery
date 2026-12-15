@@ -57,6 +57,7 @@ import {
   type SelectedResourceTarget,
   useExplorerStore,
 } from "../../store/useExplorerStore";
+import { useEdaStore } from "../../store/useEdaStore";
 import { useToastStore } from "../../store/useToastStore";
 import { useWorkspaceStore } from "../../store/useWorkspaceStore";
 import type { FavouriteFolder, FavouriteItem } from "../../types/ipc";
@@ -214,6 +215,21 @@ export function FavouritesSection() {
       refreshDataset,
       inspectObject: (objTarget: Parameters<typeof openObjectInspector>[0]) => {
         void openObjectInspector(objTarget);
+      },
+      openEda: (edaTarget: {
+        projectId: string;
+        datasetId: string;
+        resourceName: string;
+        resourceType: string;
+      }) => {
+        void useEdaStore
+          .getState()
+          .openForTable(
+            edaTarget.projectId,
+            edaTarget.datasetId,
+            edaTarget.resourceName,
+            edaTarget.resourceType
+          );
       },
       toggleFavourite,
       copyText: async (text: string, label: string) => {
