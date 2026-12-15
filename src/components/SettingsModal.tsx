@@ -7,9 +7,12 @@ import {
   ExternalLink,
   FolderOpen,
   Info,
+  Loader2,
   LogIn,
   LogOut,
+  Minus,
   Palette,
+  Plus,
   RefreshCw,
   RotateCcw,
   Search,
@@ -32,8 +35,12 @@ import { summarizeCopilotQuota } from "../lib/copilot-quota";
 import { normalizeIpcError } from "../lib/tauri-api";
 import { useCopilotStore } from "../store/useCopilotStore";
 import {
+  clampEditorFontSize,
   type CopilotInlineTriggerMode,
   DEFAULT_APP_SETTINGS,
+  EDITOR_FONT_SIZE_DEFAULT,
+  EDITOR_FONT_SIZE_MAX,
+  EDITOR_FONT_SIZE_MIN,
   formatterOptionsFromSettings,
   type ThemePreference,
   useSettingsStore,
@@ -234,10 +241,13 @@ export function SettingsModal({
   const { showToast } = useToastStore();
   const {
     status: copilotStatus,
+    statusLoading: copilotStatusLoading,
     installing: copilotInstalling,
     installMessage: copilotInstallMsg,
     pendingDeviceAuth,
+    initiatingSignIn: copilotInitiatingSignIn,
     confirmingSignIn,
+    signingOut: copilotSigningOut,
     authError: copilotAuthError,
     models: copilotModels,
     quota: copilotQuota,
@@ -265,7 +275,9 @@ export function SettingsModal({
   const [rowLimitPreset, setRowLimitPreset] = useState("200");
   const [customRowLimit, setCustomRowLimit] = useState("200");
   const [saving, setSaving] = useState(false);
+  const [startingCopilotSignIn, setStartingCopilotSignIn] = useState(false);
   const [copiedWingetCmd, setCopiedWingetCmd] = useState(false);
+  const isCopilotSigningIn = copilotInitiatingSignIn || startingCopilotSignIn;
 
   const {
     aboutInfo,
@@ -429,7 +441,7 @@ export function SettingsModal({
       costPerTibUsd: validRate,
       defaultMaxBytesBilled,
       defaultRowLimit,
-      editorFontSize: Math.max(10, Math.min(24, draft.editorFontSize || 13.5)),
+      editorFontSize: clampEditorFontSize(draft.editorFontSize),
       dryRunDebounceMs: Math.max(
         200,
         Math.min(3000, Math.round(draft.dryRunDebounceMs || 600))
@@ -508,27 +520,85 @@ export function SettingsModal({
       category: "appearance",
       title: "Editor Font Size",
       description:
-        "Font size in pixels (10–24 px) for the SQL editor and line height scaling.",
-      keywords: "font size text zoom px",
-      render: () => (
-        <div className="flex items-center gap-2">
-          <input
-            type="number"
-            min={10}
-            max={24}
-            step={0.5}
-            value={draft.editorFontSize}
-            onChange={(e) =>
-              setField(
-                "editorFontSize",
-                Number.parseFloat(e.target.value) || 13.5
-              )
-            }
-            className="w-20 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-right font-mono-code text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
-          />
-          <span className="text-[11px] text-zinc-500">px</span>
-        </div>
-      ),
+        "Font size in pixels (10–24 px) for the SQL editor and line height scaling. Adjust anytime with Ctrl+= / Ctrl+- / Ctrl+0 or Ctrl+Scroll.",
+      keywords: "font size text zoom px scale ctrl scroll",
+      render: () => {
+        const previewSize = clampEditorFontSize(draft.editorFontSize);
+        return (
+          <div className="flex w-72 flex-col gap-2">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={previewSize <= EDITOR_FONT_SIZE_MIN}
+                onClick={() =>
+                  setField(
+                    "editorFontSize",
+                    clampEditorFontSize(previewSize - 1)
+                  )
+                }
+                aria-label="Decrease editor font size"
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded border border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
+              >
+                <Minus className="h-3 w-3" />
+              </button>
+              <input
+                type="range"
+                min={EDITOR_FONT_SIZE_MIN}
+                max={EDITOR_FONT_SIZE_MAX}
+                step={0.5}
+                value={previewSize}
+                onChange={(e) =>
+                  setField(
+                    "editorFontSize",
+                    clampEditorFontSize(Number.parseFloat(e.target.value))
+                  )
+                }
+                aria-label="Editor Font Size"
+                className="h-1.5 flex-1 cursor-pointer accent-sky-500"
+              />
+              <button
+                type="button"
+                disabled={previewSize >= EDITOR_FONT_SIZE_MAX}
+                onClick={() =>
+                  setField(
+                    "editorFontSize",
+                    clampEditorFontSize(previewSize + 1)
+                  )
+                }
+                aria-label="Increase editor font size"
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded border border-zinc-800 bg-zinc-900 text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
+              >
+                <Plus className="h-3 w-3" />
+              </button>
+              <span className="w-13 shrink-0 rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-center font-mono-code text-[11px] text-zinc-200">
+                {previewSize}px
+              </span>
+              {previewSize !== EDITOR_FONT_SIZE_DEFAULT && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setField("editorFontSize", EDITOR_FONT_SIZE_DEFAULT)
+                  }
+                  className="shrink-0 text-[11px] text-sky-400 hover:text-sky-300"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+            <div
+              style={{
+                fontSize: `${previewSize}px`,
+                lineHeight: `${Math.round(previewSize * 1.55)}px`,
+              }}
+              className="truncate rounded border border-zinc-800/80 bg-zinc-950 px-2.5 py-1.5 font-mono-code text-zinc-300"
+            >
+              <span className="text-sky-400">SELECT</span> id, total{" "}
+              <span className="text-sky-400">FROM</span> orders{" "}
+              <span className="text-sky-400">LIMIT</span> 100;
+            </div>
+          </div>
+        );
+      },
     },
     {
       id: "minimap",
@@ -939,6 +1009,33 @@ export function SettingsModal({
           />
           <span className="text-[11px] text-zinc-500">tabs</span>
         </div>
+      ),
+    },
+    {
+      id: "eda-auto-run-threshold",
+      category: "execution",
+      title: "EDA Remote Auto-Run Threshold",
+      description:
+        "Automatically start remote EDA profiling when the dry-run estimate is at or below this size; larger scans pause for confirmation.",
+      keywords: "eda profile auto run threshold bytes gib sample cost",
+      render: () => (
+        <select
+          value={String(draft.edaAutoRunMaxBytes ?? 1_073_741_824)}
+          onChange={(e) =>
+            setField(
+              "edaAutoRunMaxBytes",
+              Number.parseInt(e.target.value, 10) || 0
+            )
+          }
+          className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
+        >
+          <option value="0">Always confirm (0 B)</option>
+          <option value="104857600">100 MiB</option>
+          <option value="536870912">512 MiB</option>
+          <option value="1073741824">1 GiB (Default)</option>
+          <option value="5368709120">5 GiB</option>
+          <option value="10737418240">10 GiB</option>
+        </select>
       ),
     },
 
@@ -1483,11 +1580,14 @@ export function SettingsModal({
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
+                          disabled={copilotStatusLoading}
                           onClick={() => void refreshCopilotStatus()}
                           title="Refresh Copilot status"
-                          className="rounded border border-zinc-700 bg-zinc-900 p-1.5 text-zinc-300 hover:bg-zinc-800"
+                          className="rounded border border-zinc-700 bg-zinc-900 p-1.5 text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
                         >
-                          <RefreshCw className="h-3.5 w-3.5" />
+                          <RefreshCw
+                            className={`h-3.5 w-3.5 ${copilotStatusLoading ? "animate-spin" : ""}`}
+                          />
                         </button>
                         {!copilotStatus?.engineInstalled && (
                           <button
@@ -1496,7 +1596,11 @@ export function SettingsModal({
                             onClick={() => void installCopilotEngine()}
                             className="flex items-center gap-1.5 rounded bg-sky-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-sky-500 disabled:opacity-50"
                           >
-                            <Download className="h-3.5 w-3.5" />
+                            {copilotInstalling ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Download className="h-3.5 w-3.5" />
+                            )}
                             <span>
                               {copilotInstalling
                                 ? "Installing..."
@@ -1542,11 +1646,20 @@ export function SettingsModal({
                                 </button>
                                 <button
                                   type="button"
+                                  disabled={copilotSigningOut}
                                   onClick={() => void signOutCopilot()}
-                                  className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800"
+                                  className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
                                 >
-                                  <LogOut className="h-3 w-3" />
-                                  <span>Sign Out</span>
+                                  {copilotSigningOut ? (
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                  ) : (
+                                    <LogOut className="h-3 w-3" />
+                                  )}
+                                  <span>
+                                    {copilotSigningOut
+                                      ? "Signing out..."
+                                      : "Sign Out"}
+                                  </span>
                                 </button>
                               </div>
                             </div>
@@ -1641,11 +1754,16 @@ export function SettingsModal({
                                 type="button"
                                 disabled={confirmingSignIn}
                                 onClick={() => void confirmCopilotSignIn()}
-                                className="rounded border border-emerald-500/40 bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                                className="inline-flex items-center gap-1.5 rounded border border-emerald-500/40 bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
                               >
-                                {confirmingSignIn
-                                  ? "Confirming..."
-                                  : "Confirm Sign-In"}
+                                {confirmingSignIn && (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                )}
+                                <span>
+                                  {confirmingSignIn
+                                    ? "Confirming..."
+                                    : "Confirm Sign-In"}
+                                </span>
                               </button>
                             </div>
                           </div>
@@ -1656,20 +1774,34 @@ export function SettingsModal({
                             </span>
                             <button
                               type="button"
+                              disabled={isCopilotSigningIn}
                               onClick={async () => {
-                                if (!draft.copilotEnabled) {
-                                  setField("copilotEnabled", true);
-                                  await updateSettings({
-                                    ...draft,
-                                    copilotEnabled: true,
-                                  });
+                                setStartingCopilotSignIn(true);
+                                try {
+                                  if (!draft.copilotEnabled) {
+                                    setField("copilotEnabled", true);
+                                    await updateSettings({
+                                      ...draft,
+                                      copilotEnabled: true,
+                                    });
+                                  }
+                                  await initiateCopilotSignIn();
+                                } finally {
+                                  setStartingCopilotSignIn(false);
                                 }
-                                await initiateCopilotSignIn();
                               }}
-                              className="flex items-center gap-1.5 rounded bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-sky-500"
+                              className="flex items-center gap-1.5 rounded bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-sky-500 disabled:opacity-50"
                             >
-                              <LogIn className="h-3 w-3" />
-                              <span>Sign in with GitHub</span>
+                              {isCopilotSigningIn ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <LogIn className="h-3 w-3" />
+                              )}
+                              <span>
+                                {isCopilotSigningIn
+                                  ? "Connecting to GitHub..."
+                                  : "Sign in with GitHub"}
+                              </span>
                             </button>
                           </>
                         )}
@@ -1957,9 +2089,10 @@ export function SettingsModal({
               type="button"
               onClick={() => void handleSave()}
               disabled={saving}
-              className="rounded-md bg-sky-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
             >
-              {saving ? "Saving..." : "Save Settings"}
+              {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              <span>{saving ? "Saving..." : "Save Settings"}</span>
             </button>
           </div>
         </div>

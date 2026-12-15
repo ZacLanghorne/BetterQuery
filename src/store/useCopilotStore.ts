@@ -121,7 +121,9 @@ interface CopilotStoreState {
   installing: boolean;
   installMessage: string | null;
   pendingDeviceAuth: CopilotSignInInitiateResult | null;
+  initiatingSignIn: boolean;
   confirmingSignIn: boolean;
+  signingOut: boolean;
   authError: string | null;
   models: CopilotModelInfo[];
   modelsLoading: boolean;
@@ -195,7 +197,9 @@ export const useCopilotStore = create<CopilotStoreState>((set, get) => ({
   installing: false,
   installMessage: null,
   pendingDeviceAuth: null,
+  initiatingSignIn: false,
   confirmingSignIn: false,
+  signingOut: false,
   authError: null,
   models: [],
   modelsLoading: false,
@@ -337,21 +341,22 @@ export const useCopilotStore = create<CopilotStoreState>((set, get) => ({
   },
 
   initiateSignIn: async () => {
-    set({ authError: null });
+    if (get().initiatingSignIn) return null;
+    set({ initiatingSignIn: true, authError: null });
     try {
       const res = await tauriApi.copilotSignInInitiate();
       if (res.status === "AlreadySignedIn" || res.status === "OK") {
-        set({ pendingDeviceAuth: null });
+        set({ pendingDeviceAuth: null, initiatingSignIn: false });
         await get().refreshStatus();
         void get().loadModels();
         void get().loadQuota();
       } else {
-        set({ pendingDeviceAuth: res });
+        set({ pendingDeviceAuth: res, initiatingSignIn: false });
       }
       return res;
     } catch (err) {
       const msg = normalizeIpcError(err).message;
-      set({ authError: msg });
+      set({ initiatingSignIn: false, authError: msg });
       return null;
     }
   },
@@ -386,11 +391,22 @@ export const useCopilotStore = create<CopilotStoreState>((set, get) => ({
   },
 
   signOut: async () => {
+    if (get().signingOut) return;
+    set({ signingOut: true, authError: null });
     try {
       const status = await tauriApi.copilotSignOut();
-      set({ status, pendingDeviceAuth: null, models: [], quota: null });
-    } catch {
-      // ignore
+      set({
+        status,
+        pendingDeviceAuth: null,
+        models: [],
+        quota: null,
+        signingOut: false,
+      });
+    } catch (err) {
+      set({
+        signingOut: false,
+        authError: normalizeIpcError(err).message,
+      });
     }
   },
 

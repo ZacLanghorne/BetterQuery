@@ -766,11 +766,18 @@ export function EditorToolbar() {
               </button>
               <button
                 type="button"
+                disabled={tab.dryRunStatus === "validating"}
                 onClick={() => void triggerDryRun(tab.id)}
-                className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 px-2 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25"
+                className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 px-2 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
               >
-                <RotateCw className="h-3 w-3" />
-                Apply &amp; Re-validate
+                <RotateCw
+                  className={`h-3 w-3 ${tab.dryRunStatus === "validating" ? "animate-spin" : ""}`}
+                />
+                <span>
+                  {tab.dryRunStatus === "validating"
+                    ? "Validating..."
+                    : "Apply & Re-validate"}
+                </span>
               </button>
               <button
                 type="button"

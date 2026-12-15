@@ -73,6 +73,7 @@ export interface AppSettings {
   dryRunDebounceMs: number;
   confirmBeforeExceedingGuard: boolean;
   maxResultTabs: number;
+  edaAutoRunMaxBytes: number;
   // Files & Workspace
   autoSaveOnRun: boolean;
   formatOnSave: boolean;
@@ -775,3 +776,233 @@ export interface UploadTableResult {
   elapsedMs: number;
   consoleUrl: string;
 }
+
+// --- Exploratory Data Analysis (EDA) ---
+
+export type EdaSource =
+  | {
+      kind: "table";
+      projectId: string;
+      datasetId: string;
+      tableName: string;
+      resourceTypeHint?: string | null;
+    }
+  | {
+      kind: "query_result";
+      resultId: string;
+      sql?: string | null;
+      location?: string | null;
+      sessionId?: string | null;
+      queryParameters?: QueryParameterInput[];
+      label?: string | null;
+      appliedRowLimit?: number | null;
+    }
+  | {
+      kind: "query_sql";
+      sql: string;
+      location?: string | null;
+      sessionId?: string | null;
+      queryParameters?: QueryParameterInput[];
+      label?: string | null;
+    };
+
+export type EdaExecutionMode = "local" | "remote";
+
+export type EdaSamplingConfig =
+  | { kind: "full" }
+  | { kind: "table_sample"; percent: number }
+  | { kind: "row_limit"; limit: number };
+
+export interface EdaPartitionFilter {
+  column: string;
+  fieldType: string;
+  start?: string | null;
+  end?: string | null;
+}
+
+export interface EdaScope {
+  mode: EdaExecutionMode;
+  sampling: EdaSamplingConfig;
+  partitionFilter?: EdaPartitionFilter | null;
+  approximate: boolean;
+}
+
+export type EdaFilterOp =
+  | "eq"
+  | "neq"
+  | "in"
+  | "not_in"
+  | "is_null"
+  | "is_not_null"
+  | "range"
+  | "contains"
+  | "is_empty_string"
+  | "has_whitespace";
+
+export interface EdaFilter {
+  id: string;
+  column: string;
+  fieldType: string;
+  op: EdaFilterOp;
+  values: string[];
+  min?: string | null;
+  max?: string | null;
+}
+
+export interface EdaColumnDescriptor {
+  columnPath: string;
+  displayName: string;
+  dataType: string;
+  mode: string;
+  description: string | null;
+  isPartitionColumn: boolean;
+  partitionKind: string | null;
+  clusterOrder: number | null;
+  isRestricted: boolean;
+  isNestedLeaf: boolean;
+  arrayElementType: string | null;
+}
+
+export type QualityAlertKind =
+  | "all_null"
+  | "high_null"
+  | "empty_strings"
+  | "whitespace_padding"
+  | "constant_value"
+  | "high_cardinality"
+  | "potential_duplicate_key"
+  | "sentinel_values"
+  | "numeric_outliers";
+
+export interface QualityAlert {
+  kind: QualityAlertKind;
+  severity: "info" | "warn" | "error" | string;
+  label: string;
+  detail: string;
+  count: number | null;
+  pct: number | null;
+}
+
+export interface HistogramBin {
+  low: number;
+  high: number;
+  count: number;
+}
+
+export interface CategoryFrequency {
+  value: string;
+  count: number;
+  pct: number;
+}
+
+export interface TimeSeriesBucket {
+  bucket: string;
+  count: number;
+}
+
+export interface ColumnProfileSummary {
+  columnPath: string;
+  dataType: string;
+  mode: string;
+  totalRows: number;
+  nonNullCount: number;
+  nullCount: number;
+  nullPct: number;
+  distinctCount: number | null;
+  distinctIsApprox: boolean;
+  duplicateCount: number | null;
+  minStr: string | null;
+  maxStr: string | null;
+  mean: number | null;
+  stdDev: number | null;
+  p5: number | null;
+  p25: number | null;
+  median: number | null;
+  p75: number | null;
+  p95: number | null;
+  zeroCount: number | null;
+  negativeCount: number | null;
+  emptyStringCount: number | null;
+  whitespaceCount: number | null;
+  minLen: number | null;
+  avgLen: number | null;
+  maxLen: number | null;
+  trueCount: number | null;
+  falseCount: number | null;
+  arrayEmptyCount: number | null;
+  arrayLenMin: number | null;
+  arrayLenAvg: number | null;
+  arrayLenMedian: number | null;
+  arrayLenMax: number | null;
+  topValues: CategoryFrequency[];
+  miniBins: HistogramBin[];
+  alerts: QualityAlert[];
+  error: string | null;
+  isRestricted: boolean;
+}
+
+export interface ColumnDrilldownResult {
+  columnPath: string;
+  dataType: string;
+  mode: string;
+  summary: ColumnProfileSummary;
+  histogram: HistogramBin[];
+  topValues: CategoryFrequency[];
+  otherCount: number;
+  timeSeries: TimeSeriesBucket[];
+  timeGranularity: string | null;
+  unnested: boolean;
+  bytesProcessed: number | null;
+  estimatedCostUsd: number | null;
+  elapsedMs: number;
+}
+
+export interface EdaCostEstimate {
+  valid: boolean;
+  totalBytesProcessed: number | null;
+  estimatedCostUsd: number | null;
+  error: string | null;
+  requiredPartitionColumn: string | null;
+  restrictedColumns: string[];
+}
+
+export interface EdaPreflightResponse {
+  sourceLabel: string;
+  resourceType: string;
+  canRunLocal: boolean;
+  canRunRemote: boolean;
+  isLocalComplete: boolean;
+  loadedRows: number | null;
+  estimatedRows: number | null;
+  estimatedBytes: number | null;
+  location: string | null;
+  partitionField: string | null;
+  partitionFieldType: string | null;
+  partitioningInfo: string | null;
+  requirePartitionFilter: boolean;
+  clusteringFields: string[];
+  metadataAdvisory: string | null;
+  columns: EdaColumnDescriptor[];
+  recommendedScope: EdaScope;
+  initialCostEstimate: EdaCostEstimate | null;
+}
+
+export interface EdaProfileBatchEvent {
+  sessionId: string;
+  generationId: number;
+  batchIndex: number;
+  totalBatches: number;
+  profiles: ColumnProfileSummary[];
+  bytesProcessed: number | null;
+  estimatedCostUsd: number | null;
+  rowCount: number | null;
+}
+
+export type EdaEjectSqlKind =
+  | { kind: "filtered_data" }
+  | { kind: "column_profile"; columnPath: string }
+  | {
+      kind: "anomaly_rows";
+      columnPath: string;
+      anomalyKind: QualityAlertKind;
+    };

@@ -46,7 +46,9 @@ export function ConnectionModal({ openModal, onClose }: ConnectionModalProps) {
     adcStatus,
     oauthDefaults,
     testing,
+    adcChecking,
     oauthSigningIn,
+    oauthSigningOut,
     gcloudLoggingIn,
     testResult,
     testError,
@@ -354,11 +356,13 @@ export function ConnectionModal({ openModal, onClose }: ConnectionModalProps) {
                   <button
                     type="button"
                     onClick={() => void refreshAdcStatus()}
-                    disabled={gcloudLoggingIn}
+                    disabled={adcChecking || gcloudLoggingIn}
                     className="flex items-center gap-1 rounded px-2 py-1 text-[11px] text-sky-400 hover:bg-zinc-800 disabled:opacity-50"
                   >
-                    <RefreshCw className="h-3 w-3" />
-                    Re-check
+                    <RefreshCw
+                      className={`h-3 w-3 ${adcChecking ? "animate-spin" : ""}`}
+                    />
+                    {adcChecking ? "Checking..." : "Re-check"}
                   </button>
                   <button
                     type="button"
@@ -442,20 +446,29 @@ export function ConnectionModal({ openModal, onClose }: ConnectionModalProps) {
                   {profile.oauthAccountEmail && (
                     <button
                       type="button"
+                      disabled={oauthSigningOut || oauthSigningIn}
                       onClick={() => void handleOAuthSignOut()}
-                      className="flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
+                      className="flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
                     >
-                      <LogOut className="h-3.5 w-3.5" />
-                      Sign out
+                      {oauthSigningOut ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <LogOut className="h-3.5 w-3.5" />
+                      )}
+                      {oauthSigningOut ? "Signing out..." : "Sign out"}
                     </button>
                   )}
                   <button
                     type="button"
                     onClick={() => void handleOAuthSignIn()}
-                    disabled={oauthSigningIn}
+                    disabled={oauthSigningIn || oauthSigningOut}
                     className="flex items-center gap-1.5 rounded-md bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
                   >
-                    <LogIn className="h-3.5 w-3.5" />
+                    {oauthSigningIn ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <LogIn className="h-3.5 w-3.5" />
+                    )}
                     {oauthSigningIn
                       ? "Waiting for browser..."
                       : profile.oauthAccountEmail
@@ -567,9 +580,10 @@ export function ConnectionModal({ openModal, onClose }: ConnectionModalProps) {
             type="button"
             onClick={() => void handleTest()}
             disabled={testing}
-            className="rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
           >
-            {testing ? "Testing..." : "Test Connection"}
+            {testing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            <span>{testing ? "Testing..." : "Test Connection"}</span>
           </button>
           <div className="flex items-center gap-2">
             <button
@@ -583,9 +597,10 @@ export function ConnectionModal({ openModal, onClose }: ConnectionModalProps) {
               type="button"
               onClick={() => void handleSave()}
               disabled={saving}
-              className="rounded-md bg-sky-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
             >
-              {saving ? "Saving..." : "Save Profile"}
+              {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              <span>{saving ? "Saving..." : "Save Profile"}</span>
             </button>
           </div>
         </div>

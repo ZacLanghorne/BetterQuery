@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { tauriApi } from "../lib/tauri-api";
-import type { AdcStatus } from "../types/ipc";
+import type { AdcStatus, ConnectionProfile } from "../types/ipc";
 import { useAuthStore } from "./useAuthStore";
 
 vi.mock("../lib/tauri-api", async (importOriginal) => {
@@ -9,7 +9,10 @@ vi.mock("../lib/tauri-api", async (importOriginal) => {
     ...actual,
     tauriApi: {
       ...actual.tauriApi,
+      detectAdc: vi.fn(),
       gcloudAdcLogin: vi.fn(),
+      oauthSignOut: vi.fn(),
+      profilesList: vi.fn(),
     },
   };
 });
@@ -24,7 +27,9 @@ describe("useAuthStore gcloudAdcLogin", () => {
       oauthDefaults: null,
       loading: false,
       testing: false,
+      adcChecking: false,
       oauthSigningIn: false,
+      oauthSigningOut: false,
       gcloudLoggingIn: false,
       testResult: null,
       testError: null,
@@ -92,5 +97,66 @@ describe("useAuthStore gcloudAdcLogin", () => {
     resolvePending(readyStatus);
     await expect(first).resolves.toEqual(readyStatus);
     expect(useAuthStore.getState().gcloudLoggingIn).toBe(false);
+  });
+
+  it("tracks adcChecking during refreshAdcStatus and resets on completion", async () => {
+    let resolveAdc!: (value: AdcStatus) => void;
+    vi.mocked(tauriApi.detectAdc).mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveAdc = resolve;
+      })
+    );
+
+    const pending = useAuthStore.getState().refreshAdcStatus();
+    expect(useAuthStore.getState().adcChecking).toBe(true);
+
+    // Concurrent call is ignored while checking
+    await useAuthStore.getState().refreshAdcStatus();
+    expect(tauriApi.detectAdc).toHaveBeenCalledTimes(1);
+
+    const ready: AdcStatus = {
+      found: true,
+      sourcePath: null,
+      credentialType: "authorized_user",
+      clientEmail: null,
+      quotaProjectId: "p",
+      message: "ADC ok",
+    };
+    resolveAdc(ready);
+    await pending;
+    expect(useAuthStore.getState().adcChecking).toBe(false);
+    expect(useAuthStore.getState().adcStatus).toEqual(ready);
+  });
+
+  it("tracks oauthSigningOut during oauthSignOut", async () => {
+    let resolveSignOut!: (value: ConnectionProfile) => void;
+    vi.mocked(tauriApi.oauthSignOut).mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveSignOut = resolve;
+      })
+    );
+    const updatedProfile: ConnectionProfile = {
+      id: "prof-1",
+      name: "Default",
+      authType: "oauth_pkce",
+      serviceAccountPath: null,
+      oauthClientId: null,
+      oauthClientSecret: null,
+      oauthAccountEmail: null,
+      billingProjectId: "proj",
+      defaultLocation: "US",
+      visibleProjects: [],
+      isActive: true,
+      createdAt: 0,
+      updatedAt: 0,
+    };
+    vi.mocked(tauriApi.profilesList).mockResolvedValue([updatedProfile]);
+
+    const pending = useAuthStore.getState().oauthSignOut();
+    expect(useAuthStore.getState().oauthSigningOut).toBe(true);
+
+    resolveSignOut(updatedProfile);
+    await expect(pending).resolves.toEqual(updatedProfile);
+    expect(useAuthStore.getState().oauthSigningOut).toBe(false);
   });
 });

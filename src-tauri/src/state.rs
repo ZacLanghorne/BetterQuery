@@ -2,6 +2,7 @@ use crate::auth::AuthManager;
 use crate::bigquery::BigQueryClient;
 use crate::copilot::CopilotManager;
 use crate::db::Database;
+use crate::eda::EdaJobTracker;
 use crate::indexer::MetadataIndexer;
 use crate::results::ResultStore;
 use std::collections::HashMap;
@@ -55,6 +56,7 @@ pub struct AppState {
     pub bq: Arc<BigQueryClient>,
     pub copilot: Arc<CopilotManager>,
     pub jobs: JobRegistry,
+    pub eda_jobs: EdaJobTracker,
     pub results: ResultStore,
     pub indexer: MetadataIndexer,
 }

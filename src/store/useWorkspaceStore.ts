@@ -1596,6 +1596,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
     set({ resultTabs: remaining, activeResultTabId: nextActiveId });
     void tauriApi.resultsEvict(target.result.resultId).catch(() => {});
+    void import("./useEdaStore")
+      .then(({ useEdaStore }) =>
+        useEdaStore.getState().handleResultTabClosed([target.result.resultId])
+      )
+      .catch(() => {});
   },
 
   closeOtherResultTabs: (resultTabId) => {
@@ -1612,6 +1617,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     for (const r of removed) {
       void tauriApi.resultsEvict(r.result.resultId).catch(() => {});
     }
+    if (removed.length > 0) {
+      const ids = removed.map((r) => r.result.resultId);
+      void import("./useEdaStore")
+        .then(({ useEdaStore }) =>
+          useEdaStore.getState().handleResultTabClosed(ids)
+        )
+        .catch(() => {});
+    }
   },
 
   closeAllResultTabs: () => {
@@ -1621,6 +1634,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     for (const r of removed) {
       void tauriApi.resultsEvict(r.result.resultId).catch(() => {});
     }
+    const ids = removed.map((r) => r.result.resultId);
+    void import("./useEdaStore")
+      .then(({ useEdaStore }) =>
+        useEdaStore.getState().handleResultTabClosed(ids)
+      )
+      .catch(() => {});
   },
 
   setResultsPanelView: (view) => set({ resultsPanelView: view }),

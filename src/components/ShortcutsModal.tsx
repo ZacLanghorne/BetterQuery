@@ -44,6 +44,14 @@ const SHORTCUT_GROUPS: {
         keys: "Ctrl + Click",
         description: "Inspect table, view, or routine under cursor",
       },
+      {
+        keys: "Ctrl + = / -",
+        description: "Increase or decrease SQL editor font size (or Ctrl + Scroll)",
+      },
+      {
+        keys: "Ctrl + 0",
+        description: "Reset SQL editor font size to default (13.5px)",
+      },
     ],
   },
   {

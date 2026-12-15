@@ -1,5 +1,6 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
+  BarChart3,
   BookOpen,
   Clipboard,
   Columns3,
@@ -81,9 +82,11 @@ import { openSaveQueryFavouriteModal } from "../explorer/SaveQueryFavouriteModal
 import { runAndExportQuery } from "../../lib/result-export";
 import { useAuthStore } from "../../store/useAuthStore";
 import { useCopilotStore } from "../../store/useCopilotStore";
+import { useEdaStore } from "../../store/useEdaStore";
 import { useExplorerStore } from "../../store/useExplorerStore";
 import { useFilesStore } from "../../store/useFilesStore";
 import {
+  clampEditorFontSize,
   formatterOptionsFromSettings,
   useSettingsStore,
 } from "../../store/useSettingsStore";
@@ -315,7 +318,7 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
 
     const initialSettingsState = useSettingsStore.getState();
     const initialSettings = initialSettingsState.settings;
-    const initialFontSize = Math.max(10, Math.min(24, initialSettings.editorFontSize || 13.5));
+    const initialFontSize = clampEditorFontSize(initialSettings.editorFontSize);
 
     const instance = monaco.editor.create(el, {
       model: null,
@@ -427,6 +430,30 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
       label: "Expand Wildcard (*) to Columns",
       run: () => {
         void expandWildcardInEditor(instance);
+      },
+    });
+
+    instance.addAction({
+      id: "betterquery.editor-zoom-in",
+      label: "Increase Editor Font Size",
+      run: () => {
+        void useSettingsStore.getState().adjustEditorFontSize(1);
+      },
+    });
+
+    instance.addAction({
+      id: "betterquery.editor-zoom-out",
+      label: "Decrease Editor Font Size",
+      run: () => {
+        void useSettingsStore.getState().adjustEditorFontSize(-1);
+      },
+    });
+
+    instance.addAction({
+      id: "betterquery.editor-zoom-reset",
+      label: "Reset Editor Font Size",
+      run: () => {
+        void useSettingsStore.getState().resetEditorFontSize();
       },
     });
 
@@ -546,6 +573,34 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
             `SQL Markdown: ${next ? "Rendered" : "Raw"}`,
             "info"
           );
+      },
+    });
+
+    instance.addAction({
+      id: "betterquery.open-eda",
+      label: "BetterQuery: Explore Query Output (EDA)",
+      run: () => {
+        const ws = useWorkspaceStore.getState();
+        const activeTab = ws.tabs.find((t) => t.id === tabIdRef.current);
+        const model = instance.getModel();
+        if (!activeTab || !model) return;
+        const sel = instance.getSelection();
+        const sql =
+          sel && !sel.isEmpty()
+            ? model.getValueInRange(sel)
+            : model.getValue();
+        if (!sql.trim()) return;
+        const loc =
+          ws.sessionLocked && ws.sessionLocation
+            ? ws.sessionLocation
+            : activeTab.location;
+        void useEdaStore.getState().openForSql({
+          sql,
+          location: loc,
+          sessionId: activeTab.sessionEnabled ? activeTab.sessionId : null,
+          queryParameters: activeTab.queryParameters,
+          label: activeTab.title,
+        });
       },
     });
 
@@ -1221,6 +1276,17 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
     };
     window.addEventListener("keyup", handleCtrlKeyUp);
 
+    const handleCtrlWheel = (e: WheelEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.deltaY !== 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        void useSettingsStore
+          .getState()
+          .adjustEditorFontSize(e.deltaY < 0 ? 1 : -1);
+      }
+    };
+
+    el.addEventListener("wheel", handleCtrlWheel, { passive: false });
     el.addEventListener("dragenter", handleDragOverOrEnter, true);
     el.addEventListener("dragover", handleDragOverOrEnter, true);
     el.addEventListener("dragleave", handleDragLeave, true);
@@ -1250,6 +1316,7 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
         handleInsertMarkdownNoteEvent
       );
       window.removeEventListener("keyup", handleCtrlKeyUp);
+      el.removeEventListener("wheel", handleCtrlWheel);
       el.removeEventListener("dragenter", handleDragOverOrEnter, true);
       el.removeEventListener("dragover", handleDragOverOrEnter, true);
       el.removeEventListener("dragleave", handleDragLeave, true);
@@ -1353,7 +1420,7 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
   useEffect(() => {
     const instance = editorRef.current;
     if (!instance) return;
-    const fontSize = Math.max(10, Math.min(24, settings.editorFontSize || 13.5));
+    const fontSize = clampEditorFontSize(settings.editorFontSize);
     instance.updateOptions({
       fontSize,
       lineHeight: Math.round(fontSize * 1.55),
@@ -1708,6 +1775,33 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
           disabled: !hasSql,
           onSelect: () => useWorkspaceStore.getState().triggerDryRun(tabId),
         },
+        {
+          kind: "action",
+          id: "ed-open-eda",
+          label: hasSelection
+            ? "Explore Selection (EDA)"
+            : "Explore Query Output (EDA)",
+          icon: <BarChart3 className="h-3.5 w-3.5 text-sky-400" />,
+          disabled: !hasSql,
+          onSelect: () => {
+            const ws = useWorkspaceStore.getState();
+            const selText =
+              hasSelection && sel ? model.getValueInRange(sel) : fullSql;
+            const loc =
+              ws.sessionLocked && ws.sessionLocation
+                ? ws.sessionLocation
+                : currentTab.location;
+            void useEdaStore.getState().openForSql({
+              sql: selText,
+              location: loc,
+              sessionId: currentTab.sessionEnabled
+                ? currentTab.sessionId
+                : null,
+              queryParameters: currentTab.queryParameters,
+              label: currentTab.title,
+            });
+          },
+        },
         { kind: "separator", id: "sep-ed-run" },
         {
           kind: "action",
@@ -1945,7 +2039,7 @@ export function SqlEditor({ tabId, pane, isFocusedPane }: SqlEditorProps) {
         <SqlMarkdownLiveBlocks
           editor={editorInstance}
           activeTabId={tabId}
-          fontSize={Math.max(10, Math.min(24, settings.editorFontSize || 13.5))}
+          fontSize={clampEditorFontSize(settings.editorFontSize)}
         />
       )}
       {dropHintLabel && (

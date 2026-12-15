@@ -10,6 +10,8 @@ import type {
   CachedProjectSummary,
   CachedResourceSummary,
   ColumnFilter,
+  ColumnDrilldownResult,
+  ColumnProfileSummary,
   ColumnProjection,
   ConnectionProfile,
   ConnectionTestResult,
@@ -21,6 +23,13 @@ import type {
   CopilotStatusPayload,
   DiscoveredProject,
   DryRunResponse,
+  EdaColumnDescriptor,
+  EdaCostEstimate,
+  EdaEjectSqlKind,
+  EdaFilter,
+  EdaPreflightResponse,
+  EdaScope,
+  EdaSource,
   FavouriteFolder,
   FavouriteItem,
   FavouriteKind,
@@ -441,4 +450,48 @@ export const tauriApi = {
     invoke<UploadTableResult>("upload_table_data", { request }),
   uploadCancel: (uploadId: string) =>
     invoke<boolean>("upload_cancel", { uploadId }),
+
+  // Exploratory Data Analysis (EDA)
+  edaPreflight: (sessionId: string, source: EdaSource) =>
+    invoke<EdaPreflightResponse>("eda_preflight", { sessionId, source }),
+  edaEstimateCost: (args: {
+    sessionId: string;
+    source: EdaSource;
+    resourceType?: string | null;
+    location?: string | null;
+    scope: EdaScope;
+    filters: EdaFilter[];
+    allColumns: EdaColumnDescriptor[];
+    selectedPaths: string[];
+  }) => invoke<EdaCostEstimate>("eda_estimate_cost", args),
+  edaProfileColumns: (args: {
+    sessionId: string;
+    generationId: number;
+    source: EdaSource;
+    resourceType?: string | null;
+    location?: string | null;
+    scope: EdaScope;
+    filters: EdaFilter[];
+    columns: EdaColumnDescriptor[];
+  }) => invoke<ColumnProfileSummary[]>("eda_profile_columns", args),
+  edaProfileColumnDrilldown: (args: {
+    sessionId: string;
+    source: EdaSource;
+    resourceType?: string | null;
+    location?: string | null;
+    scope: EdaScope;
+    filters: EdaFilter[];
+    column: EdaColumnDescriptor;
+    existingSummary?: ColumnProfileSummary | null;
+    unnestArray: boolean;
+  }) => invoke<ColumnDrilldownResult>("eda_profile_column_drilldown", args),
+  edaBuildSql: (args: {
+    source: EdaSource;
+    resourceType?: string | null;
+    scope: EdaScope;
+    filters: EdaFilter[];
+    kind: EdaEjectSqlKind;
+  }) => invoke<string>("eda_build_sql", args),
+  edaCancel: (sessionId: string) =>
+    invoke<number>("eda_cancel", { sessionId }),
 };

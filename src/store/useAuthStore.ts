@@ -14,7 +14,9 @@ interface AuthState {
   oauthDefaults: OAuthClientConfig | null;
   loading: boolean;
   testing: boolean;
+  adcChecking: boolean;
   oauthSigningIn: boolean;
+  oauthSigningOut: boolean;
   gcloudLoggingIn: boolean;
   testResult: ConnectionTestResult | null;
   testError: string | null;
@@ -46,7 +48,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   oauthDefaults: null,
   loading: true,
   testing: false,
+  adcChecking: false,
   oauthSigningIn: false,
+  oauthSigningOut: false,
   gcloudLoggingIn: false,
   testResult: null,
   testError: null,
@@ -67,8 +71,14 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   refreshAdcStatus: async () => {
-    const adcStatus = await tauriApi.detectAdc();
-    set({ adcStatus });
+    if (get().adcChecking) return;
+    set({ adcChecking: true });
+    try {
+      const adcStatus = await tauriApi.detectAdc();
+      set({ adcStatus, adcChecking: false });
+    } catch {
+      set({ adcChecking: false });
+    }
   },
 
   gcloudAdcLogin: async () => {
@@ -206,9 +216,25 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   oauthSignOut: async () => {
-    const updated = await tauriApi.oauthSignOut();
-    const profiles = await tauriApi.profilesList();
-    set({ profile: updated, profiles, testResult: null, testError: null });
-    return updated;
+    if (get().oauthSigningOut) {
+      throw new Error("Google OAuth sign out is already in progress.");
+    }
+    set({ oauthSigningOut: true, testError: null });
+    try {
+      const updated = await tauriApi.oauthSignOut();
+      const profiles = await tauriApi.profilesList();
+      set({
+        profile: updated,
+        profiles,
+        oauthSigningOut: false,
+        testResult: null,
+        testError: null,
+      });
+      return updated;
+    } catch (err) {
+      const normalized = normalizeIpcError(err);
+      set({ oauthSigningOut: false, testError: normalized.message });
+      throw err;
+    }
   },
 }));

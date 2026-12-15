@@ -3,8 +3,8 @@ use crate::bigquery::limit_rewriter;
 use crate::bigquery::types::{
     build_query_job_request, estimate_cost_usd, BqJobListResponse, BqJobResponse, BqListedJob,
     BqProjectsListResponse, BqQueryParameter, BqQueryResultsResponse, ColumnSchema,
-    ConnectionTestResult, DryRunResponse, QueryExecutionResult, QueryJobRequestOptions,
-    SessionAbortResult,
+    ConnectionTestResult, DryRunResponse, EphemeralQueryResult, QueryExecutionResult,
+    QueryJobRequestOptions, SessionAbortResult,
 };
 use crate::bigquery::value_decoder::decode_rows;
 use crate::bigquery::BigQueryClient;
@@ -206,16 +206,41 @@ pub async fn dry_run(
     query_parameters: &[BqQueryParameter],
     cost_per_tib_usd: f64,
 ) -> Result<DryRunResponse, AppError> {
+    let (resp, _) = dry_run_with_schema(
+        client,
+        profile,
+        sql,
+        location,
+        session_id,
+        query_parameters,
+        cost_per_tib_usd,
+    )
+    .await?;
+    Ok(resp)
+}
+
+pub async fn dry_run_with_schema(
+    client: &BigQueryClient,
+    profile: &ConnectionProfile,
+    sql: &str,
+    location: Option<&str>,
+    session_id: Option<&str>,
+    query_parameters: &[BqQueryParameter],
+    cost_per_tib_usd: f64,
+) -> Result<(DryRunResponse, Vec<ColumnSchema>), AppError> {
     let billing = require_billing_project(profile)?;
     if sql.trim().is_empty() {
-        return Ok(DryRunResponse {
-            valid: true,
-            total_bytes_processed: Some(0),
-            estimated_cost_usd: Some(0.0),
-            statement_type: None,
-            referenced_tables: vec![],
-            diagnostics: vec![],
-        });
+        return Ok((
+            DryRunResponse {
+                valid: true,
+                total_bytes_processed: Some(0),
+                estimated_cost_usd: Some(0.0),
+                statement_type: None,
+                referenced_tables: vec![],
+                diagnostics: vec![],
+            },
+            Vec::new(),
+        ));
     }
 
     let req = build_query_job_request(QueryJobRequestOptions {
@@ -236,14 +261,17 @@ pub async fn dry_run(
 
     if status == StatusCode::BAD_REQUEST {
         let (_, diagnostics) = parse_rest_error_diagnostics(&body);
-        return Ok(DryRunResponse {
-            valid: false,
-            total_bytes_processed: None,
-            estimated_cost_usd: None,
-            statement_type: None,
-            referenced_tables: vec![],
-            diagnostics,
-        });
+        return Ok((
+            DryRunResponse {
+                valid: false,
+                total_bytes_processed: None,
+                estimated_cost_usd: None,
+                statement_type: None,
+                referenced_tables: vec![],
+                diagnostics,
+            },
+            Vec::new(),
+        ));
     }
 
     if !status.is_success() {
@@ -267,6 +295,11 @@ pub async fn dry_run(
     let total_bytes = bytes_str.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
     let cost = estimate_cost_usd(total_bytes, cost_per_tib_usd);
 
+    let schema: Vec<ColumnSchema> = query_stats
+        .and_then(|q| q.schema.as_ref())
+        .map(|s| s.fields.iter().map(ColumnSchema::from).collect())
+        .unwrap_or_default();
+
     let referenced_tables = query_stats
         .map(|q| {
             q.referenced_tables
@@ -283,13 +316,279 @@ pub async fn dry_run(
         })
         .unwrap_or_default();
 
-    Ok(DryRunResponse {
-        valid: true,
-        total_bytes_processed: Some(total_bytes),
-        estimated_cost_usd: Some(cost),
-        statement_type: query_stats.and_then(|q| q.statement_type.clone()),
-        referenced_tables,
-        diagnostics: vec![],
+    Ok((
+        DryRunResponse {
+            valid: true,
+            total_bytes_processed: Some(total_bytes),
+            estimated_cost_usd: Some(cost),
+            statement_type: query_stats.and_then(|q| q.statement_type.clone()),
+            referenced_tables,
+            diagnostics: vec![],
+        },
+        schema,
+    ))
+}
+
+pub struct EphemeralQueryParams<'a> {
+    pub registry_key: &'a str,
+    pub sql: &'a str,
+    pub location: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub query_parameters: &'a [BqQueryParameter],
+    pub max_bytes_billed: Option<i64>,
+    pub cost_per_tib_usd: f64,
+    pub max_rows: usize,
+    pub external_cancel: Option<&'a CancellationToken>,
+}
+
+/// Executes an internal BigQuery query (e.g. for EDA profiling) without writing
+/// to `query_history` or `ResultStore`, while still registering in `JobRegistry`
+/// so it can be cancelled cleanly.
+pub async fn execute_ephemeral_query(
+    client: &BigQueryClient,
+    jobs: &JobRegistry,
+    profile: &ConnectionProfile,
+    params: EphemeralQueryParams<'_>,
+) -> Result<EphemeralQueryResult, AppError> {
+    let billing = require_billing_project(profile)?;
+    if params.sql.trim().is_empty() {
+        return Err(AppError::Config("Query text cannot be empty.".to_string()));
+    }
+    if params
+        .external_cancel
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        return Err(AppError::Cancelled);
+    }
+
+    let effective_location = params
+        .location
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(profile.default_location.as_str())
+        .to_string();
+
+    let job_id = format!("bq_eda_{}", Uuid::new_v4().simple());
+    let cancel_token = CancellationToken::new();
+    jobs.register(
+        params.registry_key.to_string(),
+        ActiveJob {
+            job_id: job_id.clone(),
+            billing_project_id: billing.to_string(),
+            location: Some(effective_location.clone()),
+            cancel_token: cancel_token.clone(),
+        },
+    )
+    .await;
+
+    let timer = Instant::now();
+    let res = run_ephemeral_lifecycle(
+        client,
+        profile,
+        billing,
+        &job_id,
+        &effective_location,
+        &params,
+        &cancel_token,
+        timer,
+    )
+    .await;
+
+    jobs.clear(params.registry_key, &job_id).await;
+    res
+}
+
+async fn wait_cancelled(
+    cancel_token: &CancellationToken,
+    external_cancel: Option<&CancellationToken>,
+) {
+    if let Some(ext) = external_cancel {
+        tokio::select! {
+            _ = cancel_token.cancelled() => {}
+            _ = ext.cancelled() => {}
+        }
+    } else {
+        cancel_token.cancelled().await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ephemeral_lifecycle(
+    client: &BigQueryClient,
+    profile: &ConnectionProfile,
+    billing: &str,
+    job_id: &str,
+    location: &str,
+    params: &EphemeralQueryParams<'_>,
+    cancel_token: &CancellationToken,
+    timer: Instant,
+) -> Result<EphemeralQueryResult, AppError> {
+    let req = build_query_job_request(QueryJobRequestOptions {
+        billing_project_id: billing,
+        job_id: Some(job_id),
+        location: Some(location),
+        sql: params.sql,
+        dry_run: false,
+        use_query_cache: true,
+        max_bytes_billed: params.max_bytes_billed,
+        create_session: false,
+        session_id: params.session_id,
+        query_parameters: params.query_parameters.to_vec(),
+    });
+
+    let insert_path = format!("/projects/{}/jobs", encode(billing));
+    let (status, body) = tokio::select! {
+        _ = wait_cancelled(cancel_token, params.external_cancel) => return Err(AppError::Cancelled),
+        res = client.post_json(profile, &insert_path, &[], Some(&req), true) => res?,
+    };
+
+    if !status.is_success() {
+        let (msg, diags) = parse_rest_error_diagnostics(&body);
+        return Err(AppError::BigQuery {
+            status: status.as_u16(),
+            message: msg,
+            details: serde_json::to_value(diags).ok(),
+        });
+    }
+
+    let mut job_resp: BqJobResponse = serde_json::from_str(&body)?;
+    let job_path = format!("/projects/{}/jobs/{}", encode(billing), encode(job_id));
+    let poll_intervals_ms = [150_u64, 300, 500, 1000];
+    let mut poll_step = 0_usize;
+
+    loop {
+        if cancel_token.is_cancelled()
+            || params
+                .external_cancel
+                .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(AppError::Cancelled);
+        }
+
+        let state = job_resp
+            .status
+            .as_ref()
+            .and_then(|s| s.state.as_deref())
+            .unwrap_or("PENDING");
+
+        if state.eq_ignore_ascii_case("DONE") {
+            break;
+        }
+
+        let wait_ms = poll_intervals_ms[poll_step.min(poll_intervals_ms.len() - 1)];
+        poll_step += 1;
+
+        tokio::select! {
+            _ = wait_cancelled(cancel_token, params.external_cancel) => return Err(AppError::Cancelled),
+            _ = sleep(Duration::from_millis(wait_ms)) => {}
+        }
+
+        let (poll_status, poll_body) = client
+            .get_json(profile, &job_path, &[("location", location)])
+            .await?;
+
+        if !poll_status.is_success() {
+            let (msg, diags) = parse_rest_error_diagnostics(&poll_body);
+            return Err(AppError::BigQuery {
+                status: poll_status.as_u16(),
+                message: msg,
+                details: serde_json::to_value(diags).ok(),
+            });
+        }
+        job_resp = serde_json::from_str(&poll_body)?;
+    }
+
+    if let Some(status_obj) = &job_resp.status {
+        if let Some(err) = &status_obj.error_result {
+            let diags = diagnostics_from_job_errors(Some(err), &status_obj.errors);
+            let msg = err
+                .message
+                .clone()
+                .unwrap_or_else(|| "BigQuery job failed".to_string());
+            return Err(AppError::BigQuery {
+                status: 400,
+                message: msg,
+                details: serde_json::to_value(diags).ok(),
+            });
+        }
+    }
+
+    let actual_location = job_resp
+        .job_reference
+        .as_ref()
+        .and_then(|r| r.location.clone())
+        .or_else(|| Some(location.to_string()));
+
+    let query_stats = job_resp.statistics.as_ref().and_then(|s| s.query.as_ref());
+    let total_bytes_processed = query_stats
+        .and_then(|q| q.total_bytes_processed.as_deref())
+        .or_else(|| {
+            job_resp
+                .statistics
+                .as_ref()
+                .and_then(|s| s.total_bytes_processed.as_deref())
+        })
+        .and_then(|s| s.parse::<i64>().ok());
+    let total_bytes_billed = query_stats
+        .and_then(|q| q.total_bytes_billed.as_deref())
+        .and_then(|s| s.parse::<i64>().ok());
+    let cache_hit = query_stats.and_then(|q| q.cache_hit).unwrap_or(false);
+    let bytes_for_cost = total_bytes_billed.or(total_bytes_processed).unwrap_or(0);
+    let estimated_cost_usd = Some(estimate_cost_usd(bytes_for_cost, params.cost_per_tib_usd));
+
+    let max_rows = params.max_rows.max(1);
+    let mut schema: Vec<ColumnSchema> = Vec::new();
+    let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
+    let mut total_rows: u64 = 0;
+    let mut page_token: Option<String> = None;
+
+    loop {
+        let remaining = max_rows.saturating_sub(rows.len());
+        if remaining == 0 {
+            break;
+        }
+        let page_limit = RESULTS_PAGE_SIZE.min(remaining);
+        let qr = tokio::select! {
+            _ = wait_cancelled(cancel_token, params.external_cancel) => return Err(AppError::Cancelled),
+            res = get_query_results_raw_page(
+                client,
+                profile,
+                billing,
+                job_id,
+                actual_location.as_deref(),
+                page_token.as_deref(),
+                page_limit,
+            ) => res?,
+        };
+        if schema.is_empty() {
+            let raw_fields = qr.schema.as_ref().map(|s| s.fields.as_slice()).unwrap_or(&[]);
+            schema = raw_fields.iter().map(ColumnSchema::from).collect();
+        }
+        if let Some(tr) = qr.total_rows.as_deref().and_then(|s| s.parse::<u64>().ok()) {
+            total_rows = tr;
+        }
+        let decoded = decode_page_rows(&qr, &schema);
+        rows.extend(decoded);
+        match qr.page_token.filter(|t| !t.is_empty()) {
+            Some(tok) if rows.len() < max_rows => page_token = Some(tok),
+            _ => break,
+        }
+    }
+
+    if total_rows == 0 && !rows.is_empty() {
+        total_rows = rows.len() as u64;
+    }
+
+    Ok(EphemeralQueryResult {
+        job_id: job_id.to_string(),
+        schema,
+        rows,
+        total_rows,
+        total_bytes_processed,
+        total_bytes_billed,
+        estimated_cost_usd,
+        cache_hit,
+        elapsed_ms: timer.elapsed().as_millis() as i64,
     })
 }
 
@@ -1074,6 +1373,28 @@ pub async fn abort_session(
     })
 }
 
+pub async fn cancel_job_direct(
+    client: &BigQueryClient,
+    profile: &ConnectionProfile,
+    active: &ActiveJob,
+) {
+    let path = format!(
+        "/projects/{}/jobs/{}/cancel",
+        encode(&active.billing_project_id),
+        encode(&active.job_id)
+    );
+    let loc_owned = active.location.as_deref().unwrap_or_default();
+    let params: Vec<(&str, &str)> = if loc_owned.is_empty() {
+        vec![]
+    } else {
+        vec![("location", loc_owned)]
+    };
+
+    let _ = client
+        .post_json::<serde_json::Value>(profile, &path, &params, None, false)
+        .await;
+}
+
 pub async fn cancel_query(
     client: &BigQueryClient,
     jobs: &JobRegistry,
@@ -1083,22 +1404,7 @@ pub async fn cancel_query(
     let Some(active) = jobs.cancel(tab_id).await else {
         return Ok(false);
     };
-
-    let path = format!(
-        "/projects/{}/jobs/{}/cancel",
-        encode(&active.billing_project_id),
-        encode(&active.job_id)
-    );
-    let loc_owned = active.location.unwrap_or_default();
-    let params: Vec<(&str, &str)> = if loc_owned.is_empty() {
-        vec![]
-    } else {
-        vec![("location", loc_owned.as_str())]
-    };
-
-    let _ = client
-        .post_json::<serde_json::Value>(profile, &path, &params, None, false)
-        .await;
+    cancel_job_direct(client, profile, &active).await;
     Ok(true)
 }
 

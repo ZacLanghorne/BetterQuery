@@ -1,6 +1,19 @@
 use crate::error::AppError;
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone)]
+pub struct EphemeralQueryResult {
+    pub job_id: String,
+    pub schema: Vec<ColumnSchema>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    pub total_rows: u64,
+    pub total_bytes_processed: Option<i64>,
+    pub total_bytes_billed: Option<i64>,
+    pub estimated_cost_usd: Option<f64>,
+    pub cache_hit: bool,
+    pub elapsed_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SqlDiagnostic {
@@ -350,6 +363,8 @@ pub struct BqQueryStatistics {
     pub cache_hit: Option<bool>,
     pub statement_type: Option<String>,
     #[serde(default)]
+    pub schema: Option<BqTableSchema>,
+    #[serde(default)]
     pub referenced_tables: Vec<BqTableReference>,
 }
 
@@ -404,7 +419,7 @@ pub struct BqQueryResultsResponse {
     pub errors: Vec<BqErrorProto>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BqTableSchema {
     #[serde(default)]

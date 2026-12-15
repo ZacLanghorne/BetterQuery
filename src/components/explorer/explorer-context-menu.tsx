@@ -1,4 +1,5 @@
 import {
+  BarChart3,
   Code2,
   Copy,
   EyeOff,
@@ -39,6 +40,12 @@ export interface ExplorerContextDeps {
   refreshDataset: (projectId: string, datasetId: string) => Promise<void>;
   removeProject?: (projectId: string) => Promise<void>;
   inspectObject?: (target: ObjectInspectorTarget) => void;
+  openEda?: (target: {
+    projectId: string;
+    datasetId: string;
+    resourceName: string;
+    resourceType: string;
+  }) => void;
   uploadToDataset?: (projectId: string, datasetId: string) => void;
   uploadToTable?: (projectId: string, datasetId: string, tableId: string) => void;
   toggleFavourite: (input: {
@@ -229,6 +236,23 @@ export function buildExplorerContextMenuItems(
         icon: <Play className="h-3.5 w-3.5 text-emerald-400" />,
         onSelect: () => deps.previewResource(resTarget),
       },
+      ...(deps.openEda
+        ? [
+            {
+              kind: "action" as const,
+              id: "explore-eda",
+              label: "Explore Data (EDA)",
+              icon: <BarChart3 className="h-3.5 w-3.5 text-sky-400" />,
+              onSelect: () =>
+                deps.openEda?.({
+                  projectId: target.projectId,
+                  datasetId: target.datasetId,
+                  resourceName: target.resourceName,
+                  resourceType: target.resourceType,
+                }),
+            },
+          ]
+        : []),
       {
         kind: "action",
         id: "open-select-tab",

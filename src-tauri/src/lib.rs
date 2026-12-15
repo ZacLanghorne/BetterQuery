@@ -3,6 +3,7 @@ pub mod bigquery;
 pub mod commands;
 pub mod copilot;
 pub mod db;
+pub mod eda;
 pub mod error;
 pub mod fs_workspace;
 pub mod indexer;
@@ -15,6 +16,7 @@ use crate::auth::AuthManager;
 use crate::bigquery::BigQueryClient;
 use crate::copilot::CopilotManager;
 use crate::db::Database;
+use crate::eda::EdaJobTracker;
 use crate::indexer::MetadataIndexer;
 use crate::results::ResultStore;
 use crate::state::{AppState, JobRegistry};
@@ -54,6 +56,7 @@ pub fn run() {
                 bq,
                 copilot,
                 jobs: JobRegistry::default(),
+                eda_jobs: EdaJobTracker::default(),
                 results: ResultStore::default(),
                 indexer: MetadataIndexer::default(),
             });
@@ -156,6 +159,12 @@ pub fn run() {
             commands::copilot::copilot_chat_cancel,
             commands::copilot::copilot_chat_destroy,
             commands::copilot::copilot_quota,
+            commands::eda::eda_preflight,
+            commands::eda::eda_estimate_cost,
+            commands::eda::eda_profile_columns,
+            commands::eda::eda_profile_column_drilldown,
+            commands::eda::eda_build_sql,
+            commands::eda::eda_cancel,
         ])
         .build(tauri::generate_context!())
         .expect("error while building BetterQuery")

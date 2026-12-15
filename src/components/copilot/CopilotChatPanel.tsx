@@ -58,6 +58,7 @@ export function CopilotChatPanel({
     installing,
     installMessage,
     pendingDeviceAuth,
+    initiatingSignIn,
     confirmingSignIn,
     authError,
     models,
@@ -97,6 +98,7 @@ export function CopilotChatPanel({
   const { showToast } = useToastStore();
 
   const [input, setInput] = useState("");
+  const [startingSignIn, setStartingSignIn] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [tablePickerOpen, setTablePickerOpen] = useState(false);
   const [tableQuery, setTableQuery] = useState("");
@@ -219,11 +221,18 @@ export function CopilotChatPanel({
     void sendChatMessage(tab.id, text);
   };
 
+  const isSigningIn = initiatingSignIn || startingSignIn;
+
   const handleEnableAndSignIn = async () => {
-    if (!settings.copilotEnabled) {
-      await updateSettings({ ...settings, copilotEnabled: true });
+    setStartingSignIn(true);
+    try {
+      if (!settings.copilotEnabled) {
+        await updateSettings({ ...settings, copilotEnabled: true });
+      }
+      await initiateSignIn();
+    } finally {
+      setStartingSignIn(false);
     }
-    await initiateSignIn();
   };
 
   const renderProposalCard = (
@@ -649,20 +658,32 @@ export function CopilotChatPanel({
                       type="button"
                       disabled={confirmingSignIn}
                       onClick={() => void confirmSignIn()}
-                      className="flex-1 rounded bg-emerald-600 px-2 py-1.5 text-[11px] font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                      className="inline-flex flex-1 items-center justify-center gap-1.5 rounded bg-emerald-600 px-2 py-1.5 text-[11px] font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
                     >
-                      {confirmingSignIn ? "Confirming..." : "Confirm"}
+                      {confirmingSignIn && (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      )}
+                      <span>{confirmingSignIn ? "Confirming..." : "Confirm"}</span>
                     </button>
                   </div>
                 </div>
               ) : (
                 <button
                   type="button"
+                  disabled={isSigningIn}
                   onClick={() => void handleEnableAndSignIn()}
-                  className="flex w-full items-center justify-center gap-1.5 rounded-md bg-sky-600 px-3 py-2 text-xs font-medium text-white hover:bg-sky-500"
+                  className="flex w-full items-center justify-center gap-1.5 rounded-md bg-sky-600 px-3 py-2 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
                 >
-                  <LogIn className="h-3.5 w-3.5" />
-                  <span>Sign in with GitHub Copilot</span>
+                  {isSigningIn ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <LogIn className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {isSigningIn
+                      ? "Connecting to GitHub..."
+                      : "Sign in with GitHub Copilot"}
+                  </span>
                 </button>
               )}
 

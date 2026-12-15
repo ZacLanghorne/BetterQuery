@@ -12,6 +12,16 @@ export type { ColumnAutocompleteOrder, CopilotInlineTriggerMode };
 export type ThemePreference = "dark" | "dark-modern" | "light" | "system";
 export type EffectiveTheme = "dark" | "dark-modern" | "light";
 
+export const EDITOR_FONT_SIZE_MIN = 10;
+export const EDITOR_FONT_SIZE_MAX = 24;
+export const EDITOR_FONT_SIZE_DEFAULT = 13.5;
+
+export function clampEditorFontSize(size: number): number {
+  if (!Number.isFinite(size)) return EDITOR_FONT_SIZE_DEFAULT;
+  const rounded = Math.round(size * 2) / 2;
+  return Math.max(EDITOR_FONT_SIZE_MIN, Math.min(EDITOR_FONT_SIZE_MAX, rounded));
+}
+
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   costPerTibUsd: 6.25,
   defaultMaxBytesBilled: null,
@@ -39,6 +49,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   dryRunDebounceMs: 600,
   confirmBeforeExceedingGuard: true,
   maxResultTabs: 20,
+  edaAutoRunMaxBytes: 1_073_741_824,
   autoSaveOnRun: false,
   formatOnSave: false,
   restoreLastWorkspaceFolder: true,
@@ -99,11 +110,15 @@ interface SettingsState {
   loaded: boolean;
   init: () => Promise<void>;
   updateSettings: (next: AppSettings) => Promise<void>;
+  setEditorFontSize: (size: number) => Promise<number>;
+  adjustEditorFontSize: (delta: number) => Promise<number>;
+  resetEditorFontSize: () => Promise<number>;
   cycleTheme: () => Promise<void>;
   recordWorkspaceFolder: (folderPath: string | null) => Promise<void>;
 }
 
 let mediaListenerBound = false;
+let fontSizeSaveSeq = 0;
 
 export const useSettingsStore = create<SettingsState>((set, get) => ({
   settings: { ...DEFAULT_APP_SETTINGS },
@@ -152,6 +167,43 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     };
     const effectiveTheme = applyThemeToDocument(merged.theme);
     set({ settings: merged, effectiveTheme });
+  },
+
+  setEditorFontSize: async (size) => {
+    const clamped = clampEditorFontSize(size);
+    const current = get().settings;
+    if (current.editorFontSize === clamped) {
+      return clamped;
+    }
+    const next: AppSettings = { ...current, editorFontSize: clamped };
+    set({ settings: next });
+
+    const seq = ++fontSizeSaveSeq;
+    try {
+      const saved = await tauriApi.updateSettings(next);
+      if (seq === fontSizeSaveSeq) {
+        const merged: AppSettings = {
+          ...DEFAULT_APP_SETTINGS,
+          ...saved,
+          lastWorkspaceFolder: saved.lastWorkspaceFolder ?? null,
+          recentFolders: saved.recentFolders ?? [],
+        };
+        const effectiveTheme = applyThemeToDocument(merged.theme);
+        set({ settings: merged, effectiveTheme });
+      }
+    } catch {
+      // keep optimistic editor font size in memory
+    }
+    return clamped;
+  },
+
+  adjustEditorFontSize: async (delta) => {
+    const base = get().settings.editorFontSize || EDITOR_FONT_SIZE_DEFAULT;
+    return get().setEditorFontSize(base + delta);
+  },
+
+  resetEditorFontSize: async () => {
+    return get().setEditorFontSize(EDITOR_FONT_SIZE_DEFAULT);
   },
 
   cycleTheme: async () => {

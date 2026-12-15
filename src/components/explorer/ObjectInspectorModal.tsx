@@ -1,5 +1,6 @@
 import {
   ArrowLeft,
+  BarChart3,
   Check,
   ChevronDown,
   ChevronRight,
@@ -28,6 +29,7 @@ import {
   collectExpandableColumnPaths,
   type InspectorColumnFilterMode,
 } from "../../lib/inspector-column-tree";
+import { useEdaStore } from "../../store/useEdaStore";
 import { useExplorerStore } from "../../store/useExplorerStore";
 import { useToastStore } from "../../store/useToastStore";
 import { useWorkspaceStore } from "../../store/useWorkspaceStore";
@@ -313,6 +315,24 @@ export function ObjectInspectorModal() {
                 >
                   <Play className="h-3.5 w-3.5 text-emerald-400" />
                   <span>Preview</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeObjectInspector();
+                    void useEdaStore
+                      .getState()
+                      .openForTable(
+                        currentTarget.projectId,
+                        currentTarget.datasetId,
+                        currentTarget.resourceName,
+                        effectiveType
+                      );
+                  }}
+                  className="flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-xs font-medium text-sky-200 hover:bg-sky-500/25"
+                >
+                  <BarChart3 className="h-3.5 w-3.5 text-sky-400" />
+                  <span>Explore Data (EDA)</span>
                 </button>
               </>
             )}

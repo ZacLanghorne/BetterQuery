@@ -48,6 +48,7 @@ import {
   useExplorerStore,
 } from "../../store/useExplorerStore";
 import { useAuthStore } from "../../store/useAuthStore";
+import { useEdaStore } from "../../store/useEdaStore";
 import { useToastStore } from "../../store/useToastStore";
 import { useWorkspaceStore } from "../../store/useWorkspaceStore";
 import type {
@@ -434,6 +435,16 @@ export function ResourceTree() {
         },
         inspectObject: (objTarget) => {
           void openObjectInspector(objTarget);
+        },
+        openEda: (edaTarget) => {
+          void useEdaStore
+            .getState()
+            .openForTable(
+              edaTarget.projectId,
+              edaTarget.datasetId,
+              edaTarget.resourceName,
+              edaTarget.resourceType
+            );
         },
         uploadToDataset: (projectId, datasetId) => {
           openUploadDataModal({
