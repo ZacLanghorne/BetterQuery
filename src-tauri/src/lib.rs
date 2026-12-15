@@ -165,6 +165,9 @@ pub fn run() {
             commands::eda::eda_profile_column_drilldown,
             commands::eda::eda_build_sql,
             commands::eda::eda_cancel,
+            commands::eda::eda_estimate_group_by_cost,
+            commands::eda::eda_run_group_by,
+            commands::eda::eda_preview_rows,
         ])
         .build(tauri::generate_context!())
         .expect("error while building BetterQuery")

@@ -27,7 +27,10 @@ import type {
   EdaCostEstimate,
   EdaEjectSqlKind,
   EdaFilter,
+  EdaGroupByRequest,
+  EdaGroupByResult,
   EdaPreflightResponse,
+  EdaPreviewResult,
   EdaScope,
   EdaSource,
   FavouriteFolder,
@@ -494,4 +497,33 @@ export const tauriApi = {
   }) => invoke<string>("eda_build_sql", args),
   edaCancel: (sessionId: string) =>
     invoke<number>("eda_cancel", { sessionId }),
+  edaEstimateGroupByCost: (args: {
+    sessionId: string;
+    source: EdaSource;
+    resourceType?: string | null;
+    location?: string | null;
+    scope: EdaScope;
+    filters: EdaFilter[];
+    request: EdaGroupByRequest;
+  }) => invoke<EdaCostEstimate>("eda_estimate_group_by_cost", args),
+  edaRunGroupBy: (args: {
+    sessionId: string;
+    source: EdaSource;
+    resourceType?: string | null;
+    location?: string | null;
+    scope: EdaScope;
+    filters: EdaFilter[];
+    request: EdaGroupByRequest;
+  }) => invoke<EdaGroupByResult>("eda_run_group_by", args),
+  edaPreviewRows: (args: {
+    sessionId: string;
+    source: EdaSource;
+    resourceType?: string | null;
+    location?: string | null;
+    scope: EdaScope;
+    filters: EdaFilter[];
+    columns: EdaColumnDescriptor[];
+    limit: number;
+    offset: number;
+  }) => invoke<EdaPreviewResult>("eda_preview_rows", args),
 };

@@ -27,6 +27,7 @@ export function EdaColumnDrilldown() {
     drilldownUnnestArray,
     openColumnDrilldown,
     closeColumnDrilldown,
+    addFilter,
     ejectToSql,
   } = useEdaStore();
 
@@ -291,6 +292,23 @@ export function EdaColumnDrilldown() {
                     trueCount={summary.trueCount ?? 0}
                     falseCount={summary.falseCount ?? 0}
                     nullCount={summary.nullCount}
+                    onSelectValue={(v) => {
+                      addFilter(
+                        v === "null"
+                          ? {
+                              column: drilldownColumnPath,
+                              fieldType: colDesc?.dataType ?? summary.dataType,
+                              op: "is_null",
+                              values: [],
+                            }
+                          : {
+                              column: drilldownColumnPath,
+                              fieldType: colDesc?.dataType ?? summary.dataType,
+                              op: "eq",
+                              values: [v],
+                            }
+                      );
+                    }}
                   />
                 </section>
               )}
@@ -298,7 +316,19 @@ export function EdaColumnDrilldown() {
               {/* Histogram */}
               {drilldownResult.histogram.length > 0 && (
                 <section className="rounded-lg border border-zinc-800 bg-zinc-900/40 p-3">
-                  <HistogramChart bins={drilldownResult.histogram} />
+                  <HistogramChart
+                    bins={drilldownResult.histogram}
+                    onSelectBin={(bin) =>
+                      addFilter({
+                        column: drilldownColumnPath,
+                        fieldType: colDesc?.dataType ?? summary.dataType,
+                        op: "range",
+                        values: [],
+                        min: String(bin.low),
+                        max: String(bin.high),
+                      })
+                    }
+                  />
                 </section>
               )}
 
@@ -323,6 +353,28 @@ export function EdaColumnDrilldown() {
                     items={drilldownResult.topValues}
                     otherCount={drilldownResult.otherCount}
                     totalNonNull={summary.nonNullCount}
+                    onSelectCategory={
+                      drilldownResult.unnested
+                        ? undefined
+                        : (val) =>
+                            addFilter(
+                              val === ""
+                                ? {
+                                    column: drilldownColumnPath,
+                                    fieldType:
+                                      colDesc?.dataType ?? summary.dataType,
+                                    op: "is_empty_string",
+                                    values: [],
+                                  }
+                                : {
+                                    column: drilldownColumnPath,
+                                    fieldType:
+                                      colDesc?.dataType ?? summary.dataType,
+                                    op: "eq",
+                                    values: [val],
+                                  }
+                            )
+                    }
                   />
                 </section>
               )}
@@ -351,19 +403,47 @@ export function EdaColumnDrilldown() {
                           {alert.detail}
                         </p>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void ejectToSql({
-                            kind: "anomaly_rows",
-                            columnPath: drilldownColumnPath,
-                            anomalyKind: alert.kind,
-                          })
-                        }
-                        className="shrink-0 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-[10px] font-medium text-sky-300 hover:border-sky-500/60"
-                      >
-                        Investigate in SQL
-                      </button>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {(alert.kind === "all_null" ||
+                          alert.kind === "high_null" ||
+                          alert.kind === "empty_strings" ||
+                          alert.kind === "whitespace_padding") && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const op =
+                                alert.kind === "empty_strings"
+                                  ? "is_empty_string"
+                                  : alert.kind === "whitespace_padding"
+                                    ? "has_whitespace"
+                                    : "is_null";
+                              addFilter({
+                                column: drilldownColumnPath,
+                                fieldType:
+                                  colDesc?.dataType ?? summary.dataType,
+                                op,
+                                values: [],
+                              });
+                            }}
+                            className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-[10px] font-medium text-amber-300 hover:border-amber-500/60"
+                          >
+                            Filter
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void ejectToSql({
+                              kind: "anomaly_rows",
+                              columnPath: drilldownColumnPath,
+                              anomalyKind: alert.kind,
+                            })
+                          }
+                          className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-[10px] font-medium text-sky-300 hover:border-sky-500/60"
+                        >
+                          Investigate in SQL
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </section>

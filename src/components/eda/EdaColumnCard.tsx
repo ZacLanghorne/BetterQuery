@@ -7,6 +7,7 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { formatEdaNumber, formatEdaPercent } from "../../lib/eda-helpers";
+import { useEdaStore } from "../../store/useEdaStore";
 import type { ColumnProfileSummary, EdaColumnDescriptor } from "../../types/ipc";
 import { MiniSparkChart } from "./charts/EdaCharts";
 
@@ -216,6 +217,23 @@ export function EdaColumnCard({
             <MiniSparkChart
               bins={summary.miniBins}
               categories={summary.topValues}
+              onSelectCategory={(val) => {
+                useEdaStore.getState().addFilter(
+                  val === ""
+                    ? {
+                        column: column.columnPath,
+                        fieldType: column.dataType,
+                        op: "is_empty_string",
+                        values: [],
+                      }
+                    : {
+                        column: column.columnPath,
+                        fieldType: column.dataType,
+                        op: "eq",
+                        values: [val],
+                      }
+                );
+              }}
             />
           </div>
         ) : (

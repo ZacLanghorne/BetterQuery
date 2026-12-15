@@ -13,6 +13,9 @@ const mockTauriApi = vi.hoisted(() => ({
   edaProfileColumnDrilldown: vi.fn(),
   edaBuildSql: vi.fn(),
   edaCancel: vi.fn(),
+  edaEstimateGroupByCost: vi.fn(),
+  edaRunGroupBy: vi.fn(),
+  edaPreviewRows: vi.fn(),
 }));
 
 const mockCreateTab = vi.hoisted(() => vi.fn().mockResolvedValue("tab_new"));
@@ -344,5 +347,116 @@ describe("useEdaStore", () => {
 
     useEdaStore.getState().handleResultTabClosed(["res_active"]);
     expect(useEdaStore.getState().resultEvicted).toBe(true);
+  });
+
+  it("supports interactive filtering on local vs remote mode and group-by / preview flows", async () => {
+    const colCat = makeColumn("category", "STRING");
+    const colAmt = makeColumn("amount", "NUMERIC");
+
+    mockTauriApi.edaPreflight.mockResolvedValue({
+      sourceLabel: "Local Res",
+      resourceType: "QUERY_RESULT",
+      canRunLocal: true,
+      canRunRemote: true,
+      isLocalComplete: true,
+      loadedRows: 4,
+      estimatedRows: 4,
+      estimatedBytes: 0,
+      location: "US",
+      partitionField: null,
+      partitionFieldType: null,
+      partitioningInfo: null,
+      requirePartitionFilter: false,
+      clusteringFields: [],
+      metadataAdvisory: null,
+      columns: [colCat, colAmt],
+      recommendedScope: {
+        mode: "local",
+        sampling: { kind: "full" },
+        partitionFilter: null,
+        approximate: false,
+      },
+      initialCostEstimate: null,
+    });
+    mockTauriApi.edaProfileColumns.mockResolvedValue([
+      makeSummary("category"),
+      makeSummary("amount"),
+    ]);
+    mockTauriApi.edaRunGroupBy.mockResolvedValue({
+      columns: [
+        { name: "category", fieldType: "STRING", mode: "NULLABLE", fields: [] },
+        { name: "row_count", fieldType: "INT64", mode: "NULLABLE", fields: [] },
+      ],
+      rows: [["A", 2]],
+      totalGroups: 1,
+      truncated: false,
+      sql: "-- local",
+      bytesProcessed: 0,
+      estimatedCostUsd: 0,
+      elapsedMs: 1,
+    });
+    mockTauriApi.edaPreviewRows.mockResolvedValue({
+      columns: [{ name: "category", fieldType: "STRING", mode: "NULLABLE", fields: [] }],
+      rows: [["A"]],
+      totalMatching: 1,
+      truncated: false,
+      bytesProcessed: 0,
+      estimatedCostUsd: 0,
+      elapsedMs: 1,
+    });
+    mockTauriApi.edaEstimateCost.mockResolvedValue({
+      valid: true,
+      totalBytesProcessed: 1234,
+      estimatedCostUsd: 0,
+      error: null,
+      requiredPartitionColumn: null,
+      restrictedColumns: [],
+    });
+    mockTauriApi.edaEstimateGroupByCost.mockResolvedValue({
+      valid: true,
+      totalBytesProcessed: 1234,
+      estimatedCostUsd: 0,
+      error: null,
+      requiredPartitionColumn: null,
+      restrictedColumns: [],
+    });
+
+    await useEdaStore.getState().openForResult({ resultId: "res_loc" });
+    mockTauriApi.edaProfileColumns.mockClear();
+
+    // Local addFilter re-profiles immediately without duplicate entries
+    useEdaStore.getState().addFilter({
+      column: "category",
+      fieldType: "STRING",
+      op: "eq",
+      values: ["A"],
+    });
+    useEdaStore.getState().addFilter({
+      column: "category",
+      fieldType: "STRING",
+      op: "eq",
+      values: ["A"],
+    });
+    expect(useEdaStore.getState().filters).toHaveLength(1);
+    expect(mockTauriApi.edaProfileColumns).toHaveBeenCalledTimes(1);
+
+    // Local group-by builder auto-runs when dimensions/metrics change
+    useEdaStore.getState().addGroupByDimension(colCat);
+    useEdaStore.getState().addGroupByMetric(colAmt, "sum");
+    await Promise.resolve();
+    expect(useEdaStore.getState().groupByDimensions).toHaveLength(1);
+    expect(useEdaStore.getState().groupByMetrics).toHaveLength(2);
+    expect(mockTauriApi.edaRunGroupBy).toHaveBeenCalled();
+
+    // Preview loading works cleanly
+    await useEdaStore.getState().loadPreview(50);
+    expect(useEdaStore.getState().previewResult?.rows).toEqual([["A"]]);
+
+    // Switching to Remote sets filtersDirty on filter changes rather than auto-running profile
+    useEdaStore.getState().switchToRemote();
+    mockTauriApi.edaProfileColumns.mockClear();
+    useEdaStore.getState().clearFilters();
+    expect(useEdaStore.getState().filtersDirty).toBe(true);
+    expect(mockTauriApi.edaProfileColumns).not.toHaveBeenCalled();
   });
 });

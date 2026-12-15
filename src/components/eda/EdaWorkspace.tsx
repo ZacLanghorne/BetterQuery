@@ -1,10 +1,14 @@
 import { useEffect } from "react";
 import { useEdaStore } from "../../store/useEdaStore";
 import { EdaColumnDrilldown } from "./EdaColumnDrilldown";
+import { EdaFilterBar } from "./EdaFilterBar";
+import { EdaGroupByView } from "./EdaGroupByView";
 import { EdaOverviewView } from "./EdaOverviewView";
+import { EdaPreviewView } from "./EdaPreviewView";
 import { EdaTopBar } from "./EdaTopBar";
 
 export function EdaWorkspace() {
+  const activeTab = useEdaStore((s) => s.activeTab);
   const drilldownColumnPath = useEdaStore((s) => s.drilldownColumnPath);
   const close = useEdaStore((s) => s.close);
 
@@ -29,7 +33,14 @@ export function EdaWorkspace() {
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-zinc-950">
       <EdaTopBar />
-      <EdaOverviewView />
+      <EdaFilterBar />
+      {activeTab === "overview" ? (
+        <EdaOverviewView />
+      ) : activeTab === "group_by" ? (
+        <EdaGroupByView />
+      ) : (
+        <EdaPreviewView />
+      )}
       <EdaColumnDrilldown />
     </div>
   );

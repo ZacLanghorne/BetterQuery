@@ -7,8 +7,11 @@ import type {
 } from "../types/ipc";
 import {
   alertSeverityRank,
+  buildDefaultMetricAlias,
+  chooseGroupByChartKind,
   classifyEdaColumnGroup,
   filterEdaColumns,
+  formatEdaFilterChip,
   formatEdaNumber,
   formatEdaPercent,
   shouldAutoRunRemoteProfile,
@@ -274,5 +277,80 @@ describe("formatting and severity helpers", () => {
     expect(alertSeverityRank("warn")).toBe(2);
     expect(alertSeverityRank("warning")).toBe(2);
     expect(alertSeverityRank("info")).toBe(1);
+  });
+});
+
+describe("Milestone 2 helpers (filters, group-by aliases & chart selection)", () => {
+  it("formats EDA filter chips for all operator shapes", () => {
+    expect(
+      formatEdaFilterChip({
+        id: "1",
+        column: "country",
+        fieldType: "STRING",
+        op: "eq",
+        values: ["US"],
+      })
+    ).toBe("country = US");
+
+    expect(
+      formatEdaFilterChip({
+        id: "2",
+        column: "amount",
+        fieldType: "NUMERIC",
+        op: "range",
+        values: [],
+        min: "10",
+        max: "50",
+      })
+    ).toBe("amount ∈ [10, 50]");
+
+    expect(
+      formatEdaFilterChip({
+        id: "3",
+        column: "email",
+        fieldType: "STRING",
+        op: "is_null",
+        values: [],
+      })
+    ).toBe("email IS NULL");
+  });
+
+  it("builds clean default metric aliases", () => {
+    expect(buildDefaultMetricAlias("count_rows")).toBe("row_count");
+    expect(buildDefaultMetricAlias("sum", "meta.amount")).toBe("sum_amount");
+    expect(buildDefaultMetricAlias("count_distinct", "user_id")).toBe(
+      "distinct_user_id"
+    );
+  });
+
+  it("selects chart kind automatically based on dimensions and metrics", () => {
+    const metric = [
+      { id: "m1", func: "count_rows" as const, alias: "row_count" },
+    ];
+    expect(chooseGroupByChartKind([], metric, 10)).toBe("none");
+    expect(
+      chooseGroupByChartKind(
+        [{ columnPath: "created_at", dataType: "TIMESTAMP", timeGrain: "DAY" }],
+        metric,
+        5
+      )
+    ).toBe("time_series");
+    expect(
+      chooseGroupByChartKind(
+        [{ columnPath: "country", dataType: "STRING", timeGrain: null }],
+        metric,
+        5
+      )
+    ).toBe("bar");
+    expect(
+      chooseGroupByChartKind(
+        [
+          { columnPath: "country", dataType: "STRING", timeGrain: null },
+          { columnPath: "tier", dataType: "STRING", timeGrain: null },
+        ],
+        metric,
+        5
+      )
+    ).toBe("grouped_bar");
   });
 });

@@ -1,9 +1,10 @@
 use crate::bigquery::types::ColumnSchema;
 use crate::eda::{
     detect_quality_alerts, is_array_mode, is_bool_bq_type, is_numeric_bq_type, is_string_bq_type,
-    is_struct_bq_type, is_temporal_bq_type, CategoryFrequency, ColumnProfileSummary,
-    EdaColumnDescriptor, EdaEjectSqlKind, EdaFilter, EdaFilterOp, EdaPartitionFilter,
-    EdaSamplingConfig, EdaScope, EdaSource, HistogramBin, QualityAlertKind, TimeSeriesBucket,
+    is_struct_bq_type, is_temporal_bq_type, CategoryFrequency, ColumnProfileSummary, EdaAggFunc,
+    EdaColumnDescriptor, EdaEjectSqlKind, EdaFilter, EdaFilterOp, EdaGroupByRequest,
+    EdaPartitionFilter, EdaSamplingConfig, EdaScope, EdaSource, HistogramBin, QualityAlertKind,
+    TimeSeriesBucket,
 };
 use crate::error::AppError;
 use serde_json::Value;
@@ -1131,7 +1132,296 @@ pub fn build_eject_sql(
                 "{base}\nSELECT *\nFROM __eda_base\nWHERE {anomaly_pred}\nLIMIT 200;"
             ))
         }
+        EdaEjectSqlKind::GroupBy { request } => {
+            let sql = build_group_by_sql(source, resource_type, scope, &extra_filters, request)?;
+            Ok(format!("{sql};"))
+        }
     }
+}
+
+fn sanitize_sql_alias_raw(raw: &str, fallback: &str) -> String {
+    let mut cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while cleaned.contains("__") {
+        cleaned = cleaned.replace("__", "_");
+    }
+    let cleaned = cleaned.trim_matches('_').to_string();
+    let base = if cleaned.is_empty() {
+        fallback.to_string()
+    } else if cleaned.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        format!("_{cleaned}")
+    } else {
+        cleaned
+    };
+    base.chars().take(64).collect()
+}
+
+fn is_non_orderable_bq_type(dt: &str) -> bool {
+    let upper = dt.trim().to_ascii_uppercase();
+    is_struct_bq_type(&upper)
+        || upper.starts_with("ARRAY")
+        || upper.starts_with("RANGE")
+        || upper == "JSON"
+        || upper == "GEOGRAPHY"
+}
+
+fn time_grain_expr(qcol: &str, data_type: &str, grain: &str) -> String {
+    let dt = data_type.trim().to_ascii_uppercase();
+    let g = grain.trim().to_ascii_uppercase();
+    match dt.as_str() {
+        "DATE" => {
+            let unit = match g.as_str() {
+                "WEEK" => "WEEK",
+                "MONTH" => "MONTH",
+                "YEAR" => "YEAR",
+                _ => "DAY",
+            };
+            format!("CAST(DATE_TRUNC({qcol}, {unit}) AS STRING)")
+        }
+        "DATETIME" => match g.as_str() {
+            "HOUR" => format!("FORMAT_DATETIME('%Y-%m-%d %H:00', DATETIME_TRUNC({qcol}, HOUR))"),
+            "WEEK" => format!("CAST(DATETIME_TRUNC({qcol}, WEEK) AS STRING)"),
+            "MONTH" => format!("FORMAT_DATETIME('%Y-%m', DATETIME_TRUNC({qcol}, MONTH))"),
+            "YEAR" => format!("FORMAT_DATETIME('%Y', DATETIME_TRUNC({qcol}, YEAR))"),
+            _ => format!("CAST(DATETIME_TRUNC({qcol}, DAY) AS STRING)"),
+        },
+        _ => match g.as_str() {
+            "HOUR" => format!("FORMAT_TIMESTAMP('%Y-%m-%d %H:00', TIMESTAMP_TRUNC({qcol}, HOUR))"),
+            "WEEK" => format!("FORMAT_TIMESTAMP('%Y-W%W', TIMESTAMP_TRUNC({qcol}, WEEK))"),
+            "MONTH" => format!("FORMAT_TIMESTAMP('%Y-%m', TIMESTAMP_TRUNC({qcol}, MONTH))"),
+            "YEAR" => format!("FORMAT_TIMESTAMP('%Y', TIMESTAMP_TRUNC({qcol}, YEAR))"),
+            _ => format!("FORMAT_TIMESTAMP('%Y-%m-%d', TIMESTAMP_TRUNC({qcol}, DAY))"),
+        },
+    }
+}
+
+pub fn build_group_by_sql(
+    source: &EdaSource,
+    resource_type: &str,
+    scope: &EdaScope,
+    filters: &[EdaFilter],
+    req: &EdaGroupByRequest,
+) -> Result<String, AppError> {
+    if req.metrics.is_empty() {
+        return Err(AppError::Config(
+            "Select at least one aggregation metric.".to_string(),
+        ));
+    }
+
+    let base_cte = build_base_cte(source, resource_type, scope, filters)?;
+    let mut select_exprs: Vec<String> = Vec::new();
+    let mut used_aliases: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut output_aliases: Vec<String> = Vec::new();
+
+    let mut alloc_alias = |preferred: &str, fallback: &str| -> String {
+        let base = sanitize_sql_alias_raw(preferred, fallback);
+        let mut candidate = base.clone();
+        let mut n = 2;
+        while used_aliases.contains(&candidate.to_ascii_lowercase()) {
+            candidate = format!("{base}_{n}");
+            n += 1;
+        }
+        used_aliases.insert(candidate.to_ascii_lowercase());
+        candidate
+    };
+
+    for (idx, dim) in req.dimensions.iter().enumerate() {
+        let qcol = quote_column_path(&dim.column_path);
+        let expr = if let Some(ref grain) = dim.time_grain {
+            if is_temporal_bq_type(&dim.data_type) {
+                time_grain_expr(&qcol, &dim.data_type, grain)
+            } else {
+                to_display_string_expr(&qcol, &dim.data_type)
+            }
+        } else if is_non_orderable_bq_type(&dim.data_type) {
+            to_display_string_expr(&qcol, &dim.data_type)
+        } else {
+            qcol
+        };
+
+        let leaf = dim
+            .column_path
+            .split('.')
+            .next_back()
+            .unwrap_or(&dim.column_path);
+        let raw_alias = match dim.time_grain {
+            Some(ref grain) => format!("{leaf}_{}", grain.to_ascii_lowercase()),
+            None => leaf.to_string(),
+        };
+        let alias = alloc_alias(&raw_alias, &format!("dim_{}", idx + 1));
+        select_exprs.push(format!("{expr} AS {}", quote_ident(&alias)));
+        output_aliases.push(alias);
+    }
+
+    let first_metric_idx = req.dimensions.len();
+    for (idx, metric) in req.metrics.iter().enumerate() {
+        let alias = alloc_alias(&metric.alias, &format!("metric_{}", idx + 1));
+        let col_path = metric.column_path.as_deref().unwrap_or("");
+        let data_type = metric.data_type.as_deref().unwrap_or("STRING");
+
+        let expr = match metric.func {
+            EdaAggFunc::CountRows => "COUNT(*)".to_string(),
+            EdaAggFunc::CountNonNull => {
+                if col_path.is_empty() {
+                    return Err(AppError::Config(
+                        "COUNT requires a column.".to_string(),
+                    ));
+                }
+                format!("COUNT({})", quote_column_path(col_path))
+            }
+            EdaAggFunc::CountDistinct => {
+                if col_path.is_empty() {
+                    return Err(AppError::Config(
+                        "COUNT DISTINCT requires a column.".to_string(),
+                    ));
+                }
+                let qcol = quote_column_path(col_path);
+                let direct_ok = is_numeric_bq_type(data_type)
+                    || is_string_bq_type(data_type)
+                    || is_temporal_bq_type(data_type)
+                    || is_bool_bq_type(data_type);
+                let target = if direct_ok {
+                    qcol
+                } else {
+                    to_display_string_expr(&qcol, data_type)
+                };
+                if scope.approximate {
+                    format!("APPROX_COUNT_DISTINCT({target})")
+                } else {
+                    format!("COUNT(DISTINCT {target})")
+                }
+            }
+            EdaAggFunc::Sum => {
+                if col_path.is_empty() {
+                    return Err(AppError::Config("SUM requires a column.".to_string()));
+                }
+                format!("SUM(SAFE_CAST({} AS FLOAT64))", quote_column_path(col_path))
+            }
+            EdaAggFunc::Avg => {
+                if col_path.is_empty() {
+                    return Err(AppError::Config("AVG requires a column.".to_string()));
+                }
+                format!("AVG(SAFE_CAST({} AS FLOAT64))", quote_column_path(col_path))
+            }
+            EdaAggFunc::Min => {
+                if col_path.is_empty() {
+                    return Err(AppError::Config("MIN requires a column.".to_string()));
+                }
+                let qcol = quote_column_path(col_path);
+                if is_non_orderable_bq_type(data_type) {
+                    format!("MIN({})", to_display_string_expr(&qcol, data_type))
+                } else {
+                    format!("MIN({qcol})")
+                }
+            }
+            EdaAggFunc::Max => {
+                if col_path.is_empty() {
+                    return Err(AppError::Config("MAX requires a column.".to_string()));
+                }
+                let qcol = quote_column_path(col_path);
+                if is_non_orderable_bq_type(data_type) {
+                    format!("MAX({})", to_display_string_expr(&qcol, data_type))
+                } else {
+                    format!("MAX({qcol})")
+                }
+            }
+        };
+
+        select_exprs.push(format!("{expr} AS {}", quote_ident(&alias)));
+        output_aliases.push(alias);
+    }
+
+    let group_clause = if req.dimensions.is_empty() {
+        String::new()
+    } else {
+        let ordinals: Vec<String> = (1..=req.dimensions.len()).map(|i| i.to_string()).collect();
+        format!("\nGROUP BY {}", ordinals.join(", "))
+    };
+
+    let order_target = req
+        .order_by_alias
+        .as_deref()
+        .and_then(|wanted| {
+            output_aliases
+                .iter()
+                .find(|a| a.eq_ignore_ascii_case(wanted))
+                .or_else(|| {
+                    let sanitized = sanitize_sql_alias_raw(wanted, "");
+                    output_aliases
+                        .iter()
+                        .find(|a| a.eq_ignore_ascii_case(&sanitized))
+                })
+        })
+        .or_else(|| output_aliases.get(first_metric_idx))
+        .or_else(|| output_aliases.first())
+        .cloned();
+
+    let order_clause = if let Some(alias) = order_target {
+        let dir = if req.order_desc { "DESC" } else { "ASC" };
+        format!("\nORDER BY {} {dir}", quote_ident(&alias))
+    } else {
+        String::new()
+    };
+
+    let limit = req.limit.clamp(1, 500);
+    Ok(format!(
+        "{base_cte}\nSELECT\n  {}\nFROM __eda_base{group_clause}{order_clause}\nLIMIT {limit}",
+        select_exprs.join(",\n  ")
+    ))
+}
+
+pub fn build_preview_sql(
+    source: &EdaSource,
+    resource_type: &str,
+    scope: &EdaScope,
+    filters: &[EdaFilter],
+    columns: &[EdaColumnDescriptor],
+    limit: usize,
+) -> Result<String, AppError> {
+    let base_cte = build_base_cte(source, resource_type, scope, filters)?;
+    let has_restricted = columns.iter().any(|c| c.is_restricted);
+    let select_clause = if !has_restricted || columns.is_empty() {
+        "*".to_string()
+    } else {
+        let mut used = std::collections::HashSet::new();
+        let mut exprs = Vec::new();
+        for (idx, col) in columns.iter().filter(|c| !c.is_restricted).enumerate() {
+            let qcol = quote_column_path(&col.column_path);
+            if col.is_nested_leaf {
+                let raw = col.column_path.replace('.', "_");
+                let mut alias = sanitize_sql_alias_raw(&raw, &format!("col_{idx}"));
+                let mut n = 2;
+                while used.contains(&alias.to_ascii_lowercase()) {
+                    alias = format!("{alias}_{n}");
+                    n += 1;
+                }
+                used.insert(alias.to_ascii_lowercase());
+                exprs.push(format!("{qcol} AS {}", quote_ident(&alias)));
+            } else {
+                used.insert(col.column_path.to_ascii_lowercase());
+                exprs.push(qcol);
+            }
+        }
+        if exprs.is_empty() {
+            return Err(AppError::Config(
+                "All columns in this object are restricted by policy tags.".to_string(),
+            ));
+        }
+        exprs.join(",\n  ")
+    };
+
+    let clamped = limit.clamp(1, 200);
+    Ok(format!(
+        "{base_cte}\nSELECT\n  {select_clause}\nFROM __eda_base\nLIMIT {clamped}"
+    ))
 }
 
 #[cfg(test)]
@@ -1328,5 +1618,108 @@ mod tests {
         assert!(sql.contains(
             "APPROX_COUNT_DISTINCT(TO_JSON_STRING(`valid_window`)) AS c1_dist"
         ));
+    }
+
+    #[test]
+    fn builds_group_by_sql_with_time_grain_approx_and_non_groupable_dims() {
+        let scope = EdaScope {
+            mode: crate::eda::EdaExecutionMode::Remote,
+            sampling: EdaSamplingConfig::TableSample { percent: 10.0 },
+            partition_filter: None,
+            approximate: true,
+        };
+        let req = EdaGroupByRequest {
+            dimensions: vec![
+                crate::eda::EdaGroupByDimension {
+                    column_path: "created_at".into(),
+                    data_type: "TIMESTAMP".into(),
+                    time_grain: Some("DAY".into()),
+                },
+                crate::eda::EdaGroupByDimension {
+                    column_path: "payload".into(),
+                    data_type: "JSON".into(),
+                    time_grain: None,
+                },
+            ],
+            metrics: vec![
+                crate::eda::EdaGroupByMetric {
+                    id: "m1".into(),
+                    func: EdaAggFunc::CountRows,
+                    column_path: None,
+                    data_type: None,
+                    alias: "row_count".into(),
+                },
+                crate::eda::EdaGroupByMetric {
+                    id: "m2".into(),
+                    func: EdaAggFunc::CountDistinct,
+                    column_path: Some("user_id".into()),
+                    data_type: Some("STRING".into()),
+                    alias: "uniq_users".into(),
+                },
+            ],
+            order_by_alias: Some("row_count".into()),
+            order_desc: true,
+            limit: 50,
+        };
+
+        let sql = build_group_by_sql(&sample_table_source(), "TABLE", &scope, &[], &req).unwrap();
+        assert!(sql.contains("TIMESTAMP_TRUNC(`created_at`, DAY)"));
+        assert!(sql.contains("TO_JSON_STRING(`payload`)"));
+        assert!(sql.contains("APPROX_COUNT_DISTINCT(`user_id`) AS `uniq_users`"));
+        assert!(sql.contains("GROUP BY 1, 2"));
+        assert!(sql.contains("ORDER BY `row_count` DESC"));
+        assert!(sql.contains("LIMIT 50"));
+
+        let ejected = build_eject_sql(
+            &sample_table_source(),
+            "TABLE",
+            &scope,
+            &[],
+            &EdaEjectSqlKind::GroupBy { request: req },
+        )
+        .unwrap();
+        assert!(ejected.ends_with(';'));
+    }
+
+    #[test]
+    fn builds_preview_sql_excluding_restricted_columns() {
+        let scope = EdaScope {
+            mode: crate::eda::EdaExecutionMode::Remote,
+            sampling: EdaSamplingConfig::Full,
+            partition_filter: None,
+            approximate: true,
+        };
+        let cols = vec![
+            EdaColumnDescriptor {
+                column_path: "id".into(),
+                display_name: "id".into(),
+                data_type: "INT64".into(),
+                mode: "REQUIRED".into(),
+                description: None,
+                is_partition_column: false,
+                partition_kind: None,
+                cluster_order: None,
+                is_restricted: false,
+                is_nested_leaf: false,
+                array_element_type: None,
+            },
+            EdaColumnDescriptor {
+                column_path: "user.ssn".into(),
+                display_name: "user.ssn".into(),
+                data_type: "STRING".into(),
+                mode: "NULLABLE".into(),
+                description: None,
+                is_partition_column: false,
+                partition_kind: None,
+                cluster_order: None,
+                is_restricted: true,
+                is_nested_leaf: true,
+                array_element_type: None,
+            },
+        ];
+        let sql = build_preview_sql(&sample_table_source(), "TABLE", &scope, &[], &cols, 50).unwrap();
+        assert!(sql.contains("`id`"));
+        assert!(!sql.contains("ssn"));
+        assert!(sql.contains("LIMIT 50"));
     }
 }

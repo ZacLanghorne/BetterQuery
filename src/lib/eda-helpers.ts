@@ -1,7 +1,11 @@
 import type {
   ColumnProfileSummary,
+  EdaAggFunc,
   EdaColumnDescriptor,
   EdaCostEstimate,
+  EdaFilter,
+  EdaGroupByDimension,
+  EdaGroupByMetric,
   EdaPreflightResponse,
 } from "../types/ipc";
 
@@ -183,4 +187,73 @@ export function alertSeverityRank(severity: string): number {
     default:
       return 0;
   }
+}
+
+export function formatEdaFilterChip(filter: EdaFilter): string {
+  const col = filter.column;
+  switch (filter.op) {
+    case "is_null":
+      return `${col} IS NULL`;
+    case "is_not_null":
+      return `${col} IS NOT NULL`;
+    case "is_empty_string":
+      return `${col} = ""`;
+    case "has_whitespace":
+      return `${col} has whitespace`;
+    case "eq":
+      return `${col} = ${filter.values[0] ?? ""}`;
+    case "neq":
+      return `${col} != ${filter.values[0] ?? ""}`;
+    case "contains":
+      return `${col} ~ "${filter.values[0] ?? ""}"`;
+    case "in":
+      return `${col} IN (${filter.values.slice(0, 3).join(", ")}${filter.values.length > 3 ? ", ..." : ""})`;
+    case "not_in":
+      return `${col} NOT IN (${filter.values.slice(0, 3).join(", ")}${filter.values.length > 3 ? ", ..." : ""})`;
+    case "range": {
+      const lo = filter.min?.trim() || "−∞";
+      const hi = filter.max?.trim() || "+∞";
+      return `${col} ∈ [${lo}, ${hi}]`;
+    }
+  }
+}
+
+export function buildDefaultMetricAlias(
+  func: EdaAggFunc,
+  columnPath?: string | null
+): string {
+  if (func === "count_rows") return "row_count";
+  const leaf = (columnPath ?? "col")
+    .split(".")
+    .pop()
+    ?.replace(/[^A-Za-z0-9_]/g, "_") || "col";
+  const prefix =
+    func === "count_non_null"
+      ? "cnt"
+      : func === "count_distinct"
+        ? "distinct"
+        : func;
+  return `${prefix}_${leaf}`;
+}
+
+export function chooseGroupByChartKind(
+  dimensions: EdaGroupByDimension[],
+  metrics: EdaGroupByMetric[],
+  rowCount: number
+): "time_series" | "bar" | "grouped_bar" | "none" {
+  if (dimensions.length === 0 || metrics.length === 0 || rowCount === 0) {
+    return "none";
+  }
+  const firstDim = dimensions[0];
+  const isTemporal = Boolean(
+    firstDim.timeGrain ||
+      ["DATE", "DATETIME", "TIMESTAMP"].includes(firstDim.dataType.toUpperCase())
+  );
+  if (dimensions.length === 1 && isTemporal) {
+    return "time_series";
+  }
+  if (metrics.length > 1 || dimensions.length > 1) {
+    return "grouped_bar";
+  }
+  return "bar";
 }

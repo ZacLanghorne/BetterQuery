@@ -998,6 +998,60 @@ export interface EdaProfileBatchEvent {
   rowCount: number | null;
 }
 
+export type EdaAggFunc =
+  | "count_rows"
+  | "count_non_null"
+  | "count_distinct"
+  | "sum"
+  | "avg"
+  | "min"
+  | "max";
+
+export interface EdaGroupByDimension {
+  columnPath: string;
+  dataType: string;
+  timeGrain?: string | null;
+}
+
+export interface EdaGroupByMetric {
+  id: string;
+  func: EdaAggFunc;
+  columnPath?: string | null;
+  dataType?: string | null;
+  alias: string;
+}
+
+export interface EdaGroupByRequest {
+  dimensions: EdaGroupByDimension[];
+  metrics: EdaGroupByMetric[];
+  orderByAlias?: string | null;
+  orderDesc: boolean;
+  limit: number;
+}
+
+export interface EdaGroupByResult {
+  columns: ColumnSchema[];
+  rows: unknown[][];
+  totalGroups: number;
+  truncated: boolean;
+  sql: string;
+  bytesProcessed: number | null;
+  estimatedCostUsd: number | null;
+  elapsedMs: number;
+}
+
+export interface EdaPreviewResult {
+  columns: ColumnSchema[];
+  rows: unknown[][];
+  totalMatching: number | null;
+  truncated: boolean;
+  bytesProcessed: number | null;
+  estimatedCostUsd: number | null;
+  elapsedMs: number;
+}
+
+export type EdaActiveTab = "overview" | "group_by" | "preview";
+
 export type EdaEjectSqlKind =
   | { kind: "filtered_data" }
   | { kind: "column_profile"; columnPath: string }
@@ -1005,4 +1059,5 @@ export type EdaEjectSqlKind =
       kind: "anomaly_rows";
       columnPath: string;
       anomalyKind: QualityAlertKind;
-    };
+    }
+  | { kind: "group_by"; request: EdaGroupByRequest };

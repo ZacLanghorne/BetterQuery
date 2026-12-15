@@ -310,6 +310,81 @@ pub struct EdaProfileBatchEvent {
     pub row_count: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EdaAggFunc {
+    CountRows,
+    CountNonNull,
+    CountDistinct,
+    Sum,
+    Avg,
+    Min,
+    Max,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EdaGroupByDimension {
+    pub column_path: String,
+    pub data_type: String,
+    #[serde(default)]
+    pub time_grain: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EdaGroupByMetric {
+    pub id: String,
+    pub func: EdaAggFunc,
+    #[serde(default)]
+    pub column_path: Option<String>,
+    #[serde(default)]
+    pub data_type: Option<String>,
+    pub alias: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EdaGroupByRequest {
+    pub dimensions: Vec<EdaGroupByDimension>,
+    pub metrics: Vec<EdaGroupByMetric>,
+    #[serde(default)]
+    pub order_by_alias: Option<String>,
+    #[serde(default = "default_true")]
+    pub order_desc: bool,
+    #[serde(default = "default_group_by_limit")]
+    pub limit: usize,
+}
+
+fn default_group_by_limit() -> usize {
+    100
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EdaGroupByResult {
+    pub columns: Vec<ColumnSchema>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    pub total_groups: usize,
+    pub truncated: bool,
+    pub sql: String,
+    pub bytes_processed: Option<i64>,
+    pub estimated_cost_usd: Option<f64>,
+    pub elapsed_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EdaPreviewResult {
+    pub columns: Vec<ColumnSchema>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    pub total_matching: Option<u64>,
+    pub truncated: bool,
+    pub bytes_processed: Option<i64>,
+    pub estimated_cost_usd: Option<f64>,
+    pub elapsed_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EdaEjectSqlKind {
@@ -321,6 +396,8 @@ pub enum EdaEjectSqlKind {
         column_path: String,
         anomaly_kind: QualityAlertKind,
     },
+    #[serde(rename_all = "camelCase")]
+    GroupBy { request: EdaGroupByRequest },
 }
 
 #[derive(Default)]
@@ -1225,6 +1302,17 @@ pub async fn estimate_remote_cost_internal(
         filters,
         &target_cols,
     )?;
+    estimate_sql_cost_internal(bq, profile, source, location_hint, &sql, cost_per_tib_usd).await
+}
+
+pub async fn estimate_sql_cost_internal(
+    bq: &BigQueryClient,
+    profile: &ConnectionProfile,
+    source: &EdaSource,
+    location_hint: Option<&str>,
+    sql: &str,
+    cost_per_tib_usd: f64,
+) -> Result<EdaCostEstimate, AppError> {
     let (src_loc, session_id, bq_params) = source_query_context(source)?;
     let eff_loc = location_hint
         .map(str::to_string)
@@ -1234,7 +1322,7 @@ pub async fn estimate_remote_cost_internal(
     let (dry, _) = dry_run_with_schema(
         bq,
         profile,
-        &sql,
+        sql,
         eff_loc.as_deref(),
         session_id.as_deref(),
         &bq_params,

@@ -1,15 +1,20 @@
 use crate::db::workspace_repo::{get_or_create_active_profile, get_settings};
-use crate::eda::local_engine::{drilldown_column_local, profile_columns_local};
+use crate::eda::local_engine::{
+    drilldown_column_local, group_by_local, preview_local, profile_columns_local,
+};
 use crate::eda::remote_sql::{
-    build_drilldown_sql, build_eject_sql, build_profile_batch_sql, parse_histogram_rows,
-    parse_profile_batch_row, parse_time_series_rows, parse_top_category_rows, DrilldownQueryKind,
+    build_drilldown_sql, build_eject_sql, build_group_by_sql, build_preview_sql,
+    build_profile_batch_sql, parse_histogram_rows, parse_profile_batch_row,
+    parse_time_series_rows, parse_top_category_rows, DrilldownQueryKind,
 };
 use crate::eda::{
-    estimate_remote_cost_internal, is_bool_bq_type, make_error_summary, make_restricted_summary,
-    parse_restricted_columns_from_error, run_preflight, run_remote_ephemeral,
-    source_meta_from_preflight, source_query_context, CategoryFrequency, ColumnDrilldownResult,
-    ColumnProfileSummary, EdaColumnDescriptor, EdaCostEstimate, EdaEjectSqlKind,
-    EdaExecutionMode, EdaFilter, EdaPreflightResponse, EdaProfileBatchEvent, EdaScope, EdaSource,
+    estimate_remote_cost_internal, estimate_sql_cost_internal, is_bool_bq_type,
+    make_error_summary, make_restricted_summary, parse_restricted_columns_from_error,
+    run_preflight, run_remote_ephemeral, source_meta_from_preflight, source_query_context,
+    CategoryFrequency, ColumnDrilldownResult, ColumnProfileSummary, EdaColumnDescriptor,
+    EdaCostEstimate, EdaEjectSqlKind, EdaExecutionMode, EdaFilter, EdaGroupByRequest,
+    EdaGroupByResult, EdaPreflightResponse, EdaPreviewResult, EdaProfileBatchEvent, EdaScope,
+    EdaSource,
 };
 use crate::error::AppError;
 use crate::state::AppState;
@@ -504,4 +509,187 @@ pub async fn eda_cancel(
         .cancel_session(&session_id, &state.jobs, &state.bq, profile.as_ref())
         .await;
     Ok(cancelled)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn eda_estimate_group_by_cost(
+    state: State<'_, AppState>,
+    session_id: String,
+    source: EdaSource,
+    resource_type: Option<String>,
+    location: Option<String>,
+    scope: EdaScope,
+    filters: Vec<EdaFilter>,
+    request: EdaGroupByRequest,
+) -> Result<EdaCostEstimate, AppError> {
+    let _ = session_id;
+    if scope.mode == EdaExecutionMode::Local {
+        return Ok(EdaCostEstimate {
+            valid: true,
+            total_bytes_processed: Some(0),
+            estimated_cost_usd: Some(0.0),
+            error: None,
+            required_partition_column: None,
+            restricted_columns: Vec::new(),
+        });
+    }
+
+    let settings = get_settings(&state.db)?;
+    let profile = get_or_create_active_profile(&state.db)?;
+    let (eff_type, eff_loc) =
+        source_meta_from_preflight(&source, resource_type.as_deref(), location.as_deref());
+    let sql = build_group_by_sql(&source, &eff_type, &scope, &filters, &request)?;
+    estimate_sql_cost_internal(
+        &state.bq,
+        &profile,
+        &source,
+        eff_loc.as_deref(),
+        &sql,
+        settings.cost_per_tib_usd,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn eda_run_group_by(
+    state: State<'_, AppState>,
+    session_id: String,
+    source: EdaSource,
+    resource_type: Option<String>,
+    location: Option<String>,
+    scope: EdaScope,
+    filters: Vec<EdaFilter>,
+    request: EdaGroupByRequest,
+) -> Result<EdaGroupByResult, AppError> {
+    if scope.mode == EdaExecutionMode::Local {
+        let EdaSource::QueryResult { ref result_id, .. } = source else {
+            return Err(AppError::Config(
+                "Local EDA mode requires an executed query result.".to_string(),
+            ));
+        };
+        let buffered = state.results.get(result_id).await?;
+        let filters_clone = filters.clone();
+        let req_clone = request.clone();
+        return tokio::task::spawn_blocking(move || {
+            group_by_local(&buffered, &filters_clone, &req_clone)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("Local EDA group-by failed: {e}")))?;
+    }
+
+    let settings = get_settings(&state.db)?;
+    let profile = get_or_create_active_profile(&state.db)?;
+    let (eff_type, eff_loc) =
+        source_meta_from_preflight(&source, resource_type.as_deref(), location.as_deref());
+    let (src_loc, bq_session_id, bq_params) = source_query_context(&source)?;
+    let run_loc = eff_loc
+        .or(src_loc)
+        .or_else(|| Some(profile.default_location.clone()));
+
+    let sql = build_group_by_sql(&source, &eff_type, &scope, &filters, &request)?;
+    let cancel_token = state.eda_jobs.begin_session_token(&session_id).await;
+    let limit = request.limit.clamp(1, 500);
+    let exec = run_remote_ephemeral(
+        &state.bq,
+        &state.jobs,
+        &state.eda_jobs,
+        &profile,
+        &session_id,
+        "group_by",
+        &sql,
+        run_loc.as_deref(),
+        bq_session_id.as_deref(),
+        &bq_params,
+        settings.default_max_bytes_billed,
+        settings.cost_per_tib_usd,
+        limit,
+        &cancel_token,
+    )
+    .await?;
+
+    let row_count = exec.rows.len();
+    let total_groups = usize::try_from(exec.total_rows).unwrap_or(row_count);
+    Ok(EdaGroupByResult {
+        columns: exec.schema,
+        rows: exec.rows,
+        total_groups,
+        truncated: total_groups > row_count,
+        sql,
+        bytes_processed: exec.total_bytes_processed,
+        estimated_cost_usd: exec.estimated_cost_usd,
+        elapsed_ms: exec.elapsed_ms,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn eda_preview_rows(
+    state: State<'_, AppState>,
+    session_id: String,
+    source: EdaSource,
+    resource_type: Option<String>,
+    location: Option<String>,
+    scope: EdaScope,
+    filters: Vec<EdaFilter>,
+    columns: Vec<EdaColumnDescriptor>,
+    limit: usize,
+    offset: usize,
+) -> Result<EdaPreviewResult, AppError> {
+    if scope.mode == EdaExecutionMode::Local {
+        let EdaSource::QueryResult { ref result_id, .. } = source else {
+            return Err(AppError::Config(
+                "Local EDA mode requires an executed query result.".to_string(),
+            ));
+        };
+        let buffered = state.results.get(result_id).await?;
+        let filters_clone = filters.clone();
+        return tokio::task::spawn_blocking(move || {
+            preview_local(&buffered, &filters_clone, limit, offset)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("Local EDA preview failed: {e}")));
+    }
+
+    let settings = get_settings(&state.db)?;
+    let profile = get_or_create_active_profile(&state.db)?;
+    let (eff_type, eff_loc) =
+        source_meta_from_preflight(&source, resource_type.as_deref(), location.as_deref());
+    let (src_loc, bq_session_id, bq_params) = source_query_context(&source)?;
+    let run_loc = eff_loc
+        .or(src_loc)
+        .or_else(|| Some(profile.default_location.clone()));
+
+    let clamped_limit = limit.clamp(1, 200);
+    let sql = build_preview_sql(&source, &eff_type, &scope, &filters, &columns, clamped_limit)?;
+    let cancel_token = state.eda_jobs.begin_session_token(&session_id).await;
+    let exec = run_remote_ephemeral(
+        &state.bq,
+        &state.jobs,
+        &state.eda_jobs,
+        &profile,
+        &session_id,
+        "preview",
+        &sql,
+        run_loc.as_deref(),
+        bq_session_id.as_deref(),
+        &bq_params,
+        settings.default_max_bytes_billed,
+        settings.cost_per_tib_usd,
+        clamped_limit,
+        &cancel_token,
+    )
+    .await?;
+
+    let returned = exec.rows.len() as u64;
+    Ok(EdaPreviewResult {
+        columns: exec.schema,
+        rows: exec.rows,
+        total_matching: Some(exec.total_rows.max(returned)),
+        truncated: exec.total_rows > returned,
+        bytes_processed: exec.total_bytes_processed,
+        estimated_cost_usd: exec.estimated_cost_usd,
+        elapsed_ms: exec.elapsed_ms,
+    })
 }

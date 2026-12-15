@@ -1,15 +1,25 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { create } from "zustand";
-import { shouldAutoRunRemoteProfile } from "../lib/eda-helpers";
+import {
+  buildDefaultMetricAlias,
+  shouldAutoRunRemoteProfile,
+} from "../lib/eda-helpers";
 import { normalizeIpcError, tauriApi } from "../lib/tauri-api";
 import type {
   ColumnDrilldownResult,
   ColumnProfileSummary,
+  EdaActiveTab,
+  EdaAggFunc,
   EdaColumnDescriptor,
   EdaCostEstimate,
   EdaEjectSqlKind,
   EdaFilter,
+  EdaGroupByDimension,
+  EdaGroupByMetric,
+  EdaGroupByRequest,
+  EdaGroupByResult,
   EdaPreflightResponse,
+  EdaPreviewResult,
   EdaProfileBatchEvent,
   EdaScope,
   EdaSource,
@@ -22,6 +32,19 @@ const WIDE_TABLE_DEFAULT_SELECTION = 15;
 
 let batchUnlisten: UnlistenFn | null = null;
 let costEstimateTimer: number | null = null;
+let groupByCostTimer: number | null = null;
+
+function createDefaultGroupByMetrics(): EdaGroupByMetric[] {
+  return [
+    {
+      id: "m_rows",
+      func: "count_rows",
+      columnPath: null,
+      dataType: null,
+      alias: "row_count",
+    },
+  ];
+}
 
 function createEdaSessionId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -58,17 +81,21 @@ function formatEjectTabTitle(
       return `Profile: ${kind.columnPath}`;
     case "anomaly_rows":
       return `Anomalies: ${kind.columnPath}`;
+    case "group_by":
+      return `EDA Group By: ${srcName}`;
   }
 }
 
 export interface EdaState {
   open: boolean;
+  activeTab: EdaActiveTab;
   sessionId: string;
   generationId: number;
   source: EdaSource | null;
   preflight: EdaPreflightResponse | null;
   scope: EdaScope | null;
   filters: EdaFilter[];
+  filtersDirty: boolean;
   costEstimate: EdaCostEstimate | null;
   estimatingCost: boolean;
   selectedColumnPaths: string[];
@@ -89,6 +116,22 @@ export interface EdaState {
   drilldownLoading: boolean;
   drilldownError: string | null;
   drilldownUnnestArray: boolean;
+
+  groupByDimensions: EdaGroupByDimension[];
+  groupByMetrics: EdaGroupByMetric[];
+  groupByOrderByAlias: string | null;
+  groupByOrderDesc: boolean;
+  groupByLimit: number;
+  groupByCostEstimate: EdaCostEstimate | null;
+  groupByEstimatingCost: boolean;
+  groupByResult: EdaGroupByResult | null;
+  groupByLoading: boolean;
+  groupByError: string | null;
+
+  previewResult: EdaPreviewResult | null;
+  previewLoading: boolean;
+  previewError: string | null;
+  previewLimit: number;
 
   openForTable: (
     projectId: string,
@@ -124,6 +167,30 @@ export interface EdaState {
   runProfile: (targetPaths?: string[], replaceExisting?: boolean) => Promise<void>;
   profileSingleColumn: (columnPath: string) => Promise<void>;
   cancelInFlight: () => Promise<void>;
+
+  setActiveTab: (tab: EdaActiveTab) => void;
+  addFilter: (filter: Omit<EdaFilter, "id">) => void;
+  removeFilter: (id: string) => void;
+  clearFilters: () => void;
+
+  addGroupByDimension: (col: EdaColumnDescriptor) => void;
+  removeGroupByDimension: (columnPath: string) => void;
+  setGroupByDimensionGrain: (columnPath: string, grain: string | null) => void;
+  addGroupByMetric: (
+    col?: EdaColumnDescriptor | null,
+    func?: EdaAggFunc
+  ) => void;
+  updateGroupByMetric: (
+    id: string,
+    patch: Partial<Pick<EdaGroupByMetric, "func" | "alias">>
+  ) => void;
+  removeGroupByMetric: (id: string) => void;
+  setGroupBySort: (alias: string | null, desc: boolean) => void;
+  setGroupByLimit: (limit: number) => void;
+  refreshGroupByCostEstimate: () => Promise<void>;
+  runGroupBy: () => Promise<void>;
+
+  loadPreview: (limit?: number) => Promise<void>;
 
   openColumnDrilldown: (
     columnPath: string,
@@ -194,14 +261,91 @@ export const useEdaStore = create<EdaState>((set, get) => {
     }, 220);
   };
 
+  const scheduleGroupByCostEstimate = () => {
+    if (groupByCostTimer !== null && typeof window !== "undefined") {
+      window.clearTimeout(groupByCostTimer);
+    }
+    if (typeof window === "undefined") {
+      void get().refreshGroupByCostEstimate();
+      return;
+    }
+    groupByCostTimer = window.setTimeout(() => {
+      groupByCostTimer = null;
+      void get().refreshGroupByCostEstimate();
+    }, 220);
+  };
+
+  const buildGroupByRequest = (): EdaGroupByRequest => {
+    const st = get();
+    return {
+      dimensions: st.groupByDimensions,
+      metrics: st.groupByMetrics,
+      orderByAlias: st.groupByOrderByAlias,
+      orderDesc: st.groupByOrderDesc,
+      limit: st.groupByLimit,
+    };
+  };
+
+  const handleFiltersChanged = () => {
+    const st = get();
+    if (!st.scope) return;
+
+    if (st.scope.mode === "local") {
+      set({ filtersDirty: false });
+      const profiledCols = Object.keys(st.profiles);
+      const targetPaths =
+        profiledCols.length > 0 ? profiledCols : st.selectedColumnPaths;
+      if (targetPaths.length > 0) {
+        void get().runProfile(targetPaths, true);
+      }
+      if (st.drilldownColumnPath) {
+        void get().openColumnDrilldown(
+          st.drilldownColumnPath,
+          st.drilldownUnnestArray
+        );
+      }
+      if (st.groupByResult || st.activeTab === "group_by") {
+        void get().runGroupBy();
+      }
+      if (st.previewResult || st.activeTab === "preview") {
+        void get().loadPreview();
+      }
+    } else {
+      if (st.profiling || st.groupByLoading || st.previewLoading) {
+        void tauriApi.edaCancel(st.sessionId).catch(() => {});
+      }
+      set({
+        filtersDirty: true,
+        profiling: false,
+        profilingPaths: [],
+        groupByLoading: false,
+        previewLoading: false,
+      });
+      scheduleCostEstimate();
+      if (st.activeTab === "group_by") {
+        scheduleGroupByCostEstimate();
+      }
+    }
+  };
+
   const openSource = async (source: EdaSource) => {
     const prev = get();
-    if (prev.sessionId && (prev.profiling || prev.drilldownLoading)) {
+    if (
+      prev.sessionId &&
+      (prev.profiling ||
+        prev.drilldownLoading ||
+        prev.groupByLoading ||
+        prev.previewLoading)
+    ) {
       void tauriApi.edaCancel(prev.sessionId).catch(() => {});
     }
     if (costEstimateTimer !== null && typeof window !== "undefined") {
       window.clearTimeout(costEstimateTimer);
       costEstimateTimer = null;
+    }
+    if (groupByCostTimer !== null && typeof window !== "undefined") {
+      window.clearTimeout(groupByCostTimer);
+      groupByCostTimer = null;
     }
 
     const sessionId = createEdaSessionId();
@@ -209,12 +353,14 @@ export const useEdaStore = create<EdaState>((set, get) => {
 
     set({
       open: true,
+      activeTab: "overview",
       sessionId,
       generationId,
       source,
       preflight: null,
       scope: null,
       filters: [],
+      filtersDirty: false,
       costEstimate: null,
       estimatingCost: false,
       selectedColumnPaths: [],
@@ -234,6 +380,20 @@ export const useEdaStore = create<EdaState>((set, get) => {
       drilldownLoading: false,
       drilldownError: null,
       drilldownUnnestArray: false,
+      groupByDimensions: [],
+      groupByMetrics: createDefaultGroupByMetrics(),
+      groupByOrderByAlias: null,
+      groupByOrderDesc: true,
+      groupByLimit: 100,
+      groupByCostEstimate: null,
+      groupByEstimatingCost: false,
+      groupByResult: null,
+      groupByLoading: false,
+      groupByError: null,
+      previewResult: null,
+      previewLoading: false,
+      previewError: null,
+      previewLimit: 100,
     });
 
     await ensureBatchListener();
@@ -277,12 +437,14 @@ export const useEdaStore = create<EdaState>((set, get) => {
 
   return {
     open: false,
+    activeTab: "overview",
     sessionId: createEdaSessionId(),
     generationId: 0,
     source: null,
     preflight: null,
     scope: null,
     filters: [],
+    filtersDirty: false,
     costEstimate: null,
     estimatingCost: false,
     selectedColumnPaths: [],
@@ -302,6 +464,20 @@ export const useEdaStore = create<EdaState>((set, get) => {
     drilldownLoading: false,
     drilldownError: null,
     drilldownUnnestArray: false,
+    groupByDimensions: [],
+    groupByMetrics: createDefaultGroupByMetrics(),
+    groupByOrderByAlias: null,
+    groupByOrderDesc: true,
+    groupByLimit: 100,
+    groupByCostEstimate: null,
+    groupByEstimatingCost: false,
+    groupByResult: null,
+    groupByLoading: false,
+    groupByError: null,
+    previewResult: null,
+    previewLoading: false,
+    previewError: null,
+    previewLimit: 100,
 
     openForTable: async (
       projectId,
@@ -402,6 +578,7 @@ export const useEdaStore = create<EdaState>((set, get) => {
       set({
         generationId: st.generationId + 1,
         scope: nextScope,
+        filtersDirty: false,
         profiles: {},
         profiling: false,
         profilingPaths: [],
@@ -415,12 +592,29 @@ export const useEdaStore = create<EdaState>((set, get) => {
         drilldownResult: null,
         drilldownLoading: false,
         drilldownError: null,
+        groupByResult: null,
+        groupByLoading: false,
+        groupByError: null,
+        previewResult: null,
+        previewLoading: false,
+        previewError: null,
       });
       if (nextScope.mode === "remote") {
         scheduleCostEstimate();
+        if (st.activeTab === "group_by") {
+          scheduleGroupByCostEstimate();
+        }
       } else {
         set({
           costEstimate: {
+            valid: true,
+            totalBytesProcessed: 0,
+            estimatedCostUsd: 0,
+            error: null,
+            requiredPartitionColumn: null,
+            restrictedColumns: [],
+          },
+          groupByCostEstimate: {
             valid: true,
             totalBytesProcessed: 0,
             estimatedCostUsd: 0,
@@ -551,6 +745,7 @@ export const useEdaStore = create<EdaState>((set, get) => {
           profiles: merged,
           profiling: false,
           profilingPaths: [],
+          filtersDirty: false,
           profiledRowCount:
             summaries[0]?.totalRows ?? cur.profiledRowCount,
         });
@@ -587,8 +782,348 @@ export const useEdaStore = create<EdaState>((set, get) => {
         profiling: false,
         profilingPaths: [],
         drilldownLoading: false,
+        groupByLoading: false,
+        previewLoading: false,
       });
       await tauriApi.edaCancel(st.sessionId).catch(() => {});
+    },
+
+    setActiveTab: (tab) => {
+      set({ activeTab: tab });
+      const st = get();
+      if (tab === "preview" && !st.previewResult && st.scope?.mode === "local") {
+        void get().loadPreview();
+      }
+      if (tab === "group_by" && st.scope?.mode === "remote") {
+        scheduleGroupByCostEstimate();
+      }
+    },
+
+    addFilter: (filter) => {
+      const st = get();
+      const duplicate = st.filters.some(
+        (f) =>
+          f.column === filter.column &&
+          f.op === filter.op &&
+          (f.min ?? "") === (filter.min ?? "") &&
+          (f.max ?? "") === (filter.max ?? "") &&
+          f.values.length === filter.values.length &&
+          f.values.every((v, idx) => v === filter.values[idx])
+      );
+      if (duplicate) return;
+
+      const id = `flt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      set({ filters: [...st.filters, { ...filter, id }] });
+      handleFiltersChanged();
+    },
+
+    removeFilter: (id) => {
+      const next = get().filters.filter((f) => f.id !== id);
+      set({ filters: next });
+      handleFiltersChanged();
+    },
+
+    clearFilters: () => {
+      if (get().filters.length === 0) return;
+      set({ filters: [] });
+      handleFiltersChanged();
+    },
+
+    addGroupByDimension: (col) => {
+      if (col.isRestricted) return;
+      const st = get();
+      if (
+        st.groupByDimensions.length >= 4 ||
+        st.groupByDimensions.some((d) => d.columnPath === col.columnPath)
+      ) {
+        return;
+      }
+      const upper = col.dataType.toUpperCase();
+      const isTemp =
+        upper === "DATE" || upper === "DATETIME" || upper === "TIMESTAMP";
+      const next: EdaGroupByDimension = {
+        columnPath: col.columnPath,
+        dataType: col.dataType,
+        timeGrain: isTemp ? "DAY" : null,
+      };
+      set({ groupByDimensions: [...st.groupByDimensions, next] });
+      if (st.scope?.mode === "local") {
+        void get().runGroupBy();
+      } else {
+        scheduleGroupByCostEstimate();
+      }
+    },
+
+    removeGroupByDimension: (columnPath) => {
+      const st = get();
+      set({
+        groupByDimensions: st.groupByDimensions.filter(
+          (d) => d.columnPath !== columnPath
+        ),
+      });
+      if (st.scope?.mode === "local") {
+        void get().runGroupBy();
+      } else {
+        scheduleGroupByCostEstimate();
+      }
+    },
+
+    setGroupByDimensionGrain: (columnPath, grain) => {
+      const st = get();
+      set({
+        groupByDimensions: st.groupByDimensions.map((d) =>
+          d.columnPath === columnPath ? { ...d, timeGrain: grain } : d
+        ),
+      });
+      if (st.scope?.mode === "local") {
+        void get().runGroupBy();
+      } else {
+        scheduleGroupByCostEstimate();
+      }
+    },
+
+    addGroupByMetric: (col, explicitFunc) => {
+      if (col?.isRestricted) return;
+      const st = get();
+      let func: EdaAggFunc = explicitFunc ?? "count_rows";
+      if (!explicitFunc && col) {
+        const dt = col.dataType.toUpperCase();
+        const isNum = [
+          "INT64",
+          "INTEGER",
+          "FLOAT64",
+          "FLOAT",
+          "NUMERIC",
+          "BIGNUMERIC",
+          "DECIMAL",
+          "BIGDECIMAL",
+        ].includes(dt);
+        func = isNum ? "sum" : "count_distinct";
+      }
+
+      const baseAlias = buildDefaultMetricAlias(func, col?.columnPath ?? null);
+      const used = new Set(st.groupByMetrics.map((m) => m.alias.toLowerCase()));
+      let alias = baseAlias;
+      let suffix = 2;
+      while (used.has(alias.toLowerCase())) {
+        alias = `${baseAlias}_${suffix}`;
+        suffix += 1;
+      }
+
+      const nextMetric: EdaGroupByMetric = {
+        id: `m_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        func,
+        columnPath: func === "count_rows" ? null : col?.columnPath ?? null,
+        dataType: func === "count_rows" ? null : col?.dataType ?? null,
+        alias,
+      };
+      set({ groupByMetrics: [...st.groupByMetrics, nextMetric] });
+      if (st.scope?.mode === "local") {
+        void get().runGroupBy();
+      } else {
+        scheduleGroupByCostEstimate();
+      }
+    },
+
+    updateGroupByMetric: (id, patch) => {
+      const st = get();
+      set({
+        groupByMetrics: st.groupByMetrics.map((m) => {
+          if (m.id !== id) return m;
+          const nextFunc = patch.func ?? m.func;
+          const nextAlias =
+            patch.alias ??
+            (patch.func
+              ? buildDefaultMetricAlias(patch.func, m.columnPath)
+              : m.alias);
+          return {
+            ...m,
+            func: nextFunc,
+            alias: nextAlias,
+          };
+        }),
+      });
+      if (st.scope?.mode === "local") {
+        void get().runGroupBy();
+      } else {
+        scheduleGroupByCostEstimate();
+      }
+    },
+
+    removeGroupByMetric: (id) => {
+      const st = get();
+      const remaining = st.groupByMetrics.filter((m) => m.id !== id);
+      const nextMetrics =
+        remaining.length > 0 ? remaining : createDefaultGroupByMetrics();
+      set({ groupByMetrics: nextMetrics });
+      if (st.scope?.mode === "local") {
+        void get().runGroupBy();
+      } else {
+        scheduleGroupByCostEstimate();
+      }
+    },
+
+    setGroupBySort: (alias, desc) => {
+      set({ groupByOrderByAlias: alias, groupByOrderDesc: desc });
+      if (get().scope?.mode === "local") {
+        void get().runGroupBy();
+      } else {
+        scheduleGroupByCostEstimate();
+      }
+    },
+
+    setGroupByLimit: (limit) => {
+      set({ groupByLimit: limit });
+      if (get().scope?.mode === "local") {
+        void get().runGroupBy();
+      } else {
+        scheduleGroupByCostEstimate();
+      }
+    },
+
+    refreshGroupByCostEstimate: async () => {
+      const st = get();
+      if (
+        !st.source ||
+        !st.preflight ||
+        !st.scope ||
+        st.scope.mode !== "remote" ||
+        st.groupByMetrics.length === 0
+      ) {
+        return;
+      }
+      set({ groupByEstimatingCost: true });
+      try {
+        const estimate = await tauriApi.edaEstimateGroupByCost({
+          sessionId: st.sessionId,
+          source: st.source,
+          resourceType: st.preflight.resourceType,
+          location: st.preflight.location,
+          scope: st.scope,
+          filters: st.filters,
+          request: buildGroupByRequest(),
+        });
+        const cur = get();
+        if (!cur.open || cur.sessionId !== st.sessionId) return;
+        set({ groupByCostEstimate: estimate, groupByEstimatingCost: false });
+      } catch (err) {
+        const cur = get();
+        if (!cur.open || cur.sessionId !== st.sessionId) return;
+        set({
+          groupByEstimatingCost: false,
+          groupByCostEstimate: {
+            valid: false,
+            totalBytesProcessed: null,
+            estimatedCostUsd: null,
+            error: normalizeIpcError(err).message,
+            requiredPartitionColumn: st.preflight.partitionField,
+            restrictedColumns: [],
+          },
+        });
+      }
+    },
+
+    runGroupBy: async () => {
+      const st = get();
+      if (!st.source || !st.preflight || !st.scope) return;
+      if (st.groupByMetrics.length === 0) return;
+      const reqGen = st.generationId + 1;
+      set({
+        generationId: reqGen,
+        groupByLoading: true,
+        groupByError: null,
+      });
+
+      try {
+        const res = await tauriApi.edaRunGroupBy({
+          sessionId: st.sessionId,
+          source: st.source,
+          resourceType: st.preflight.resourceType,
+          location: st.preflight.location,
+          scope: st.scope,
+          filters: st.filters,
+          request: buildGroupByRequest(),
+        });
+        const cur = get();
+        if (!cur.open || cur.sessionId !== st.sessionId || cur.generationId !== reqGen) {
+          return;
+        }
+        set({
+          groupByResult: res,
+          groupByLoading: false,
+          totalBytesProcessed:
+            cur.totalBytesProcessed + (res.bytesProcessed ?? 0),
+          totalEstimatedCostUsd:
+            cur.totalEstimatedCostUsd + (res.estimatedCostUsd ?? 0),
+        });
+      } catch (err) {
+        const cur = get();
+        if (!cur.open || cur.sessionId !== st.sessionId || cur.generationId !== reqGen) {
+          return;
+        }
+        const payload = normalizeIpcError(err);
+        if (payload.code === "CANCELLED" || payload.message === "Cancelled") {
+          set({ groupByLoading: false });
+          return;
+        }
+        set({
+          groupByLoading: false,
+          groupByError: payload.message,
+        });
+      }
+    },
+
+    loadPreview: async (limit) => {
+      const st = get();
+      if (!st.source || !st.preflight || !st.scope) return;
+      const effLimit = limit ?? st.previewLimit;
+      const reqGen = st.generationId + 1;
+      set({
+        generationId: reqGen,
+        previewLimit: effLimit,
+        previewLoading: true,
+        previewError: null,
+      });
+
+      try {
+        const res = await tauriApi.edaPreviewRows({
+          sessionId: st.sessionId,
+          source: st.source,
+          resourceType: st.preflight.resourceType,
+          location: st.preflight.location,
+          scope: st.scope,
+          filters: st.filters,
+          columns: st.preflight.columns,
+          limit: effLimit,
+          offset: 0,
+        });
+        const cur = get();
+        if (!cur.open || cur.sessionId !== st.sessionId || cur.generationId !== reqGen) {
+          return;
+        }
+        set({
+          previewResult: res,
+          previewLoading: false,
+          totalBytesProcessed:
+            cur.totalBytesProcessed + (res.bytesProcessed ?? 0),
+          totalEstimatedCostUsd:
+            cur.totalEstimatedCostUsd + (res.estimatedCostUsd ?? 0),
+        });
+      } catch (err) {
+        const cur = get();
+        if (!cur.open || cur.sessionId !== st.sessionId || cur.generationId !== reqGen) {
+          return;
+        }
+        const payload = normalizeIpcError(err);
+        if (payload.code === "CANCELLED" || payload.message === "Cancelled") {
+          set({ previewLoading: false });
+          return;
+        }
+        set({
+          previewLoading: false,
+          previewError: payload.message,
+        });
+      }
     },
 
     openColumnDrilldown: async (columnPath, unnestArray = false) => {
@@ -728,12 +1263,18 @@ export const useEdaStore = create<EdaState>((set, get) => {
         window.clearTimeout(costEstimateTimer);
         costEstimateTimer = null;
       }
+      if (groupByCostTimer !== null && typeof window !== "undefined") {
+        window.clearTimeout(groupByCostTimer);
+        groupByCostTimer = null;
+      }
       set({
         open: false,
+        activeTab: "overview",
         source: null,
         preflight: null,
         scope: null,
         filters: [],
+        filtersDirty: false,
         costEstimate: null,
         selectedColumnPaths: [],
         profiles: {},
@@ -747,6 +1288,19 @@ export const useEdaStore = create<EdaState>((set, get) => {
         drilldownResult: null,
         drilldownLoading: false,
         drilldownError: null,
+        groupByDimensions: [],
+        groupByMetrics: createDefaultGroupByMetrics(),
+        groupByOrderByAlias: null,
+        groupByOrderDesc: true,
+        groupByLimit: 100,
+        groupByCostEstimate: null,
+        groupByEstimatingCost: false,
+        groupByResult: null,
+        groupByLoading: false,
+        groupByError: null,
+        previewResult: null,
+        previewLoading: false,
+        previewError: null,
       });
     },
   };

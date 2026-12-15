@@ -2,11 +2,14 @@ use crate::bigquery::types::ColumnSchema;
 use crate::eda::{
     detect_quality_alerts, is_array_mode, is_bool_bq_type, is_numeric_bq_type, is_string_bq_type,
     is_temporal_bq_type, CategoryFrequency, ColumnDrilldownResult, ColumnProfileSummary,
-    EdaColumnDescriptor, EdaFilter, EdaFilterOp, HistogramBin, TimeSeriesBucket,
+    EdaAggFunc, EdaColumnDescriptor, EdaFilter, EdaFilterOp, EdaGroupByRequest, EdaGroupByResult,
+    EdaPreviewResult, HistogramBin, TimeSeriesBucket,
 };
+use crate::error::AppError;
 use crate::results::BufferedResult;
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use serde_json::Value;
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
@@ -934,5 +937,397 @@ mod tests {
         assert_eq!(total, 50_000);
         assert_eq!(profs[0].distinct_count, Some(50_000));
         assert_eq!(profs[1].distinct_count, Some(12));
+    }
+
+    #[test]
+    fn group_by_local_aggregates_dimensions_time_grain_and_metrics() {
+        let buf = sample_buffered();
+        let req = EdaGroupByRequest {
+            dimensions: vec![
+                crate::eda::EdaGroupByDimension {
+                    column_path: "meta.region".into(),
+                    data_type: "STRING".into(),
+                    time_grain: None,
+                },
+                crate::eda::EdaGroupByDimension {
+                    column_path: "created_at".into(),
+                    data_type: "TIMESTAMP".into(),
+                    time_grain: Some("MONTH".into()),
+                },
+            ],
+            metrics: vec![
+                crate::eda::EdaGroupByMetric {
+                    id: "m1".into(),
+                    func: EdaAggFunc::CountRows,
+                    column_path: None,
+                    data_type: None,
+                    alias: "rows_cnt".into(),
+                },
+                crate::eda::EdaGroupByMetric {
+                    id: "m2".into(),
+                    func: EdaAggFunc::Sum,
+                    column_path: Some("amount".into()),
+                    data_type: Some("NUMERIC".into()),
+                    alias: "sum_amt".into(),
+                },
+                crate::eda::EdaGroupByMetric {
+                    id: "m3".into(),
+                    func: EdaAggFunc::CountDistinct,
+                    column_path: Some("id".into()),
+                    data_type: Some("INT64".into()),
+                    alias: "uniq_id".into(),
+                },
+            ],
+            order_by_alias: Some("rows_cnt".into()),
+            order_desc: true,
+            limit: 50,
+        };
+        let res = group_by_local(&buf, &[], &req).unwrap();
+        assert_eq!(res.columns.len(), 5);
+        assert_eq!(res.total_groups, 3);
+        // US group has 2 rows (10.50 + -999 = -988.5)
+        assert_eq!(res.rows[0][0], json!("US"));
+        assert_eq!(res.rows[0][1], json!("2026-01"));
+        assert_eq!(res.rows[0][2], json!(2));
+        assert_eq!(res.rows[0][4], json!(2));
+
+        // Filtered group by
+        let filters = vec![EdaFilter {
+            id: "f1".into(),
+            column: "meta.region".into(),
+            field_type: "STRING".into(),
+            op: EdaFilterOp::Eq,
+            values: vec!["US".into()],
+            min: None,
+            max: None,
+        }];
+        let filtered = group_by_local(&buf, &filters, &req).unwrap();
+        assert_eq!(filtered.total_groups, 1);
+    }
+
+    #[test]
+    fn preview_local_respects_filters_offset_and_limit() {
+        let buf = sample_buffered();
+        let filters = vec![EdaFilter {
+            id: "f1".into(),
+            column: "meta.region".into(),
+            field_type: "STRING".into(),
+            op: EdaFilterOp::Eq,
+            values: vec!["US".into()],
+            min: None,
+            max: None,
+        }];
+        let preview = preview_local(&buf, &filters, 1, 1);
+        assert_eq!(preview.total_matching, Some(2));
+        assert_eq!(preview.rows.len(), 1);
+        assert_eq!(preview.rows[0][0], json!(3));
+        assert!(!preview.truncated);
+
+        let first_only = preview_local(&buf, &filters, 1, 0);
+        assert_eq!(first_only.rows[0][0], json!(1));
+        assert!(first_only.truncated);
+    }
+}
+
+#[derive(Default)]
+struct MetricAcc {
+    count_rows: u64,
+    count_non_null: u64,
+    distinct_set: HashSet<String>,
+    distinct_capped: bool,
+    sum: f64,
+    num_count: u64,
+    min_num: Option<f64>,
+    max_num: Option<f64>,
+    min_str: Option<String>,
+    max_str: Option<String>,
+}
+
+fn format_dim_bucket(val: &Value, dim: &crate::eda::EdaGroupByDimension) -> Option<String> {
+    if val.is_null() {
+        return None;
+    }
+    if let Some(ref grain) = dim.time_grain {
+        let raw = value_as_display_str(val);
+        if let Some(ms) = parse_temporal_epoch_ms(&raw) {
+            if let Some(dt) = DateTime::from_timestamp_millis(ms) {
+                let fmt = match grain.to_ascii_uppercase().as_str() {
+                    "HOUR" => "%Y-%m-%d %H:00",
+                    "WEEK" => "%Y-W%W",
+                    "MONTH" => "%Y-%m",
+                    "YEAR" => "%Y",
+                    _ => "%Y-%m-%d",
+                };
+                return Some(dt.format(fmt).to_string());
+            }
+        }
+        return Some(raw);
+    }
+    Some(value_as_display_str(val))
+}
+
+fn json_number_from_f64(v: f64) -> Value {
+    if !v.is_finite() {
+        return Value::Null;
+    }
+    if v.fract() == 0.0 && v >= (i64::MIN as f64) && v <= (i64::MAX as f64) {
+        Value::from(v as i64)
+    } else {
+        serde_json::Number::from_f64(v)
+            .map(Value::Number)
+            .unwrap_or(Value::Null)
+    }
+}
+
+fn compare_cell_values(a: &Value, b: &Value) -> Ordering {
+    match (a, b) {
+        (Value::Null, Value::Null) => Ordering::Equal,
+        (Value::Null, _) => Ordering::Less,
+        (_, Value::Null) => Ordering::Greater,
+        _ => {
+            if let (Some(fa), Some(fb)) = (value_as_f64(a), value_as_f64(b)) {
+                fa.partial_cmp(&fb).unwrap_or(Ordering::Equal)
+            } else {
+                value_as_display_str(a).cmp(&value_as_display_str(b))
+            }
+        }
+    }
+}
+
+pub fn group_by_local(
+    buffered: &BufferedResult,
+    filters: &[EdaFilter],
+    req: &EdaGroupByRequest,
+) -> Result<EdaGroupByResult, AppError> {
+    if req.metrics.is_empty() {
+        return Err(AppError::Config(
+            "Select at least one aggregation metric.".to_string(),
+        ));
+    }
+
+    let timer = Instant::now();
+    let limit = req.limit.clamp(1, 500);
+
+    let mut groups: HashMap<Vec<Option<String>>, Vec<MetricAcc>> = HashMap::new();
+    let metric_count = req.metrics.len();
+
+    for row in &buffered.rows {
+        if !evaluate_filters(row, &buffered.schema, filters) {
+            continue;
+        }
+        let key: Vec<Option<String>> = req
+            .dimensions
+            .iter()
+            .map(|dim| {
+                let val = extract_value_at_path(row, &buffered.schema, &dim.column_path)
+                    .unwrap_or(&Value::Null);
+                format_dim_bucket(val, dim)
+            })
+            .collect();
+
+        let accs = groups
+            .entry(key)
+            .or_insert_with(|| (0..metric_count).map(|_| MetricAcc::default()).collect());
+
+        for (idx, metric) in req.metrics.iter().enumerate() {
+            let acc = &mut accs[idx];
+            acc.count_rows += 1;
+
+            let Some(ref col_path) = metric.column_path else {
+                continue;
+            };
+            let val = extract_value_at_path(row, &buffered.schema, col_path).unwrap_or(&Value::Null);
+            if val.is_null() {
+                continue;
+            }
+            acc.count_non_null += 1;
+
+            match metric.func {
+                EdaAggFunc::CountDistinct => {
+                    if !acc.distinct_capped {
+                        if acc.distinct_set.len() < MAX_DISTINCT_LOCAL {
+                            acc.distinct_set.insert(value_as_display_str(val));
+                        } else {
+                            acc.distinct_capped = true;
+                        }
+                    }
+                }
+                EdaAggFunc::Sum | EdaAggFunc::Avg => {
+                    if let Some(num) = value_as_f64(val) {
+                        acc.sum += num;
+                        acc.num_count += 1;
+                    }
+                }
+                EdaAggFunc::Min | EdaAggFunc::Max => {
+                    if let Some(num) = value_as_f64(val) {
+                        acc.min_num = Some(acc.min_num.map_or(num, |m| m.min(num)));
+                        acc.max_num = Some(acc.max_num.map_or(num, |m| m.max(num)));
+                    } else {
+                        let s = value_as_display_str(val);
+                        if acc.min_str.as_ref().is_none_or(|m| s < *m) {
+                            acc.min_str = Some(s.clone());
+                        }
+                        if acc.max_str.as_ref().is_none_or(|m| s > *m) {
+                            acc.max_str = Some(s);
+                        }
+                    }
+                }
+                EdaAggFunc::CountRows | EdaAggFunc::CountNonNull => {}
+            }
+        }
+    }
+
+    let mut columns: Vec<ColumnSchema> = Vec::with_capacity(req.dimensions.len() + metric_count);
+    for dim in &req.dimensions {
+        let leaf = dim.column_path.split('.').next_back().unwrap_or(&dim.column_path);
+        let name = if let Some(ref grain) = dim.time_grain {
+            format!("{leaf}_{}", grain.to_ascii_lowercase())
+        } else {
+            leaf.to_string()
+        };
+        columns.push(ColumnSchema {
+            name,
+            field_type: if dim.time_grain.is_some() {
+                "STRING".to_string()
+            } else {
+                dim.data_type.clone()
+            },
+            mode: "NULLABLE".to_string(),
+            fields: Vec::new(),
+        });
+    }
+    for metric in &req.metrics {
+        let field_type = match metric.func {
+            EdaAggFunc::CountRows | EdaAggFunc::CountNonNull | EdaAggFunc::CountDistinct => {
+                "INT64".to_string()
+            }
+            EdaAggFunc::Sum | EdaAggFunc::Avg => "FLOAT64".to_string(),
+            EdaAggFunc::Min | EdaAggFunc::Max => {
+                metric.data_type.clone().unwrap_or_else(|| "STRING".to_string())
+            }
+        };
+        columns.push(ColumnSchema {
+            name: metric.alias.clone(),
+            field_type,
+            mode: "NULLABLE".to_string(),
+            fields: Vec::new(),
+        });
+    }
+
+    let total_groups = groups.len();
+    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(total_groups);
+    for (dim_key, accs) in groups {
+        let mut row = Vec::with_capacity(req.dimensions.len() + metric_count);
+        for d in dim_key {
+            row.push(match d {
+                Some(s) => Value::String(s),
+                None => Value::Null,
+            });
+        }
+        for (idx, metric) in req.metrics.iter().enumerate() {
+            let acc = &accs[idx];
+            let cell = match metric.func {
+                EdaAggFunc::CountRows => Value::from(acc.count_rows),
+                EdaAggFunc::CountNonNull => Value::from(acc.count_non_null),
+                EdaAggFunc::CountDistinct => Value::from(acc.distinct_set.len() as u64),
+                EdaAggFunc::Sum => {
+                    if acc.num_count > 0 {
+                        json_number_from_f64(acc.sum)
+                    } else {
+                        Value::Null
+                    }
+                }
+                EdaAggFunc::Avg => {
+                    if acc.num_count > 0 {
+                        json_number_from_f64(acc.sum / acc.num_count as f64)
+                    } else {
+                        Value::Null
+                    }
+                }
+                EdaAggFunc::Min => {
+                    if let Some(n) = acc.min_num {
+                        json_number_from_f64(n)
+                    } else if let Some(ref s) = acc.min_str {
+                        Value::String(s.clone())
+                    } else {
+                        Value::Null
+                    }
+                }
+                EdaAggFunc::Max => {
+                    if let Some(n) = acc.max_num {
+                        json_number_from_f64(n)
+                    } else if let Some(ref s) = acc.max_str {
+                        Value::String(s.clone())
+                    } else {
+                        Value::Null
+                    }
+                }
+            };
+            row.push(cell);
+        }
+        rows.push(row);
+    }
+
+    let sort_idx = req
+        .order_by_alias
+        .as_deref()
+        .and_then(|alias| columns.iter().position(|c| c.name.eq_ignore_ascii_case(alias)))
+        .unwrap_or_else(|| req.dimensions.len().min(columns.len().saturating_sub(1)));
+
+    rows.sort_by(|a, b| {
+        let ord = compare_cell_values(&a[sort_idx], &b[sort_idx]);
+        if req.order_desc {
+            ord.reverse()
+        } else {
+            ord
+        }
+    });
+
+    let truncated = rows.len() > limit;
+    rows.truncate(limit);
+
+    Ok(EdaGroupByResult {
+        columns,
+        rows,
+        total_groups,
+        truncated,
+        sql: "-- Computed locally in BetterQuery memory (switch to Remote or click Open SQL to export BigQuery SQL)".to_string(),
+        bytes_processed: Some(0),
+        estimated_cost_usd: Some(0.0),
+        elapsed_ms: timer.elapsed().as_millis() as i64,
+    })
+}
+
+pub fn preview_local(
+    buffered: &BufferedResult,
+    filters: &[EdaFilter],
+    limit: usize,
+    offset: usize,
+) -> EdaPreviewResult {
+    let timer = Instant::now();
+    let clamped_limit = limit.clamp(1, 500);
+    let mut matching = Vec::new();
+    let mut total_matching: u64 = 0;
+
+    for row in &buffered.rows {
+        if !evaluate_filters(row, &buffered.schema, filters) {
+            continue;
+        }
+        let cur_idx = total_matching as usize;
+        total_matching += 1;
+        if cur_idx >= offset && matching.len() < clamped_limit {
+            matching.push(row.clone());
+        }
+    }
+
+    let truncated = (offset as u64) + (matching.len() as u64) < total_matching;
+    EdaPreviewResult {
+        columns: buffered.schema.clone(),
+        rows: matching,
+        total_matching: Some(total_matching),
+        truncated,
+        bytes_processed: Some(0),
+        estimated_cost_usd: Some(0.0),
+        elapsed_ms: timer.elapsed().as_millis() as i64,
     }
 }

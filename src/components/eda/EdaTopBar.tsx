@@ -40,6 +40,7 @@ function parseSamplingKey(value: string): EdaSamplingConfig {
 
 export function EdaTopBar() {
   const {
+    activeTab,
     source,
     preflight,
     scope,
@@ -52,6 +53,7 @@ export function EdaTopBar() {
     totalEstimatedCostUsd,
     profiledRowCount,
     loadingPreflight,
+    setActiveTab,
     updateScope,
     runProfile,
     cancelInFlight,
@@ -231,9 +233,33 @@ export function EdaTopBar() {
         </div>
       </div>
 
-      {/* Second row: Scope controls */}
+      {/* Second row: View switcher + Scope controls */}
       {scope && preflight && (
         <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-zinc-800/70 pt-2 text-xs">
+          {/* Sub-view switcher */}
+          <div className="flex items-center rounded-md border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]">
+            {(
+              [
+                { id: "overview", label: "Overview" },
+                { id: "group_by", label: "Group & Aggregate" },
+                { id: "preview", label: "Data Preview" },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`rounded px-2.5 py-0.5 font-medium transition ${
+                  activeTab === tab.id
+                    ? "bg-zinc-800 text-zinc-100 shadow-xs"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
           {/* Execution mode switch */}
           {preflight.canRunLocal && preflight.canRunRemote && (
             <div className="flex items-center rounded-md border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]">

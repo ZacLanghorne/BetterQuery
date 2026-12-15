@@ -1,7 +1,13 @@
 import { useState } from "react";
-import { formatEdaNumber, formatEdaPercent } from "../../../lib/eda-helpers";
+import {
+  chooseGroupByChartKind,
+  formatEdaNumber,
+  formatEdaPercent,
+} from "../../../lib/eda-helpers";
 import type {
   CategoryFrequency,
+  EdaGroupByDimension,
+  EdaGroupByMetric,
   HistogramBin,
   TimeSeriesBucket,
 } from "../../../types/ipc";
@@ -10,12 +16,14 @@ interface MiniSparkChartProps {
   bins?: HistogramBin[];
   categories?: CategoryFrequency[];
   className?: string;
+  onSelectCategory?: (value: string) => void;
 }
 
 export function MiniSparkChart({
   bins,
   categories,
   className = "",
+  onSelectCategory,
 }: MiniSparkChartProps) {
   if (bins && bins.length > 0) {
     const maxCount = Math.max(1, ...bins.map((b) => b.count));
@@ -51,8 +59,20 @@ export function MiniSparkChart({
           return (
             <div
               key={`${idx}-${item.value}`}
-              className="flex items-center gap-1.5 text-[10px]"
-              title={`${item.value}: ${item.count.toLocaleString()} (${formatEdaPercent(item.pct)})`}
+              onClick={
+                onSelectCategory
+                  ? (e) => {
+                      e.stopPropagation();
+                      onSelectCategory(item.value);
+                    }
+                  : undefined
+              }
+              className={`flex items-center gap-1.5 rounded px-0.5 text-[10px] ${
+                onSelectCategory
+                  ? "cursor-pointer hover:bg-zinc-800/80"
+                  : ""
+              }`}
+              title={`${item.value}: ${item.count.toLocaleString()} (${formatEdaPercent(item.pct)})${onSelectCategory ? " — click to filter" : ""}`}
             >
               <span className="w-20 truncate font-mono-code text-zinc-300">
                 {item.value || "(empty)"}
@@ -76,7 +96,13 @@ export function MiniSparkChart({
   return null;
 }
 
-export function HistogramChart({ bins }: { bins: HistogramBin[] }) {
+export function HistogramChart({
+  bins,
+  onSelectBin,
+}: {
+  bins: HistogramBin[];
+  onSelectBin?: (bin: HistogramBin) => void;
+}) {
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
   if (bins.length === 0) {
@@ -126,6 +152,8 @@ export function HistogramChart({ bins }: { bins: HistogramBin[] }) {
               key={`${idx}-${bin.low}`}
               onMouseEnter={() => setHoveredIdx(idx)}
               onMouseLeave={() => setHoveredIdx(null)}
+              onClick={() => onSelectBin?.(bin)}
+              className={onSelectBin ? "cursor-pointer" : undefined}
             >
               <rect
                 x={x}
@@ -175,10 +203,12 @@ export function HorizontalBarChart({
   items,
   otherCount = 0,
   totalNonNull,
+  onSelectCategory,
 }: {
   items: CategoryFrequency[];
   otherCount?: number;
   totalNonNull: number;
+  onSelectCategory?: (value: string) => void;
 }) {
   if (items.length === 0 && otherCount === 0) {
     return (
@@ -199,7 +229,20 @@ export function HorizontalBarChart({
       {items.map((item, idx) => {
         const widthPct = Math.max(3, (item.count / maxCount) * 100);
         return (
-          <div key={`${idx}-${item.value}`} className="space-y-0.5 text-xs">
+          <div
+            key={`${idx}-${item.value}`}
+            onClick={() => onSelectCategory?.(item.value)}
+            title={
+              onSelectCategory
+                ? `Click to filter by ${item.value || "(empty)"}`
+                : undefined
+            }
+            className={`space-y-0.5 rounded px-1 py-0.5 text-xs ${
+              onSelectCategory
+                ? "cursor-pointer transition hover:bg-zinc-800/70"
+                : ""
+            }`}
+          >
             <div className="flex items-center justify-between gap-2">
               <span
                 className="min-w-0 truncate font-mono-code text-zinc-200"
@@ -342,10 +385,12 @@ export function BoolProportionalBar({
   trueCount,
   falseCount,
   nullCount,
+  onSelectValue,
 }: {
   trueCount: number;
   falseCount: number;
   nullCount: number;
+  onSelectValue?: (val: "true" | "false" | "null") => void;
 }) {
   const total = Math.max(1, trueCount + falseCount + nullCount);
   const tPct = (trueCount / total) * 100;
@@ -357,40 +402,272 @@ export function BoolProportionalBar({
       <div className="flex h-3 w-full overflow-hidden rounded-full bg-zinc-800">
         {trueCount > 0 && (
           <div
+            onClick={() => onSelectValue?.("true")}
             style={{ width: `${tPct}%` }}
-            className="bg-emerald-500/85"
+            className={`bg-emerald-500/85 ${onSelectValue ? "cursor-pointer hover:brightness-110" : ""}`}
             title={`TRUE: ${trueCount.toLocaleString()} (${formatEdaPercent(tPct)})`}
           />
         )}
         {falseCount > 0 && (
           <div
+            onClick={() => onSelectValue?.("false")}
             style={{ width: `${fPct}%` }}
-            className="bg-amber-500/80"
+            className={`bg-amber-500/80 ${onSelectValue ? "cursor-pointer hover:brightness-110" : ""}`}
             title={`FALSE: ${falseCount.toLocaleString()} (${formatEdaPercent(fPct)})`}
           />
         )}
         {nullCount > 0 && (
           <div
+            onClick={() => onSelectValue?.("null")}
             style={{ width: `${nPct}%` }}
-            className="bg-zinc-600"
+            className={`bg-zinc-600 ${onSelectValue ? "cursor-pointer hover:brightness-110" : ""}`}
             title={`NULL: ${nullCount.toLocaleString()} (${formatEdaPercent(nPct)})`}
           />
         )}
       </div>
       <div className="flex flex-wrap gap-3 text-[11px] text-zinc-400">
-        <span className="flex items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => onSelectValue?.("true")}
+          className={`flex items-center gap-1.5 ${onSelectValue ? "hover:text-zinc-200" : "cursor-default"}`}
+        >
           <span className="h-2 w-2 rounded-full bg-emerald-500" />
           TRUE: {trueCount.toLocaleString()} ({formatEdaPercent(tPct)})
-        </span>
-        <span className="flex items-center gap-1.5">
+        </button>
+        <button
+          type="button"
+          onClick={() => onSelectValue?.("false")}
+          className={`flex items-center gap-1.5 ${onSelectValue ? "hover:text-zinc-200" : "cursor-default"}`}
+        >
           <span className="h-2 w-2 rounded-full bg-amber-500" />
           FALSE: {falseCount.toLocaleString()} ({formatEdaPercent(fPct)})
-        </span>
-        <span className="flex items-center gap-1.5">
+        </button>
+        <button
+          type="button"
+          onClick={() => onSelectValue?.("null")}
+          className={`flex items-center gap-1.5 ${onSelectValue ? "hover:text-zinc-200" : "cursor-default"}`}
+        >
           <span className="h-2 w-2 rounded-full bg-zinc-600" />
           NULL: {nullCount.toLocaleString()} ({formatEdaPercent(nPct)})
-        </span>
+        </button>
       </div>
+    </div>
+  );
+}
+
+const CHART_SERIES_COLORS = [
+  "bg-sky-500/85",
+  "bg-violet-500/85",
+  "bg-emerald-500/85",
+  "bg-amber-500/85",
+];
+
+function toNum(v: unknown): number {
+  if (typeof v === "number") return Number.isFinite(v) ? v : 0;
+  if (typeof v === "string") {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : 0;
+  }
+  return 0;
+}
+
+export function GroupByChart({
+  dimensions,
+  metrics,
+  rows,
+  onClickDimension,
+}: {
+  dimensions: EdaGroupByDimension[];
+  metrics: EdaGroupByMetric[];
+  rows: unknown[][];
+  onClickDimension?: (dim: EdaGroupByDimension, rawValue: string) => void;
+}) {
+  const autoKind = chooseGroupByChartKind(dimensions, metrics, rows.length);
+  const [modeOverride, setModeOverride] = useState<
+    "auto" | "bar" | "time_series" | "hide"
+  >("auto");
+  const [selectedMetricIdx, setSelectedMetricIdx] = useState(0);
+
+  if (autoKind === "none" || rows.length === 0) return null;
+
+  const effMetricIdx = Math.min(selectedMetricIdx, metrics.length - 1);
+  const metricColIdx = dimensions.length + effMetricIdx;
+  const activeMetric = metrics[effMetricIdx];
+  const firstDim = dimensions[0];
+  const effectiveKind =
+    modeOverride === "hide"
+      ? "hide"
+      : modeOverride === "auto"
+        ? autoKind
+        : modeOverride;
+
+  return (
+    <div className="rounded-lg border border-zinc-800 bg-zinc-900/40 p-3">
+      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex items-center gap-2">
+          <span className="font-semibold text-zinc-200">
+            Chart: {activeMetric?.alias ?? "Value"}
+          </span>
+          {metrics.length > 1 && effectiveKind !== "grouped_bar" && (
+            <select
+              value={effMetricIdx}
+              onChange={(e) => setSelectedMetricIdx(Number(e.target.value))}
+              className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 text-[11px] text-zinc-200 outline-none"
+            >
+              {metrics.map((m, idx) => (
+                <option key={m.id} value={idx}>
+                  {m.alias}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+        <div className="flex items-center gap-1 text-[11px]">
+          {(["auto", "bar", "time_series", "hide"] as const).map((m) => (
+            <button
+              key={m}
+              type="button"
+              onClick={() => setModeOverride(m)}
+              className={`rounded px-2 py-0.5 capitalize transition ${
+                modeOverride === m
+                  ? "bg-sky-600 text-white"
+                  : "bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              {m === "time_series" ? "Trend" : m}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {effectiveKind === "hide" ? null : effectiveKind === "time_series" ? (
+        <TimeSeriesChart
+          granularity={firstDim?.timeGrain ?? null}
+          series={rows
+            .slice(0, 60)
+            .map((r) => ({
+              bucket: String(r[0] ?? "NULL"),
+              count: Math.max(0, Math.round(toNum(r[metricColIdx]))),
+            }))
+            .sort((a, b) => a.bucket.localeCompare(b.bucket))}
+        />
+      ) : effectiveKind === "grouped_bar" ? (
+        <div className="space-y-2">
+          <div className="flex flex-wrap gap-3 text-[11px] text-zinc-400">
+            {metrics.slice(0, 4).map((m, idx) => (
+              <span key={m.id} className="flex items-center gap-1.5">
+                <span
+                  className={`h-2 w-2 rounded-full ${CHART_SERIES_COLORS[idx % CHART_SERIES_COLORS.length]}`}
+                />
+                {m.alias}
+              </span>
+            ))}
+          </div>
+          {(() => {
+            const topRows = rows.slice(0, 15);
+            const metricSlice = metrics.slice(0, 4);
+            const maxVal = Math.max(
+              1,
+              ...topRows.flatMap((r) =>
+                metricSlice.map((_, mIdx) =>
+                  Math.abs(toNum(r[dimensions.length + mIdx]))
+                )
+              )
+            );
+            return topRows.map((row, rIdx) => {
+              const label = dimensions
+                .map((_, dIdx) => String(row[dIdx] ?? "NULL"))
+                .join(" · ");
+              const canFilter = firstDim && row[0] !== null && row[0] !== undefined;
+              return (
+                <div
+                  key={rIdx}
+                  onClick={() => {
+                    if (canFilter && onClickDimension) {
+                      onClickDimension(firstDim, String(row[0]));
+                    }
+                  }}
+                  className={`space-y-1 rounded px-1 py-0.5 text-xs ${
+                    canFilter && onClickDimension
+                      ? "cursor-pointer hover:bg-zinc-800/70"
+                      : ""
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="truncate font-mono-code text-zinc-200">
+                      {label}
+                    </span>
+                    <span className="shrink-0 tabular-nums text-zinc-400">
+                      {metricSlice
+                        .map((_, mIdx) =>
+                          formatEdaNumber(toNum(row[dimensions.length + mIdx]))
+                        )
+                        .join(" / ")}
+                    </span>
+                  </div>
+                  <div className="space-y-0.5">
+                    {metricSlice.map((m, mIdx) => {
+                      const val = Math.abs(toNum(row[dimensions.length + mIdx]));
+                      const pct = Math.max(2, (val / maxVal) * 100);
+                      return (
+                        <div
+                          key={m.id}
+                          className="h-1.5 overflow-hidden rounded-full bg-zinc-800"
+                        >
+                          <div
+                            style={{ width: `${pct}%` }}
+                            className={`h-full rounded-full ${CHART_SERIES_COLORS[mIdx % CHART_SERIES_COLORS.length]}`}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            });
+          })()}
+        </div>
+      ) : (
+        (() => {
+          const topRows = rows.slice(0, 20);
+          const totalSum = Math.max(
+            1,
+            topRows.reduce((acc, r) => acc + Math.max(0, toNum(r[metricColIdx])), 0)
+          );
+          const items: CategoryFrequency[] = topRows.map((r) => {
+            const count = Math.max(0, toNum(r[metricColIdx]));
+            const label = dimensions
+              .map((_, dIdx) => String(r[dIdx] ?? "NULL"))
+              .join(" · ");
+            return {
+              value: label,
+              count,
+              pct: (count / totalSum) * 100,
+            };
+          });
+          return (
+            <HorizontalBarChart
+              items={items}
+              totalNonNull={totalSum}
+              onSelectCategory={
+                firstDim && onClickDimension
+                  ? (val) => {
+                      const matchedRow = topRows.find(
+                        (r) =>
+                          dimensions
+                            .map((_, dIdx) => String(r[dIdx] ?? "NULL"))
+                            .join(" · ") === val
+                      );
+                      if (matchedRow && matchedRow[0] !== null && matchedRow[0] !== undefined) {
+                        onClickDimension(firstDim, String(matchedRow[0]));
+                      }
+                    }
+                  : undefined
+              }
+            />
+          );
+        })()
+      )}
     </div>
   );
 }
